@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title description">
+  <title id="title">crOffice</title>
+  <desc id="description">Three overlapping blue, green, and yellow pages represent documents, spreadsheets, and presentations.</desc>
+  <defs>
+    <linearGradient id="base" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#263B54"/>
+      <stop offset=".58" stop-color="#141F33"/>
+      <stop offset="1" stop-color="#0B1220"/>
+    </linearGradient>
+    <linearGradient id="blue" x2=".45" y2="1">
+      <stop stop-color="#7DB5FF"/>
+      <stop offset=".65" stop-color="#4285F4"/>
+      <stop offset="1" stop-color="#2461C9"/>
+    </linearGradient>
+    <linearGradient id="yellow" x2=".45" y2="1">
+      <stop stop-color="#FFE47A"/>
+      <stop offset=".65" stop-color="#FBC43E"/>
+      <stop offset="1" stop-color="#E5A124"/>
+    </linearGradient>
+    <linearGradient id="green" x2=".7" y2="1">
+      <stop stop-color="#72F2B4"/>
+      <stop offset=".56" stop-color="#3FCE8A"/>
+      <stop offset="1" stop-color="#23AC73"/>
+    </linearGradient>
+    <path id="back-page" d="M12 0H61L86 25V99A12 12 0 0 1 74 111H12A12 12 0 0 1 0 99V12A12 12 0 0 1 12 0Z"/>
+    <path id="back-fold" d="M61 0V17A8 8 0 0 0 69 25H86Z"/>
+    <path id="front-page" d="M14 0H61L96 35V110A14 14 0 0 1 82 124H14A14 14 0 0 1 0 110V14A14 14 0 0 1 14 0Z"/>
+  </defs>
+
+  <rect x="9" y="11" width="238" height="238" rx="57" fill="#090F1B"/>
+  <rect x="9" y="7" width="238" height="238" rx="57" fill="url(#base)" stroke="#45627B" stroke-width="2"/>
+  <path d="M29 84V65C29 44 45 27 66 27H91M227 173V190C227 211 211 226 190 226H171"
+        fill="none" stroke="#80DDFC" stroke-opacity=".37" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="101" cy="27" r="2.5" fill="#80DDFC" fill-opacity=".55"/>
+  <circle cx="161" cy="226" r="2.5" fill="#80DDFC" fill-opacity=".55"/>
+
+  <g transform="translate(39 56) rotate(-15 43 55)">
+    <use xlink:href="#back-page" y="5" fill="#0A1422" fill-opacity=".65"/>
+    <use xlink:href="#back-page" fill="url(#blue)" stroke="#9BCCFF" stroke-width="2" stroke-linejoin="round"/>
+    <use xlink:href="#back-fold" fill="#D3E7FF" fill-opacity=".62"/>
+    <path d="M14 38H42M14 50H42M14 62H32" fill="none" stroke="#102A56" stroke-width="5.5" stroke-linecap="round"/>
+  </g>
+
+  <g transform="translate(131 56) rotate(15 43 55)">
+    <use xlink:href="#back-page" y="5" fill="#0A1422" fill-opacity=".65"/>
+    <use xlink:href="#back-page" fill="url(#yellow)" stroke="#FFF0A1" stroke-width="2" stroke-linejoin="round"/>
+    <use xlink:href="#back-fold" fill="#FFF8C0" fill-opacity=".82"/>
+    <g fill="none" stroke="#5A3B16" stroke-width="4.5" stroke-linecap="round">
+      <rect x="45" y="38" width="28" height="19" rx="3"/>
+      <path d="M55 64H63M59 57V64"/>
+    </g>
+  </g>
+
+  <g transform="translate(80 91)">
+    <use xlink:href="#front-page" y="6" fill="#091724" fill-opacity=".85" stroke="#091724" stroke-width="4"/>
+    <use xlink:href="#front-page" fill="url(#green)" stroke="#A6F8CF" stroke-width="2.5" stroke-linejoin="round"/>
+    <path d="M61 0V24A11 11 0 0 0 72 35H96Z" fill="#C2FFE2" fill-opacity=".88"/>
+    <g fill="none" stroke="#0C4D3C" stroke-width="5.5">
+      <rect x="22" y="50" width="52" height="40" rx="6"/>
+      <path d="M22 64H74M22 77H74M44 50V90"/>
+    </g>
+  </g>
+</svg>

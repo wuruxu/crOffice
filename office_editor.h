@@ -1,0 +1,51 @@
+#ifndef CROFFICE_OFFICE_EDITOR_H_
+#define CROFFICE_OFFICE_EDITOR_H_
+
+#include <memory>
+#include <string>
+
+#include "base/files/file_path.h"
+#include "ui/base/models/image_model.h"
+#include "ui/views/view.h"
+
+namespace croffice {
+
+class OfficeEditor;
+
+class EditorHost {
+ public:
+  virtual void OpenTab(const base::FilePath& path) = 0;
+  virtual void EditorChanged(OfficeEditor* editor) = 0;
+  virtual void ResumeClose() = 0;
+  virtual void CancelClose() = 0;
+  virtual bool PathInUse(const OfficeEditor* except, const base::FilePath& path) const = 0;
+ protected:
+  virtual ~EditorHost() = default;
+};
+
+class OfficeEditor : public views::View {
+  METADATA_HEADER(OfficeEditor, views::View)
+ public:
+  virtual void Load(base::FilePath path) = 0;
+  virtual const base::FilePath& path() const = 0;
+  virtual const base::FilePath& save_destination() const = 0;
+  virtual bool IsWordDocument() const = 0;
+  virtual bool IsStartPage() const = 0;
+  virtual std::u16string TabTitle() const = 0;
+  virtual const ui::ImageModel& icon() const = 0;
+  virtual bool IsCommandIdEnabled(int id) const = 0;
+  virtual bool IsViewCommandChecked(int id) const = 0;
+  virtual void ExecuteCommand(int id) = 0;
+  virtual void SetToolsVisible(bool visible) = 0;
+  virtual bool ScrollWorksheet(const ui::ScrollEvent& event) = 0;
+  virtual void LeaveTab() = 0;
+  virtual void EnterTab() = 0;
+  virtual bool CanClose() = 0;
+  virtual void ResetClose() = 0;
+};
+
+std::unique_ptr<OfficeEditor> CreateOfficeEditor(EditorHost& host);
+
+}  // namespace croffice
+
+#endif

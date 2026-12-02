@@ -1,0 +1,10 @@
+module croffice.mojom;
+
+enum DocumentKind { kWord, kSheet };
+enum InferenceStatus { kOk, kModelUnavailable, kFailed, kCancelled };
+
+interface QwenService {
+  Interpret(uint64 id, DocumentKind kind, string instruction) => (InferenceStatus status, string json);
+  Cancel(uint64 id);
+  WarmUp(DocumentKind kind);
+};

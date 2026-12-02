@@ -1,0 +1,400 @@
+# Pinned CPU-only llama.cpp and ggml. Keep compiler concessions local to
+# upstream code.
+config("headers") {
+  include_dirs = [
+    "src/include",
+    "src/ggml/include",
+  ]
+}
+
+config("upstream") {
+  include_dirs = [
+    "src/src",
+    "src/ggml/src",
+    "src/ggml/src/ggml-cpu",
+  ]
+  defines = [
+    "GGML_USE_CPU",
+    "GGML_USE_CPU_REPACK",
+  ]
+  if (!(current_cpu == "x64" || current_cpu == "x86" ||
+        current_cpu == "arm64" || current_cpu == "arm")) {
+    defines += [ "GGML_CPU_GENERIC" ]
+  }
+  # Release builds and CPU feature selection leave some static helpers unused.
+  cflags = [
+    "-Wno-error",
+    "-Wno-unused-function",
+  ]
+}
+
+template("llama_library") {
+  static_library(target_name) {
+    sources = invoker.sources
+    forward_variables_from(invoker, [ "cflags_cc" ])
+    if (is_clang) {
+      # Upstream tensor kernels use raw buffers throughout.
+      configs -= [ "//build/config/clang:unsafe_buffers" ]
+    }
+    configs -= [
+      "//build/config/compiler:chromium_code",
+      "//build/config/compiler:no_exceptions",
+      "//build/config/compiler:no_rtti",
+    ]
+    configs += [
+      "//build/config/compiler:no_chromium_code",
+      "//build/config/compiler:exceptions",
+      "//build/config/compiler:rtti",
+      ":upstream",
+    ]
+    if (defined(invoker.cpu_config)) {
+      configs += [ invoker.cpu_config ]
+    }
+    public_configs = [ ":headers" ]
+    if (defined(invoker.deps)) {
+      deps = invoker.deps
+    }
+
+    # Upstream headers are shared between the C and C++ parts of each library.
+    check_includes = false
+  }
+}
+
+# Both service executables reuse the same model and ggml core objects. Only
+# the CPU backend objects differ, and each executable links exactly one set.
+group("llama") {
+  public_deps = [
+    ":ggml_cpu",
+    ":llama_core",
+  ]
+}
+
+llama_library("llama_core") {
+  sources = [
+    "src/src/llama-adapter.cpp",
+    "src/src/llama-arch.cpp",
+    "src/src/llama-batch.cpp",
+    "src/src/llama-chat.cpp",
+    "src/src/llama-context.cpp",
+    "src/src/llama-cparams.cpp",
+    "src/src/llama-grammar.cpp",
+    "src/src/llama-graph.cpp",
+    "src/src/llama-hparams.cpp",
+    "src/src/llama-impl.cpp",
+    "src/src/llama-io.cpp",
+    "src/src/llama-kv-cache-dsa-iswa.cpp",
+    "src/src/llama-kv-cache-dsa.cpp",
+    "src/src/llama-kv-cache-dsv4.cpp",
+    "src/src/llama-kv-cache-iswa.cpp",
+    "src/src/llama-kv-cache-msa.cpp",
+    "src/src/llama-kv-cache.cpp",
+    "src/src/llama-memory-hybrid-idx.cpp",
+    "src/src/llama-memory-hybrid-iswa.cpp",
+    "src/src/llama-memory-hybrid.cpp",
+    "src/src/llama-memory-recurrent.cpp",
+    "src/src/llama-memory.cpp",
+    "src/src/llama-mmap.cpp",
+    "src/src/llama-model-loader.cpp",
+    "src/src/llama-model-saver.cpp",
+    "src/src/llama-model.cpp",
+    "src/src/llama-moe-cache.cpp",
+    "src/src/llama-quant.cpp",
+    "src/src/llama-sampler.cpp",
+    "src/src/llama-vocab.cpp",
+    "src/src/llama.cpp",
+    "src/src/unicode-data.cpp",
+    "src/src/unicode.cpp",
+  ]
+  deps = [
+    ":ggml_c",
+    ":ggml_cpp",
+    ":llama_models",
+  ]
+}
+
+llama_library("ggml_cpp") {
+  # The upstream backend registry uses std::filesystem::u8path (C++17).
+  cflags_cc = [ "-Wno-deprecated-declarations" ]
+  sources = [
+    "src/ggml/src/ggml-backend-dl.cpp",
+    "src/ggml/src/ggml-backend-meta.cpp",
+    "src/ggml/src/ggml-backend-reg.cpp",
+    "src/ggml/src/ggml-backend.cpp",
+    "src/ggml/src/ggml-opt.cpp",
+    "src/ggml/src/ggml-threading.cpp",
+    "src/ggml/src/ggml.cpp",
+    "src/ggml/src/gguf.cpp",
+  ]
+}
+
+llama_library("ggml_c") {
+  sources = [
+    "src/ggml/src/ggml-alloc.c",
+    "src/ggml/src/ggml-quants.c",
+    "src/ggml/src/ggml.c",
+  ]
+}
+
+llama_library("llama_models") {
+  sources = [
+    "src/src/models/afmoe.cpp",
+    "src/src/models/apertus.cpp",
+    "src/src/models/arcee.cpp",
+    "src/src/models/arctic.cpp",
+    "src/src/models/arwkv7.cpp",
+    "src/src/models/baichuan.cpp",
+    "src/src/models/bailingmoe.cpp",
+    "src/src/models/bailingmoe2.cpp",
+    "src/src/models/bailingmoe3.cpp",
+    "src/src/models/beam.cpp",
+    "src/src/models/bert.cpp",
+    "src/src/models/bitnet.cpp",
+    "src/src/models/bloom.cpp",
+    "src/src/models/chameleon.cpp",
+    "src/src/models/chatglm.cpp",
+    "src/src/models/clef.cpp",
+    "src/src/models/clip.cpp",
+    "src/src/models/clover-moe.cpp",
+    "src/src/models/codeshell.cpp",
+    "src/src/models/cogvlm.cpp",
+    "src/src/models/cohere2.cpp",
+    "src/src/models/cohere2moe.cpp",
+    "src/src/models/command-r.cpp",
+    "src/src/models/dbrx.cpp",
+    "src/src/models/deci.cpp",
+    "src/src/models/deepseek.cpp",
+    "src/src/models/deepseek2.cpp",
+    "src/src/models/deepseek2ocr.cpp",
+    "src/src/models/deepseek32.cpp",
+    "src/src/models/deepseek4.cpp",
+    "src/src/models/deepseek41.cpp",
+    "src/src/models/delta-net-base.cpp",
+    "src/src/models/dflash.cpp",
+    "src/src/models/dflash2.cpp",
+    "src/src/models/domyn-edge.cpp",
+    "src/src/models/dots1.cpp",
+    "src/src/models/dots3note.cpp",
+    "src/src/models/dream.cpp",
+    "src/src/models/dspark.cpp",
+    "src/src/models/eagle3.cpp",
+    "src/src/models/ernie4-5-moe.cpp",
+    "src/src/models/ernie4-5.cpp",
+    "src/src/models/eurobert.cpp",
+    "src/src/models/exaone-moe.cpp",
+    "src/src/models/exaone.cpp",
+    "src/src/models/exaone4.cpp",
+    "src/src/models/falcon-h1.cpp",
+    "src/src/models/falcon.cpp",
+    "src/src/models/flint.cpp",
+    "src/src/models/gemma-embedding.cpp",
+    "src/src/models/gemma-embedding2.cpp",
+    "src/src/models/gemma.cpp",
+    "src/src/models/gemma2.cpp",
+    "src/src/models/gemma3.cpp",
+    "src/src/models/gemma3n.cpp",
+    "src/src/models/gemma4-assistant.cpp",
+    "src/src/models/gemma4.cpp",
+    "src/src/models/glm-dsa.cpp",
+    "src/src/models/glm4-moe.cpp",
+    "src/src/models/glm4.cpp",
+    "src/src/models/glm5-next.cpp",
+    "src/src/models/gpt2.cpp",
+    "src/src/models/gptneox.cpp",
+    "src/src/models/granite-hybrid.cpp",
+    "src/src/models/granite-moe.cpp",
+    "src/src/models/granite-swa.cpp",
+    "src/src/models/granite-switch.cpp",
+    "src/src/models/granite.cpp",
+    "src/src/models/grok.cpp",
+    "src/src/models/grovemoe.cpp",
+    "src/src/models/hrm-text.cpp",
+    "src/src/models/hunyuan-dense.cpp",
+    "src/src/models/hunyuan-moe.cpp",
+    "src/src/models/hunyuan-vl.cpp",
+    "src/src/models/hy-v3.cpp",
+    "src/src/models/hy-v4-flash.cpp",
+    "src/src/models/hy-v4.cpp",
+    "src/src/models/inkling2-loop.cpp",
+    "src/src/models/inkling2.cpp",
+    "src/src/models/internlm2.cpp",
+    "src/src/models/jais.cpp",
+    "src/src/models/jais2.cpp",
+    "src/src/models/jamba.cpp",
+    "src/src/models/jina-bert-v2.cpp",
+    "src/src/models/jina-bert-v3.cpp",
+    "src/src/models/k2-horizon.cpp",
+    "src/src/models/kimi-k3.cpp",
+    "src/src/models/kimi-k31.cpp",
+    "src/src/models/kimi-linear.cpp",
+    "src/src/models/kokoro.cpp",
+    "src/src/models/kolibri1.cpp",
+    "src/src/models/laguna.cpp",
+    "src/src/models/lfm-base.cpp",
+    "src/src/models/lfm2.cpp",
+    "src/src/models/lfm2moe.cpp",
+    "src/src/models/lfm3.cpp",
+    "src/src/models/lilicorr.cpp",
+    "src/src/models/limite.cpp",
+    "src/src/models/llada-moe.cpp",
+    "src/src/models/llada.cpp",
+    "src/src/models/llama-embed.cpp",
+    "src/src/models/llama.cpp",
+    "src/src/models/llama4.cpp",
+    "src/src/models/maincoder.cpp",
+    "src/src/models/maion-coder.cpp",
+    "src/src/models/mamba-base.cpp",
+    "src/src/models/mamba.cpp",
+    "src/src/models/mamba2.cpp",
+    "src/src/models/maple.cpp",
+    "src/src/models/mellum.cpp",
+    "src/src/models/metis16.cpp",
+    "src/src/models/mimo2.cpp",
+    "src/src/models/minicpm.cpp",
+    "src/src/models/minicpm3.cpp",
+    "src/src/models/minimax-01.cpp",
+    "src/src/models/minimax-m2.cpp",
+    "src/src/models/minimax-m3.cpp",
+    "src/src/models/mistral-large4.cpp",
+    "src/src/models/mistral3.cpp",
+    "src/src/models/mistral4.cpp",
+    "src/src/models/modern-bert.cpp",
+    "src/src/models/moshi.cpp",
+    "src/src/models/mpt.cpp",
+    "src/src/models/muse-glimmer.cpp",
+    "src/src/models/muse-spark.cpp",
+    "src/src/models/nanbeige.cpp",
+    "src/src/models/nemotron-h-moe.cpp",
+    "src/src/models/nemotron-h.cpp",
+    "src/src/models/nemotron.cpp",
+    "src/src/models/neo-bert.cpp",
+    "src/src/models/nomic-bert-moe.cpp",
+    "src/src/models/nomic-bert.cpp",
+    "src/src/models/olmo.cpp",
+    "src/src/models/olmo2.cpp",
+    "src/src/models/olmoe.cpp",
+    "src/src/models/openai-moe.cpp",
+    "src/src/models/openelm.cpp",
+    "src/src/models/orion.cpp",
+    "src/src/models/paddleocr.cpp",
+    "src/src/models/pangu-embed.cpp",
+    "src/src/models/phi2.cpp",
+    "src/src/models/phi3.cpp",
+    "src/src/models/phimoe.cpp",
+    "src/src/models/plamo.cpp",
+    "src/src/models/plamo2.cpp",
+    "src/src/models/plamo3.cpp",
+    "src/src/models/plm.cpp",
+    "src/src/models/pockettts.cpp",
+    "src/src/models/qwen.cpp",
+    "src/src/models/qwen2.cpp",
+    "src/src/models/qwen2moe.cpp",
+    "src/src/models/qwen2vl.cpp",
+    "src/src/models/qwen3.cpp",
+    "src/src/models/qwen35.cpp",
+    "src/src/models/qwen35moe.cpp",
+    "src/src/models/qwen3moe.cpp",
+    "src/src/models/qwen3next.cpp",
+    "src/src/models/qwen3tts.cpp",
+    "src/src/models/qwen3vl.cpp",
+    "src/src/models/qwen3vlmoe.cpp",
+    "src/src/models/qwen4exp.cpp",
+    "src/src/models/raon1-mini.cpp",
+    "src/src/models/refact.cpp",
+    "src/src/models/ricursive.cpp",
+    "src/src/models/rnd1.cpp",
+    "src/src/models/rwkv6-base.cpp",
+    "src/src/models/rwkv6.cpp",
+    "src/src/models/rwkv6qwen2.cpp",
+    "src/src/models/rwkv7-base.cpp",
+    "src/src/models/rwkv7.cpp",
+    "src/src/models/seed-oss.cpp",
+    "src/src/models/sensenova-u1.cpp",
+    "src/src/models/smallthinker.cpp",
+    "src/src/models/smollm3.cpp",
+    "src/src/models/spark2-5.cpp",
+    "src/src/models/stablelm.cpp",
+    "src/src/models/starcoder.cpp",
+    "src/src/models/starcoder2.cpp",
+    "src/src/models/step35.cpp",
+    "src/src/models/t5.cpp",
+    "src/src/models/t5encoder.cpp",
+    "src/src/models/talkie.cpp",
+    "src/src/models/tiny-voca.cpp",
+    "src/src/models/vllm-decision2.cpp",
+    "src/src/models/wavtokenizer-dec.cpp",
+    "src/src/models/xing4-0.cpp",
+    "src/src/models/xverse.cpp",
+    "src/src/models/zaya1.cpp",
+    "src/src/models/zonos3.cpp",
+  ]
+}
+
+cpu_variants = [ "" ]
+if (is_linux && current_cpu == "x64") {
+  config("x86_64_v3") {
+    cflags = [ "-march=x86-64-v3" ]
+  }
+  cpu_variants += [ "_v3" ]
+}
+
+foreach(suffix, cpu_variants) {
+  group("ggml_cpu${suffix}") {
+    public_deps = [
+      ":ggml_cpu_arch${suffix}",
+      ":ggml_cpu_c${suffix}",
+      ":ggml_cpu_cpp${suffix}",
+    ]
+  }
+
+  llama_library("ggml_cpu_arch${suffix}") {
+    if (suffix == "_v3") {
+      cpu_config = ":x86_64_v3"
+    }
+    sources = []
+    if (current_cpu == "x64" || current_cpu == "x86") {
+      sources = [
+        "src/ggml/src/ggml-cpu/arch/x86/quants.c",
+        "src/ggml/src/ggml-cpu/arch/x86/repack.cpp",
+      ]
+    } else if (current_cpu == "arm64" || current_cpu == "arm") {
+      sources = [
+        "src/ggml/src/ggml-cpu/arch/arm/quants.c",
+        "src/ggml/src/ggml-cpu/arch/arm/repack.cpp",
+      ]
+    }
+  }
+
+  llama_library("ggml_cpu_c${suffix}") {
+    if (suffix == "_v3") {
+      cpu_config = ":x86_64_v3"
+    }
+    sources = [
+      "src/ggml/src/ggml-cpu/ggml-cpu.c",
+      "src/ggml/src/ggml-cpu/quants.c",
+    ]
+  }
+  llama_library("ggml_cpu_cpp${suffix}") {
+    if (suffix == "_v3") {
+      cpu_config = ":x86_64_v3"
+    }
+    sources = [
+      "src/ggml/src/ggml-cpu/amx/amx.cpp",
+      "src/ggml/src/ggml-cpu/amx/mmq.cpp",
+      "src/ggml/src/ggml-cpu/binary-ops.cpp",
+      "src/ggml/src/ggml-cpu/ggml-cpu.cpp",
+      "src/ggml/src/ggml-cpu/hbm.cpp",
+      "src/ggml/src/ggml-cpu/ops.cpp",
+      "src/ggml/src/ggml-cpu/repack.cpp",
+      "src/ggml/src/ggml-cpu/tiled/tiled-kernel.cpp",
+      "src/ggml/src/ggml-cpu/tiled/tiled.cpp",
+      "src/ggml/src/ggml-cpu/traits.cpp",
+      "src/ggml/src/ggml-cpu/unary-ops.cpp",
+      "src/ggml/src/ggml-cpu/vec.cpp",
+    ]
+  }
+}
+
+copy("license") {
+  sources = [ "LICENSE" ]
+  outputs = [ "$root_out_dir/licenses/crOffice/llama.cpp-LICENSE" ]
+}

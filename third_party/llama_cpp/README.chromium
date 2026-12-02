@@ -1,0 +1,20 @@
+Name: llama.cpp (including ggml)
+URL: https://github.com/ggml-org/llama.cpp
+Version: 1.1.0
+Revision: 074f1f3f730c1d17f34645d62c1859c74bedbdd8
+License: MIT
+License File: LICENSE
+Shipped: yes
+Security Critical: yes
+
+Linux CPU inference. The src/ directory contains the upstream inference, vocabulary,
+model graph and ggml CPU sources. CLI, server, training tools and optional hardware
+backends are excluded. The two version headers are expanded from the upstream
+templates. BUILD.gn uses the Chromium target architecture and toolchain.
+Local change: define kpool_layout before the owning constructor in
+llama-memory-hybrid-idx.cpp so libc++ can instantiate exception cleanup.
+Local change: register signature-matching adapters for typed row conversion
+and dot product kernels in ggml.c and ggml-cpu.c for Chromium's indirect-call CFI.
+Local change: dispatch the x86 Q4_K, Q5_K and Q6_K dot products to the
+upstream AVX2/FMA implementations when the baseline Linux x64 build runs
+on a capable CPU.

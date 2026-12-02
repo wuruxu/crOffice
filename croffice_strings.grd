@@ -1,0 +1,268 @@
+<?xml version='1.0' encoding='utf-8'?>
+<grit latest_public_release="0" current_release="1" source_lang_id="en" enc_check="möl">
+  <outputs>
+    <output filename="grit/croffice_strings.h" type="rc_header">
+      <emit emit_type="prepend"></emit>
+    </output>
+    <output filename="croffice_strings_en-US.pak" type="data_package" lang="en" />
+    <output filename="croffice_strings_ja.pak" type="data_package" lang="ja" />
+    <output filename="croffice_strings_ko.pak" type="data_package" lang="ko" />
+    <output filename="croffice_strings_zh-CN.pak" type="data_package" lang="zh-CN" />
+    <output filename="croffice_strings_zh-TW.pak" type="data_package" lang="zh-TW" />
+    <output filename="croffice_strings_zh-HK.pak" type="data_package" lang="zh-HK" />
+    <output filename="croffice_strings_ar.pak" type="data_package" lang="ar" />
+    <output filename="croffice_strings_fr.pak" type="data_package" lang="fr" />
+    <output filename="croffice_strings_ru.pak" type="data_package" lang="ru" />
+    <output filename="croffice_strings_es.pak" type="data_package" lang="es" />
+    <output filename="croffice_strings_pt-BR.pak" type="data_package" lang="pt-BR" />
+    <output filename="croffice_strings_pt-PT.pak" type="data_package" lang="pt-PT" />
+    <output filename="croffice_strings_fr-CA.pak" type="data_package" lang="fr-CA" />
+    <output filename="croffice_strings_es-419.pak" type="data_package" lang="es-419" />
+  </outputs>
+  <translations>
+    <file path="translations/ja.xtb" lang="ja" />
+    <file path="translations/ko.xtb" lang="ko" />
+    <file path="translations/zh-CN.xtb" lang="zh-CN" />
+    <file path="translations/zh-TW.xtb" lang="zh-TW" />
+    <file path="translations/zh-HK.xtb" lang="zh-HK" />
+    <file path="translations/ar.xtb" lang="ar" />
+    <file path="translations/fr.xtb" lang="fr" />
+    <file path="translations/ru.xtb" lang="ru" />
+    <file path="translations/es.xtb" lang="es" />
+    <file path="translations/pt-BR.xtb" lang="pt-BR" />
+    <file path="translations/pt-PT.xtb" lang="pt-PT" />
+    <file path="translations/fr-CA.xtb" lang="fr-CA" />
+    <file path="translations/es-419.xtb" lang="es-419" />
+  </translations>
+  <release seq="1">
+    <includes first_id="31100">
+      <include name="IDR_CROFFICE_WRITER_ICON" file="icons/writer.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_CALC_ICON" file="icons/calc.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_SLIDE_ICON" file="icons/slide.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_APP_ICON" file="crOffice.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_WORD_SCRIPT" file="script/word_api.js" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_NEW" file="icons/elementary/adddirect.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_OPEN" file="icons/elementary/open.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_SAVE" file="icons/elementary/save.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_CUT" file="icons/elementary/cut.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_COPY" file="icons/elementary/copy.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_PASTE" file="icons/elementary/paste.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_UNDO" file="icons/elementary/undo.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_REDO" file="icons/elementary/redo.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_INSERT_TABLE" file="icons/elementary/inserttable.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_BOLD" file="icons/elementary/bold.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_ITALIC" file="icons/elementary/italic.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_UNDERLINE" file="icons/elementary/underline.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_STRIKE" file="icons/elementary/strikeout.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_FONT_COLOR" file="icons/elementary/color.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_HIGHLIGHT" file="icons/elementary/backcolor.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_ALIGN_LEFT" file="icons/elementary/alignleft.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_ALIGN_CENTER" file="icons/elementary/alignhorizontalcenter.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_ALIGN_RIGHT" file="icons/elementary/alignright.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_ALIGN_JUSTIFIED" file="icons/elementary/alignblock.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_INCREASE_INDENT" file="icons/elementary/incrementindent.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_DECREASE_INDENT" file="icons/elementary/decrementindent.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_INCREASE_SPACING" file="icons/elementary/paraspaceincrease.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_DECREASE_SPACING" file="icons/elementary/paraspacedecrease.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_LINE_SPACING" file="icons/elementary/spacepara15.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_WRAP_TEXT" file="icons/elementary/wraptext.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_ALIGN_TOP" file="icons/elementary/aligntop.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_ALIGN_MIDDLE" file="icons/elementary/alignverticalcenter.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_ALIGN_BOTTOM" file="icons/elementary/alignbottom.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_PERCENT_FORMAT" file="icons/elementary/numberformatpercent.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_DECIMAL_FORMAT" file="icons/elementary/numberformatdecimal.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_DATE_FORMAT" file="icons/elementary/numberformatdate.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_NUMBER_FORMAT" file="icons/elementary/numberformatstandard.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_RECALCULATE" file="icons/elementary/calculate.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_ROW_HEIGHT" file="icons/elementary/rowheight.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_COLUMN_WIDTH" file="icons/elementary/columnwidth.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_CANCEL" file="icons/elementary/cancel.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_APPLY_INPUT" file="icons/elementary/ok.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_NAVIGATION" file="icons/elementary/navigator.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_PREVIOUS" file="icons/elementary/previouspage.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_NEXT" file="icons/elementary/nextpage.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_SHAPE_FILL" file="icons/elementary/backgroundcolor.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_GROW_FONT" file="icons/elementary/grow.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_SHRINK_FONT" file="icons/elementary/shrink.svg" type="BINDATA" />
+    </includes>
+    <messages first_id="31000">
+      <message name="IDS_CROFFICE_OPEN" desc="Office editor: open">Open…</message>
+      <message name="IDS_CROFFICE_SAVE" desc="Office editor: save">Save</message>
+      <message name="IDS_CROFFICE_SAVE_AS" desc="Office editor: save as">Save as…</message>
+      <message name="IDS_CROFFICE_UNDO" desc="Office editor: undo">Undo</message>
+      <message name="IDS_CROFFICE_REDO" desc="Office editor: redo">Redo</message>
+      <message name="IDS_CROFFICE_PREVIOUS" desc="Office editor: previous">Previous</message>
+      <message name="IDS_CROFFICE_NEXT" desc="Office editor: next">Next</message>
+      <message name="IDS_CROFFICE_DISCARD" desc="Office editor: discard">Discard changes</message>
+      <message name="IDS_CROFFICE_CANCEL" desc="Office editor: cancel">Cancel</message>
+      <message name="IDS_CROFFICE_PARAGRAPH" desc="Office editor: paragraph">Paragraph</message>
+      <message name="IDS_CROFFICE_SLIDE" desc="Office editor: slide">Slide</message>
+      <message name="IDS_CROFFICE_OPENING" desc="Office editor: opening">Opening…</message>
+      <message name="IDS_CROFFICE_SAVING" desc="Office editor: saving">Saving…</message>
+      <message name="IDS_CROFFICE_OPEN_ERROR" desc="Office editor: open error">Could not open the Office document.</message>
+      <message name="IDS_CROFFICE_SAVE_ERROR" desc="Office editor: save error">Could not save the document.</message>
+      <message name="IDS_CROFFICE_CONFLICT" desc="Office editor: conflict">The file has changed on disk. Save a copy to keep your edits.</message>
+      <message name="IDS_CROFFICE_UNSAVED" desc="Office editor: unsaved">Save changes before continuing?</message>
+      <message name="IDS_CROFFICE_EMPTY" desc="Office editor: empty">No editable text was found.</message>
+      <message name="IDS_CROFFICE_NEW" desc="Create a blank Word document">New document</message>
+      <message name="IDS_CROFFICE_UNTITLED" desc="Title of a new unsaved document">Untitled</message>
+      <message name="IDS_CROFFICE_BOLD" desc="Apply bold to the selection">Bold</message>
+      <message name="IDS_CROFFICE_ITALIC" desc="Apply italic to the selection">Italic</message>
+      <message name="IDS_CROFFICE_FILE" desc="File menu">File</message>
+      <message name="IDS_CROFFICE_HOME" desc="Office editing ribbon tab">Home</message>
+      <message name="IDS_CROFFICE_VIEW" desc="Office view ribbon tab">View</message>
+      <message name="IDS_CROFFICE_RIBBON" desc="Checkable window menu item for the ribbon">Show ribbon</message>
+      <message name="IDS_CROFFICE_FULLSCREEN" desc="Toggle full-screen mode">Full screen</message>
+      <message name="IDS_CROFFICE_NAVIGATION" desc="Page or slide navigation pane">Navigation pane</message>
+      <message name="IDS_CROFFICE_FIT_WIDTH" desc="Fit document page width to the viewport">Fit to width</message>
+      <message name="IDS_CROFFICE_ACTUAL_SIZE" desc="Display a page at 100 percent zoom">Actual size</message>
+      <message name="IDS_CROFFICE_PAGE_NUMBER" desc="Page number in document navigation">Page <ph name="number">$1<ex>3</ex></ph></message>
+      <message name="IDS_CROFFICE_SLIDE_NUMBER" desc="Slide number in presentation navigation">Slide <ph name="number">$1<ex>3</ex></ph></message>
+      <message name="IDS_CROFFICE_TOOLBARS" desc="Show or hide the standard and context toolbars">Show toolbars</message>
+      <message name="IDS_CROFFICE_MODIFIED" desc="Status bar: document has not been saved">Unsaved</message>
+      <message name="IDS_CROFFICE_SAVED" desc="Status bar: all changes saved">Saved</message>
+      <message name="IDS_CROFFICE_ZOOM" desc="Accessible name of document zoom slider">Zoom</message>
+      <message name="IDS_CROFFICE_ZOOM_IN" desc="Increase document zoom">Zoom in</message>
+      <message name="IDS_CROFFICE_ZOOM_OUT" desc="Decrease document zoom">Zoom out</message>
+      <message name="IDS_CROFFICE_PATH_IN_USE" desc="Save As destination is in use by a different document tab">This file is open in another tab. Choose a different name.</message>
+      <message name="IDS_CROFFICE_EDIT" desc="Edit menu">Edit</message>
+      <message name="IDS_CROFFICE_FONT" desc="Typeface control in the formatting toolbar">Font name</message>
+      <message name="IDS_CROFFICE_FONT_SIZE" desc="Font size in points">Font size</message>
+      <message name="IDS_CROFFICE_MIXED" desc="Selection has multiple formatting values">Mixed</message>
+      <message name="IDS_CROFFICE_ALIGN_LEFT" desc="Left-align paragraph">Align left</message>
+      <message name="IDS_CROFFICE_ALIGN_CENTER" desc="Center paragraph">Center horizontally</message>
+      <message name="IDS_CROFFICE_ALIGN_RIGHT" desc="Right-align paragraph">Align right</message>
+      <message name="IDS_CROFFICE_ABOUT" desc="Title bar menu item and about dialog title">About</message>
+      <message name="IDS_CROFFICE_ABOUT_TITLE" desc="Title of the About dialog and About settings page">About crOffice</message>
+      <message name="IDS_CROFFICE_AUTHOR" desc="Label for the application author in the About page">Author</message>
+      <message name="IDS_CROFFICE_CLOSE" desc="Text in the crOffice application.">Close</message>
+      <message name="IDS_CROFFICE_COPIED" desc="Confirmation after copying text to the clipboard">Copied</message>
+      <message name="IDS_CROFFICE_GENERAL" desc="General settings navigation item">General</message>
+      <message name="IDS_CROFFICE_INSTALL_ON_DEVICE" desc="Linux application-menu item for installing a launcher for crOffice.">Install on device</message>
+      <message name="IDS_CROFFICE_INSTALL_ON_DEVICE_FAILED" desc="Error shown when the crOffice Linux launcher could not be installed.">crOffice could not be installed on this device.</message>
+      <message name="IDS_CROFFICE_INSTALL_ON_DEVICE_SUCCESS" desc="Confirmation shown after installing the crOffice Linux launcher.">crOffice was installed on this device.</message>
+      <message name="IDS_CROFFICE_INTERFACE" desc="Interface settings or open button in crOffice.">Interface</message>
+      <message name="IDS_CROFFICE_LANGUAGE" desc="Label for the application language setting">Language</message>
+      <message name="IDS_CROFFICE_LANGUAGE_RESTART" desc="Hint shown after the application language setting">Restart crOffice to apply language changes.</message>
+      <message name="IDS_CROFFICE_PROJECT" desc="Label before the project URL in the About page">Project:</message>
+      <message name="IDS_CROFFICE_SETTINGS" desc="Title bar menu item and settings dialog title">Settings</message>
+      <message name="IDS_CROFFICE_STYLE" desc="Label for the application style setting">Style</message>
+      <message name="IDS_CROFFICE_SYSTEM_LANGUAGE" desc="Language option that follows the operating system">System default</message>
+      <message name="IDS_CROFFICE_THEME_DARK" desc="Tooltip for selecting the dark theme">Use dark theme</message>
+      <message name="IDS_CROFFICE_THEME_LIGHT" desc="Tooltip for selecting the light theme">Use light theme</message>
+      <message name="IDS_CROFFICE_THEME_SETTING_DARK" desc="Dark application theme setting">Dark</message>
+      <message name="IDS_CROFFICE_THEME_SETTING_LIGHT" desc="Light application theme setting">Light</message>
+      <message name="IDS_CROFFICE_THEME_SETTING_SYSTEM" desc="Theme setting that follows the operating system">Follow system theme</message>
+      <message name="IDS_CROFFICE_THEME_SYSTEM" desc="Tooltip for following the system theme">Use system theme</message>
+      <message name="IDS_CROFFICE_ABOUT_DESCRIPTION" desc="Office application description">crOffice is an office suite for editing Word documents, Excel workbooks, and PowerPoint presentations.</message>
+      <message name="IDS_CROFFICE_ABOUT_BUILD_TIME" desc="Build timestamp in MMddHHmm format shown below the version in About">Build time: <ph name="BUILD_TIME"><ex>09161430</ex>$1</ph></message>
+      <message name="IDS_CROFFICE_FORMAT_REFERENCE" desc="Published Microsoft implementation reference for the document engine">Format reference: <ph name="DOCUMENT">$1</ph>, revision <ph name="REVISION">$2</ph> (<ph name="DATE">$3</ph>)</message>
+      <message name="IDS_CROFFICE_RECALC_PENDING" desc="Spreadsheet formula needs recalculation">Recalculation pending</message>
+      <message name="IDS_CROFFICE_STALE_VALUE" desc="Last calculated spreadsheet value while a new calculation is pending"><ph name="VALUE">$1<ex>42</ex></ph> (recalculation pending)</message>
+      <message name="IDS_CROFFICE_TRUE" desc="Spreadsheet boolean value">TRUE</message>
+      <message name="IDS_CROFFICE_FALSE" desc="Spreadsheet boolean value">FALSE</message>
+      <message name="IDS_CROFFICE_SHOW_CROP_MARKS" desc="View menu toggle for the four marks indicating Word page margins">Show crop marks</message>
+      <message name="IDS_CROFFICE_UPDATE_TOC_PAGES" desc="Word table of contents page update command">Update page numbers in table of contents</message>
+      <message name="IDS_CROFFICE_UPDATE_TOC" desc="Word table of contents full update command">Update entire table of contents</message>
+      <message name="IDS_CROFFICE_TOC_FAILED" desc="Word table of contents update failure">This table of contents could not be updated.</message>
+      <message name="IDS_CROFFICE_FILL_FORMS" desc="Word legacy form field setting or command">Restrict editing to filling in forms</message>
+      <message name="IDS_CROFFICE_CHECKBOX_PROPERTIES" desc="Word legacy form field setting or command">Check box properties</message>
+      <message name="IDS_CROFFICE_DEFAULT_CHECKED" desc="Word legacy form field setting or command">Checked by default</message>
+      <message name="IDS_CROFFICE_FIELD_ENABLED" desc="Word legacy form field setting or command">Enable this field</message>
+      <message name="IDS_CROFFICE_FORM_FAILED" desc="Word legacy form field setting or command">Could not change form protection.</message>
+      <message name="IDS_CROFFICE_FILTER_COLUMN" desc="Worksheet column filter">Filter column</message>
+      <message name="IDS_CROFFICE_CLEAR_FILTER" desc="Worksheet column filter">Clear filter</message>
+      <message name="IDS_CROFFICE_FILTER_BLANKS" desc="Worksheet column filter">(Blanks)</message>
+      <message name="IDS_CROFFICE_FILTER_FAILED" desc="Worksheet column filter">The filter could not be applied.</message>
+      <message name="IDS_CROFFICE_SLIDE_SHOW" desc="Start the slide show from the first slide">Start slide show</message>
+    </messages>
+    <messages first_id="31200">
+      <message name="IDS_CROFFICE_CELL_TOO_LONG" desc="Excel cell text length limit">A cell can contain up to 32,767 characters. Shorten the text before saving.</message>
+      <message name="IDS_CROFFICE_INVALID_CELL" desc="Spreadsheet cell validation">This value is not allowed in this cell.</message>
+      <message name="IDS_CROFFICE_WARN_CELL" desc="Spreadsheet cell validation">This value breaks the cell’s rule. Keep it anyway?</message>
+      <message name="IDS_CROFFICE_INFO_CELL" desc="Spreadsheet cell validation">This value differs from the suggested input.</message>
+      <message name="IDS_CROFFICE_KEEP_VALUE" desc="Spreadsheet cell validation">Keep value</message>
+      <message name="IDS_CROFFICE_RUN_SCRIPT" desc="Document script file chooser title">Run script</message>
+      <message name="IDS_CROFFICE_SCRIPT_ARGUMENT" desc="Word script diagnostic">Check the arguments passed to the script operation.</message>
+      <message name="IDS_CROFFICE_SCRIPT_READ_ONLY" desc="Word script diagnostic">The script tried to edit protected content.</message>
+      <message name="IDS_CROFFICE_SCRIPT_RANGE" desc="Word script diagnostic">The text range has changed. Get a new range and try again.</message>
+      <message name="IDS_CROFFICE_SCRIPT_FAILED" desc="Word script error">The script could not be applied.</message>
+      <message name="IDS_CROFFICE_SCRIPT_STALE" desc="Word script target changed">The document or selection changed. Run the script again.</message>
+      <message name="IDS_CROFFICE_STRIKE" desc="Toggle strikethrough on the selected text">Strikethrough</message>
+      <message name="IDS_CROFFICE_HIGHLIGHT" desc="Apply the last highlight color or choose a highlight color">Text Highlight</message>
+      <message name="IDS_CROFFICE_ALIGN_JUSTIFIED" desc="Justify command">Justify</message>
+      <message name="IDS_CROFFICE_RECALCULATE" desc="Recalculate Workbook command">Recalculate Workbook</message>
+      <message name="IDS_CROFFICE_ADD_WORKSHEET" desc="Button after the worksheet tabs">Add worksheet</message>
+      <message name="IDS_CROFFICE_UNDERLINE" desc="Document formatting toolbar control">Underline</message>
+      <message name="IDS_CROFFICE_CLEAR_HIGHLIGHT" desc="Document formatting toolbar control">Clear highlight</message>
+      <message name="IDS_CROFFICE_FORMULA_BAR" desc="Document formatting toolbar control">Formula bar</message>
+      <message name="IDS_CROFFICE_ROW_HEIGHT" desc="Document formatting toolbar control">Row height (pt)</message>
+      <message name="IDS_CROFFICE_COLUMN_WIDTH" desc="Document formatting toolbar control">Column width (characters)</message>
+      <message name="IDS_CROFFICE_SHAPE" desc="Selectable presentation shape">Shape</message>
+      <message name="IDS_CROFFICE_SHAPE_FILL" desc="Change the selected presentation shape fill color">Shape fill</message>
+      <message name="IDS_CROFFICE_NUMBER_FORMAT" desc="Spreadsheet number format menu">Number format</message>
+      <message name="IDS_CROFFICE_DECIMAL_FORMAT" desc="Spreadsheet number format menu">Number (2 decimals)</message>
+      <message name="IDS_CROFFICE_PERCENT_FORMAT" desc="Spreadsheet number format menu">Percentage</message>
+      <message name="IDS_CROFFICE_PIVOT_REFRESH_FAILED" desc="PivotTable refresh failure">This PivotTable layout or data source could not be refreshed.</message>
+      <message name="IDS_CROFFICE_INSERT_TABLE" desc="Writer toolbar command or dialog label">Insert table</message>
+      <message name="IDS_CROFFICE_TABLE_ROWS" desc="Writer toolbar command or dialog label">Rows</message>
+      <message name="IDS_CROFFICE_TABLE_COLUMNS" desc="Writer toolbar command or dialog label">Columns</message>
+      <message name="IDS_CROFFICE_FONT_COLOR" desc="Writer toolbar command or dialog label">Font color</message>
+      <message name="IDS_CROFFICE_INCREASE_INDENT" desc="Writer toolbar command or dialog label">Increase indent</message>
+      <message name="IDS_CROFFICE_DECREASE_INDENT" desc="Writer toolbar command or dialog label">Decrease indent</message>
+      <message name="IDS_CROFFICE_INCREASE_SPACING" desc="Writer toolbar command or dialog label">Increase paragraph spacing</message>
+      <message name="IDS_CROFFICE_DECREASE_SPACING" desc="Writer toolbar command or dialog label">Decrease paragraph spacing</message>
+      <message name="IDS_CROFFICE_LINE_SPACING" desc="Writer toolbar command or dialog label">Line spacing</message>
+      <message name="IDS_CROFFICE_PARAGRAPH_STYLE" desc="Writer toolbar command or dialog label">Paragraph style</message>
+      <message name="IDS_CROFFICE_STYLE_FAILED" desc="Writer toolbar command or dialog label">The paragraph style could not be applied.</message>
+      <message name="IDS_CROFFICE_UNDERLINE_SINGLE" desc="Writer underline menu item">Single underline</message>
+      <message name="IDS_CROFFICE_UNDERLINE_DOUBLE" desc="Writer underline menu item">Double underline</message>
+      <message name="IDS_CROFFICE_UNDERLINE_WORDS" desc="Writer underline menu item">Underline words only</message>
+      <message name="IDS_CROFFICE_UNDERLINE_NONE" desc="Writer underline menu item">Remove underline</message>
+      <message name="IDS_CROFFICE_NAMED_FONT_SIZES" desc="Conventional Chinese type sizes, largest first. Preserve the pipe separators.">42|36|26|24|22|18|16|15|14|12|10.5|9|7.5|6.5|5.5|5</message>
+      <message name="IDS_CROFFICE_WRAP_TEXT" desc="Spreadsheet or presentation toolbar command">Wrap text</message>
+      <message name="IDS_CROFFICE_ALIGN_TOP" desc="Spreadsheet or presentation toolbar command">Align top</message>
+      <message name="IDS_CROFFICE_ALIGN_MIDDLE" desc="Spreadsheet or presentation toolbar command">Center vertically</message>
+      <message name="IDS_CROFFICE_ALIGN_BOTTOM" desc="Spreadsheet or presentation toolbar command">Align bottom</message>
+      <message name="IDS_CROFFICE_DATE_FORMAT" desc="Spreadsheet or presentation toolbar command">Date format</message>
+      <message name="IDS_CROFFICE_APPLY_INPUT" desc="Spreadsheet or presentation toolbar command">Accept input</message>
+      <message name="IDS_CROFFICE_GROW_FONT" desc="Spreadsheet or presentation toolbar command">Increase font size</message>
+      <message name="IDS_CROFFICE_SHRINK_FONT" desc="Spreadsheet or presentation toolbar command">Decrease font size</message>
+      <message name="IDS_CROFFICE_CELL_BACKGROUND" desc="Spreadsheet cell background color">Cell background color</message>
+      <message name="IDS_CROFFICE_FIT_SLIDE" desc="Fit and center the whole slide in the editing viewport">Fit slide to window</message>
+      <message name="IDS_CROFFICE_PLAY_FROM_SLIDE" desc="Thumbnail context menu action that starts playback at this exact slide">Start slide show from this slide</message>
+      <message name="IDS_CROFFICE_AI_COMMAND" desc="Local Qwen document editing">Edit with Qwen</message>
+      <message name="IDS_CROFFICE_AI_WORD_HINT" desc="Local Qwen document editing">Describe the Word edit</message>
+      <message name="IDS_CROFFICE_AI_ENABLE_EVEN" desc="Confirm a Word header or footer edit">Enable different odd and even headers and footers? Other even-page content will keep its current appearance.</message>
+      <message name="IDS_CROFFICE_AI_REPLACE_STORY" desc="Confirm a Word header or footer edit">Replace the entire header or footer, including its fields, pictures and layout?</message>
+      <message name="IDS_CROFFICE_AI_SHEET_HINT" desc="Local Qwen document editing">Specify the calculation, range and destination cell</message>
+      <message name="IDS_CROFFICE_AI_WORKING" desc="Local Qwen document editing">Interpreting…</message>
+      <message name="IDS_CROFFICE_AI_OFFLINE" desc="Local Qwen document editing">Could not load Qwen3.5. Set --qwen-model to a local text GGUF file.</message>
+      <message name="IDS_CROFFICE_AI_RESPONSE_ERROR" desc="Local Qwen document editing">Local AI inference failed. Try the instruction again.</message>
+      <message name="IDS_CROFFICE_AI_UNSUPPORTED" desc="Local Qwen document editing">This instruction is unsupported or needs more detail.</message>
+      <message name="IDS_CROFFICE_AI_SELECT_TEXT" desc="Local Qwen document editing">Select text in one editable paragraph first.</message>
+      <message name="IDS_CROFFICE_AI_TOO_LONG" desc="Local Qwen document editing">The instruction or resulting edit is too long.</message>
+      <message name="IDS_CROFFICE_AI_STALE" desc="Local Qwen document editing">The editing target changed. Send the instruction again.</message>
+      <message name="IDS_CROFFICE_AI_CELL_REJECTED" desc="Local Qwen document editing">The worksheet rejected the formula at the destination cell.</message>
+      <message name="IDS_CROFFICE_AI_NO_MATCH" desc="Local Qwen document editing">No matching text found.</message>
+      <message name="IDS_CROFFICE_AI_UNCHANGED" desc="Local Qwen document editing">The requested edit is already in place.</message>
+      <message name="IDS_CROFFICE_AI_APPLIED" desc="Local Qwen document editing">Edit applied.</message>
+      <message name="IDS_CROFFICE_REJECT_DELETIONS" desc="Word revision review">Reject text deletions in document body</message>
+      <message name="IDS_CROFFICE_REJECT_DELETIONS_FAILED" desc="Word revision review">Could not restore deleted text.</message>
+      <message name="IDS_CROFFICE_ACCEPT_FORMATTING" desc="Review formatting revisions in Word">Accept all character formatting changes in document body</message>
+      <message name="IDS_CROFFICE_REJECT_FORMATTING" desc="Review formatting revisions in Word">Reject all character formatting changes in document body</message>
+      <message name="IDS_CROFFICE_FORMAT_REVIEW_FAILED" desc="Review formatting revisions in Word">Could not update formatting revisions.</message>
+      <message name="IDS_CROFFICE_SORT_ASCENDING" desc="Worksheet sort indicator before priority number">Ascending, priority</message>
+      <message name="IDS_CROFFICE_SORT_DESCENDING" desc="Worksheet sort indicator before priority number">Descending, priority</message>
+      <message name="IDS_CROFFICE_ACCEPT_INSERTIONS" desc="Office document command or status">Accept text insertions in document body</message>
+      <message name="IDS_CROFFICE_REJECT_INSERTIONS" desc="Office document command or status">Reject text insertions in document body</message>
+      <message name="IDS_CROFFICE_ACCEPT_DELETIONS" desc="Office document command or status">Accept text deletions in document body</message>
+      <message name="IDS_CROFFICE_ACCEPT_PARAGRAPH_FORMAT" desc="Office document command or status">Accept paragraph formatting changes in document body</message>
+      <message name="IDS_CROFFICE_REJECT_PARAGRAPH_FORMAT" desc="Office document command or status">Reject paragraph formatting changes in document body</message>
+      <message name="IDS_CROFFICE_REVISION_FAILED" desc="Office document command or status">Could not update the revisions.</message>
+      <message name="IDS_CROFFICE_APPEND_TABLE_ROW" desc="Office document command or status">Extend table by one row</message>
+      <message name="IDS_CROFFICE_EXTEND_TABLE_FAILED" desc="Office document command or status">Could not extend the table.</message>
+      <message name="IDS_CROFFICE_SPEAKER_NOTES" desc="Office document command or status">Speaker notes</message>
+    </messages>
+  </release>
+</grit>

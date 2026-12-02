@@ -1,0 +1,285 @@
+import("//build/config/ui.gni")
+import("//build/config/linux/pkg_config.gni")
+import("//build/rust/rust_static_library.gni")
+import("//build/util/process_version.gni")
+import("//libcr/locales.gni")
+import("//mojo/public/tools/bindings/mojom.gni")
+import("//tools/grit/grit_rule.gni")
+import("//tools/grit/repack.gni")
+
+assert(is_linux, "The crOffice desktop host currently supports Linux.")
+croffice_locales = libcr_supported_locales + [ "ja", "ko" ]
+
+pkg_config("word_fonts_config") {
+  packages = [ "pangoft2", "fontconfig" ]
+}
+
+mojom("qwen_mojom") {
+  sources = [ "qwen_service.mojom" ]
+}
+
+grit("croffice_strings") {
+  resource_ids = ""
+  source = "croffice_strings.grd"
+  outputs = [
+    "grit/croffice_strings.h",
+    "croffice_strings_en-US.pak",
+  ]
+
+  foreach(locale, croffice_locales) {
+    outputs += [ "croffice_strings_${locale}.pak" ]
+  }
+}
+
+repack("croffice_resources_pak") {
+  sources = [
+    "$root_gen_dir/crOffice/croffice_strings_en-US.pak",
+    "$root_gen_dir/ui/resources/ui_resources_100_percent.pak",
+    "$root_gen_dir/ui/strings/app_locale_settings_en-US.pak",
+    "$root_gen_dir/ui/strings/ax_strings_en-US.pak",
+    "$root_gen_dir/ui/strings/ui_strings_en-US.pak",
+  ]
+
+  output = "$root_out_dir/croffice_resources.pak"
+
+  deps = [
+    ":croffice_strings",
+    "//ui/resources",
+    "//ui/strings",
+  ]
+
+  if (toolkit_views) {
+    sources += [ "$root_gen_dir/ui/views/resources/views_resources_100_percent.pak" ]
+    deps += [ "//ui/views/resources" ]
+  }
+}
+
+foreach(locale, croffice_locales) {
+  repack("croffice_resources_${locale}_pak") {
+    sources = [
+      "$root_gen_dir/crOffice/croffice_strings_${locale}.pak",
+      "$root_gen_dir/ui/strings/app_locale_settings_${locale}.pak",
+      "$root_gen_dir/ui/strings/ax_strings_${locale}.pak",
+      "$root_gen_dir/ui/strings/ui_strings_${locale}.pak",
+    ]
+
+    output = "$root_out_dir/croffice_resources_${locale}.pak"
+
+    deps = [
+      ":croffice_strings",
+      "//ui/strings",
+    ]
+  }
+}
+
+repack("croffice_resources_200_percent_pak") {
+  sources = [ "$root_gen_dir/ui/resources/ui_resources_200_percent.pak" ]
+
+  output = "$root_out_dir/croffice_resources_200_percent.pak"
+
+  deps = [ "//ui/resources" ]
+
+  if (toolkit_views) {
+    sources += [ "$root_gen_dir/ui/views/resources/views_resources_200_percent.pak" ]
+    deps += [ "//ui/views/resources" ]
+  }
+}
+
+
+source_set("xml_row_sink") {
+  sources = [ "engine/xml_row_sink.h" ]
+  public_deps = [ "//build/rust:cxx_cppdeps" ]
+}
+
+rust_static_library("xml_tokens") {
+  crate_root = "engine/xml_tokens.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Required by the generated CXX interface.
+  deps = [
+    ":xml_row_sink",
+    "//third_party/rust/cxx/v1:lib",
+    "//third_party/rust/xml/v1:lib",
+  ]
+}
+
+croffice_engine_sources = [
+  "engine/cell_format.cc",
+  "engine/chart.cc",
+  "engine/metafile.cc",
+  "engine/metafile.h",
+  "engine/model.cc",
+  "engine/model.h",
+  "engine/package.cc",
+  "engine/package.h",
+  "engine/pivot.cc",
+  "engine/presentation.cc",
+  "engine/spreadsheet.cc",
+  "engine/sheet_commands.cc",
+  "engine/sheet_commands.h",
+  "engine/word.cc",
+  "engine/word_format.h",
+  "engine/word_fonts.cc",
+  "engine/word_fonts.h",
+  "engine/xml.cc",
+  "engine/xml.h",
+  "office_document.cc",
+  "office_document.h",
+]
+
+croffice_ui_sources = [
+  "qwen_command.cc",
+  "qwen_command.h",
+  "picture_loader.cc",
+  "picture_loader.h",
+  "script/word_script.cc",
+  "script/word_script.h",
+  "office_editor.h",
+  "office_frame.cc",
+  "office_frame.h",
+  "office_main.cc",
+  "office_settings.cc",
+  "office_settings.h",
+  "office_settings_dialog.cc",
+  "office_window.cc",
+  "office_window.h",
+  "office_workspace.cc",
+  "word_inline_layout.cc",
+  "word_layout.cc",
+  "word_layout.h",
+  "sheet_toolbar.cc",
+  "sheet_toolbar.h",
+  "toolbar_controls.cc",
+  "toolbar_controls.h",
+  "toolbar_fonts.cc",
+  "toolbar_fonts.h",
+  "writer_toolbar.cc",
+  "writer_toolbar.h",
+]
+
+process_version("croffice_version") {
+  process_only = true
+  sources = [ "VERSION" ]
+  template_file = "croffice_version.h.version"
+  output = "$target_gen_dir/croffice_version.h"
+  # Stamp the local time when building a new revision of the application.
+  inputs = croffice_ui_sources + croffice_engine_sources +
+           [ "BUILD.gn", "croffice_strings.grd", "engine/xml_row_sink.h", "engine/xml_tokens.rs" ]
+  extra_args = [
+    "-e",
+    "BUILD_TIME=__import__('time').strftime('%m%d%H%M')",
+  ]
+}
+
+source_set("ooxml_engine") {
+  sources = croffice_engine_sources
+  public_deps = [
+    "//base",
+    "//skia",
+    "//ui/gfx",
+  ]
+  deps = [
+    ":xml_tokens",
+    "//third_party/ots",
+    "//url",
+    "//libcr:svg",
+    "//base:i18n",
+    "//crypto",
+    "//third_party/icu",
+    "//third_party/re2",
+    "//third_party/zlib:minizip",
+    "//third_party/zlib/google:zip",
+  ]
+}
+
+source_set("qwen_service") {
+  sources = [
+    "qwen_edit_check.cc",
+    "qwen_edit_check.h",
+    "qwen_inference.cc",
+    "qwen_inference.h",
+    "qwen_service.cc",
+    "qwen_service.h",
+  ]
+  deps = [
+    ":qwen_mojom",
+    "//base",
+    "//mojo/core/embedder",
+    "//mojo/public/cpp/bindings",
+    "//mojo/public/cpp/platform",
+    "//mojo/public/cpp/system",
+    "//third_party/re2",
+    "third_party/llama_cpp:llama_core",
+  ]
+}
+
+if (current_cpu == "x64") {
+  executable("croffice_qwen_v3") {
+    sources = [ "qwen_service_main.cc" ]
+    deps = [
+      ":qwen_service",
+      "//base",
+      "third_party/llama_cpp:ggml_cpu_v3",
+    ]
+  }
+}
+
+executable("crOffice") {
+  sources = croffice_ui_sources
+  configs += [ ":word_fonts_config", "//build/config/linux/pangocairo", "//v8:external_startup_data" ]
+  deps = [
+    ":croffice_strings",
+    ":croffice_version",
+    ":qwen_mojom",
+    ":qwen_service",
+    "third_party/llama_cpp:llama",
+    "//mojo/public/cpp/platform",
+    "//mojo/public/cpp/system",
+    ":ooxml_engine",
+    "//gin",
+    "//v8:v8_headers",
+    "//base",
+    "//base:i18n",
+    "//base/version_info",
+    "//ui/native_theme",
+    "//base/allocator:buildflags",
+    "//cc/paint",
+    "//chrome/app/vector_icons",
+    "//components/vector_icons",
+    "//components/discardable_memory/service",
+    "//libcr",
+    "//libcr:viz",
+    "//libcr:document_hyphenation",
+    "//third_party/harfbuzz",
+    "//libcr:svg",
+    "//mojo/core/embedder",
+    "//mojo/public/cpp/bindings",
+    "//third_party/icu",
+    "//ui/accessibility",
+    "//ui/aura",
+    "//ui/base",
+    "//ui/base/ime/init",
+    "//ui/color",
+    "//ui/display",
+    "//ui/events",
+    "//ui/gfx",
+    "//ui/gl",
+    "//ui/gl/init",
+    "//ui/linux:display_server_utils",
+    "//ui/linux:linux_ui_factory",
+    "//ui/menus",
+    "//ui/ozone",
+    "//ui/shell_dialogs",
+    "//ui/strings:ui_strings",
+    "//ui/touch_selection",
+    "//ui/views",
+    "//ui/wm",
+  ]
+  data_deps = [ "third_party/llama_cpp:license", ":croffice_resources_pak", ":croffice_resources_200_percent_pak", "//v8:run_mksnapshot_default" ]
+  if (current_cpu == "x64") {
+    data_deps += [ ":croffice_qwen_v3" ]
+  }
+  foreach(locale, croffice_locales) {
+    data_deps += [ ":croffice_resources_${locale}_pak" ]
+  }
+}
