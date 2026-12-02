@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
@@ -14,8 +15,11 @@
 #include "ui/gfx/color_conversions.h"
 #include "ui/gfx/color_utils.h"
 
+#include "third_party/skia/include/utils/SkParse.h"
+
 namespace croffice::ooxml {
 namespace {
+constexpr std::string_view kSvg = "http://schemas.microsoft.com/office/drawing/2016/SVG/main";
 constexpr std::string_view kMc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
 
 std::string ThemeScript(const std::string& language) {
@@ -37,11 +41,15 @@ bool Understands(Node* choice, std::string_view prefix) {
   for (; element; element = element->parent) {
     for (const auto& a : element->attrs) {
       if (a.name != declaration) continue;
+      if (a.value == kSvg) return true;
       if (a.value == "http://schemas.microsoft.com/office/word/2010/wordprocessingShape" ||
           a.value == "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup")
         return SupportsWordShapeChoice(*choice);
-      if (a.value == "http://schemas.microsoft.com/office/powerpoint/2010/main")
-        return First(choice->First(P, "transition"), P, "fade") != nullptr;
+      if (a.value == "http://schemas.microsoft.com/office/powerpoint/2010/main") {
+        auto* transition = choice->First(P, "transition");
+        return First(transition, P, "fade") || First(transition, P, "push") ||
+               First(transition, P, "wipe") || First(transition, P, "split");
+      }
       Ns ns = Namespace(a.value);
       return ns == W || ns == S || ns == P || ns == A;
     }
@@ -119,11 +127,93 @@ double DrawingPercent(std::string_view value, double fallback, double low, doubl
   return std::clamp(number / (percent ? 100.0 : 100000.0), low, high);
 }
 
+std::string EmbeddedImage(const Package& package, const Relationships& links, Node* blip, bool svg) {
+  auto link = links.find(Attr(blip, "embed", Ns::kOfficeRel));
+  if (link == links.end() || link->second.external || !link->second.Is("image")) return {};
+  const auto type = package.Type(link->second.target);
+  return (svg ? type == "image/svg+xml" : type == "image/png" || type == "image/gif" || type == "image/jpeg" ||
+      type == "image/wmf" || type == "image/x-wmf" || type == "image/emf" || type == "image/x-emf") ?
+      link->second.target : std::string();
+}
+
+std::string EmbeddedSvg(const Package& package, const Relationships& links, Node* blip) {
+  auto svg = EmbeddedImage(package, links, blip, true);
+  if (auto* extensions = First(blip, A, "extLst")) {
+    for (auto* ext : extensions->All(A, "ext")) {
+      for (const auto& item : ext->children) {
+        if (item->Local() == "svgBlip" && item->uri == kSvg) {
+          if (auto part = EmbeddedImage(package, links, item.get(), true); !part.empty()) svg = std::move(part);
+        }
+      }
+    }
+  }
+  return svg;
+}
+
 gfx::RectF PictureSource(Node* fill) {
   auto* crop = First(fill, A, "srcRect");
   auto edge = [&](const char* key) { return DrawingPercent(Attr(crop, key), 0, -100, 100); };
   double left = edge("l"), top = edge("t");
   return gfx::RectF(left, top, 1 - left - edge("r"), 1 - top - edge("b"));
+}
+
+std::optional<SlideGeometry::Kind> PresetShape(std::string_view preset) {
+  using Kind = SlideGeometry::Kind;
+  static constexpr std::pair<std::string_view, Kind> presets[] = {
+      {"actionButtonForwardNext", Kind::kActionNext}, {"actionButtonBackPrevious", Kind::kActionPrevious},
+      {"actionButtonHome", Kind::kActionHome}, {"sun", Kind::kSun}, {"star5", Kind::kStar5}, {"hexagon", Kind::kHexagon}, {"rect", Kind::kRectangle}, {"roundRect", Kind::kRoundedRectangle}, {"ellipse", Kind::kEllipse},
+      {"line", Kind::kLine}, {"straightConnector1", Kind::kLine}, {"bentConnector3", Kind::kLine}, {"triangle", Kind::kTriangle},
+      {"diamond", Kind::kDiamond}, {"rightArrow", Kind::kRightArrow}, {"chevron", Kind::kChevron},
+      {"leftArrow", Kind::kLeftArrow}, {"upArrow", Kind::kUpArrow}, {"downArrow", Kind::kDownArrow},
+      {"leftRightArrow", Kind::kLeftRightArrow}, {"parallelogram", Kind::kParallelogram},
+      {"trapezoid", Kind::kTrapezoid}, {"flowChartProcess", Kind::kRectangle}, {"flowChartDecision", Kind::kDiamond},
+      {"flowChartExtract", Kind::kTriangle}, {"flowChartDelay", Kind::kDelay},
+      {"wedgeRoundRectCallout", Kind::kCallout}, {"pie", Kind::kPie}};
+  auto match = std::ranges::find_if(presets, [&](const auto& entry) { return entry.first == preset; });
+  if (match == std::end(presets)) return {};
+  return match->second;
+}
+
+void ApplyPresetAdjustments(Node* preset, SlideGeometry& shape) {
+  using Kind = SlideGeometry::Kind;
+  const Kind kind = shape.kind;
+  shape.adjustment = kind == Kind::kStar5 ? .19098f : .5f;
+  if (kind == Kind::kRoundedRectangle) shape.adjustment = 16667.f / 100000;
+  if (kind == Kind::kTrapezoid || kind == Kind::kParallelogram || kind == Kind::kHexagon || kind == Kind::kSun) shape.adjustment = .25f;
+  if (kind == Kind::kPie || kind == Kind::kCallout) {
+    shape.adjustment = kind == Kind::kPie ? 0.f : -.20833f;
+    shape.head_adjustment = kind == Kind::kPie ? 270.f : .625f;
+  }
+  if (auto* guides = First(preset, A, "avLst")) {
+    for (auto* guide : guides->All(A, "gd")) {
+      auto formula = guide->Attr("fmla");
+      int value;
+      if (!formula.starts_with("val ") || !base::StringToInt(std::string_view(formula).substr(4), &value)) continue;
+      auto name = guide->Attr("name");
+      const float guide_value = kind == Kind::kPie ? std::clamp(value, 0, 21599999) / 60000.f : value / 100000.f;
+      if (name == "adj" || name == "adj1") shape.adjustment = guide_value;
+      if (name == "adj2") shape.head_adjustment = guide_value;
+      if (name == "adj3" && kind == Kind::kCallout) shape.corner = guide_value;
+    }
+  }
+}
+
+float ReadSoftEdge(Node* effects) {
+  int64_t radius;
+  if (!base::StringToInt64(Attr(First(effects, A, "softEdge"), "rad"), &radius)) return 0;
+  return std::clamp(radius / 9525., 0., 32000.);
+}
+
+std::optional<SkColor> PresetColor(std::string name) {
+  if (name.starts_with("dk")) name.replace(0, 2, "dark");
+  else if (name.starts_with("lt")) name.replace(0, 2, "light");
+  else if (name.starts_with("med") && name.size() > 3 && base::IsAsciiUpper(name[3]))
+    name.replace(0, 3, "medium");
+  name = base::ToLowerASCII(name);
+  base::ReplaceSubstringsAfterOffset(&name, 0, "grey", "gray");
+  if (name == "lightgray") name = "lightgrey";  // Spelling in Skia's named-color table.
+  SkColor color;
+  return SkParse::FindNamedColor(name.c_str(), name.size(), &color) ? std::optional(color) : std::nullopt;
 }
 
 uint32_t ApplyDrawingColorTransforms(Node* source, uint32_t color) {
@@ -176,6 +266,44 @@ static DrawingLinePattern::Dash LineDash(std::string_view value) {
   if (value == "sysDashDot") return Dash::kSystemDashDot;
   if (value == "sysDashDotDot") return Dash::kSystemDashDotDot;
   return Dash::kSolid;
+}
+
+std::optional<DrawingShadow> ReadDrawingShadow(Node* node, std::optional<uint32_t> color) {
+  if (!node || !color) return {};
+  auto units = [&](const char* key) {
+    int64_t value = 0;
+    base::StringToInt64(node->Attr(key), &value);
+    return value;
+  };
+  const double angle = units("dir") * (std::numbers::pi / 10800000.);
+  const double distance = std::clamp(units("dist") / 9525., 0., 32768.);
+  return DrawingShadow{static_cast<float>(distance * std::cos(angle)), static_cast<float>(distance * std::sin(angle)),
+      static_cast<float>(std::clamp(units("blurRad") / 9525., 0., 1024.)), *color,
+      node->Attr("rotWithShape") != "0" && node->Attr("rotWithShape") != "false"};
+}
+
+// VML child rectangles are expressed in their containing group's coordinate
+// system. Physical units occur on the outer group, not on its children.
+std::map<std::string, std::string> ShapeStyle(Node* shape) {
+  std::map<std::string, std::string> result;
+  auto style = Attr(shape, "style");
+  for (auto item : base::SplitStringPiece(style, ";", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+    size_t colon = item.find(':');
+    if (colon != item.npos) result.emplace(base::TrimWhitespaceASCII(item.substr(0, colon), base::TRIM_ALL),
+                                         base::TrimWhitespaceASCII(item.substr(colon + 1), base::TRIM_ALL));
+  }
+  return result;
+}
+
+double ShapeUnit(std::string_view value, double fallback) {
+  double scale = 1;
+  if (value.ends_with("pt")) { scale = 96.0 / 72; value.remove_suffix(2); }
+  else if (value.ends_with("in")) { scale = 96; value.remove_suffix(2); }
+  else if (value.ends_with("cm")) { scale = 96 / 2.54; value.remove_suffix(2); }
+  else if (value.ends_with("mm")) { scale = 96 / 25.4; value.remove_suffix(2); }
+  else if (value.ends_with("px")) value.remove_suffix(2);
+  double n;
+  return base::StringToDouble(value, &n) && std::isfinite(n) ? std::clamp(n * scale, -1e7, 1e7) : fallback;
 }
 
 void ReadLineDash(Node* line, DrawingLinePattern& pattern) {
@@ -238,6 +366,8 @@ bool Model::Add(Block block, Binding binding) {
   if (!AccountText(block.formula_text.size())) return false;
   const size_t hint_units = block.runs.front().phonetics.size() * (sizeof(PhoneticSpan) / sizeof(char16_t));
   if (!AccountText(hint_units)) return false;
+  for (const auto& span : block.runs.front().phonetics)
+    if (!AccountText(span.reading.size())) return false;
   for (size_t i = 0; i < block.runs.size(); ++i) {
     if (!AccountText(block.runs[i].text.size())) return false;
     block.runs[i].origin = i;
@@ -266,6 +396,7 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
     for (const auto& [index, edit] : edits.blocks)
       if (edit.new_cell) model.addressed_edits.try_emplace(*edit.new_cell);
     if (!model.Workbook(root) || !model.AppendWorksheets(root, edits.added_worksheets)) return false;
+    model.DetachSharedFormulas(edits.blocks);
   } else if (root->Is(P, "presentation") && ContentType(package, package.main, "presentationml.presentation.main")) {
     doc.format = "pptx";
     if (!model.Slides(root)) return false;
@@ -285,6 +416,7 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
     model.modified.insert(binding.part);
   }
 
+  std::set<Node*> edited_diagram_paragraphs;
   for (const auto& [index, edit] : edits.blocks) {
     if (edit.refresh_cache) {
       if (doc.format != "xlsx" || index >= model.bindings.size() || !doc.blocks[index].HasStoredFormula()) return false;
@@ -336,26 +468,46 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
     } else {
       if (!std::ranges::is_sorted(runs, {}, &Run::origin)) return false;
       if (edit.slide_size && !model.ResizeSlideShape(binding, block, *edit.slide_size)) return false;
+      if (auto data = model.diagram_data_bindings.find(index); data != model.diagram_data_bindings.end()) {
+        // Several slide frames may reference the same diagram part.
+        if (!edited_diagram_paragraphs.insert(data->second.container).second ||
+            !edited_diagram_paragraphs.insert(binding.container).second) return false;
+        model.UpdateSlide(data->second, block, edit);
+        if (std::ranges::any_of(runs, [](const Run& run) { return !run.text.empty(); })) {
+          auto* point = data->second.container->parent->parent.get();
+          for (const auto& properties : point->children)
+            if (properties->uri == point->uri && properties->Local() == "prSet" && !properties->Attr("phldr").empty())
+              properties->SetAttr("phldr", "0");
+        }
+        model.modified.insert(data->second.part);
+      }
       model.UpdateSlide(binding, block, edit);
     }
     model.modified.insert(binding.part);
   }
+  if (edits.sheet_action && (doc.format != "xlsx" || !model.WriteSheetAction(root, *edits.sheet_action))) return false;
+  if (edits.slide_action && (doc.format != "pptx" || !model.WriteSlideAction(root, *edits.slide_action))) return false;
   for (const auto& [shape, offset] : edits.shape_offsets)
     if (doc.format != "pptx" || !model.WriteShapeOffset(shape, offset)) return false;
   if ((!edits.shape_offsets.empty() || !doc.fitted_slide_sizes.empty()) && !model.WriteSlideConnections(edits.shape_offsets)) return false;
+  for (const auto& [shape, bend] : edits.connector_bends)
+    if (doc.format != "pptx" || !model.WriteConnectorBend(shape, bend)) return false;
   for (const auto& [shape, rgb] : edits.shape_fills)
     if (doc.format != "pptx" || !model.WriteShapeFill(shape, rgb)) return false;
   if (!edits.cell_formats.empty() && (doc.format != "xlsx" || !model.WriteCellFormats(edits))) return false;
   if (edits.workbook_tabs && (doc.format != "xlsx" || !model.WriteWorkbookTabs(root, *edits.workbook_tabs))) return false;
-  for (const auto& [sheet, address] : edits.sheet_selections)
-    if (doc.format != "xlsx" || !model.WriteSheetSelection(sheet, address)) return false;
+  for (const auto& [sheet, selection] : edits.sheet_selections)
+    if (doc.format != "xlsx" || !model.WriteSheetSelection(sheet, selection)) return false;
   for (const auto& [track, size] : edits.track_sizes)
     if (doc.format != "xlsx" || !model.WriteTrackSize(track, size, edits.automatic_column_sizes.contains(track))) return false;
+  if (!edits.lookup_arrays.empty() && (doc.format != "xlsx" || !model.WriteLookupArrays(edits))) return false;
   if (edits.extend_table && (doc.format != "xlsx" || !model.ExtendTable(edits.extend_table->first, edits.extend_table->second))) return false;
   if (edits.filter && (doc.format != "xlsx" || !model.WriteValueFilter(*edits.filter))) return false;
-  if (edits.refresh_pivots && (doc.format != "xlsx" || !model.RefreshPivotTables(root))) return false;
-  if ((!edits.blocks.empty() || edits.filter || edits.extend_table || (edits.refresh_pivots && !model.modified.empty())) && doc.format == "xlsx" && !model.FinishWorkbook()) return false;
+  if (edits.refresh_pivots && (doc.format != "xlsx" || !model.RefreshPivotTables(root, edits))) return false;
+  const bool filter_changed = edits.filter && (!edits.filter->reapply_sort || !model.modified.empty());
+  if ((!edits.blocks.empty() || !edits.lookup_arrays.empty() || filter_changed || edits.extend_table || (edits.refresh_pivots && !model.modified.empty())) && doc.format == "xlsx" && !model.FinishWorkbook()) return false;
   if (doc.format == "xlsx" && !model.WriteChartCaches(edits)) return false;
+  if (edits.chart_workbook && (doc.format != "pptx" || !WriteChartWorkbook(package, *edits.chart_workbook, replacements))) return false;
   for (const auto& path : model.modified)
     replacements.emplace(path, package.xml.at(path)->Serialize());
   return true;

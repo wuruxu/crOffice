@@ -19,6 +19,7 @@
 #include "crOffice/grit/croffice_strings.h"
 #include "libcr/install_result_bubble.h"
 #include "libcr/options_menu.h"
+#include "libcr/overlay_scroll_bar.h"
 #include "ui/base/clipboard/scoped_clipboard_writer.h"
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
@@ -36,7 +37,6 @@
 #include "ui/views/controls/scroll_view.h"
 #include "ui/views/controls/separator.h"
 #include "ui/views/controls/styled_label.h"
-#include "ui/views/style/typography.h"
 #include "ui/views/layout/box_layout.h"
 #include "ui/views/layout/fill_layout.h"
 #include "ui/views/view_class_properties.h"
@@ -262,6 +262,8 @@ class OfficeSettingsDialog : public views::DialogDelegate {
     auto scroll = std::make_unique<views::ScrollView>(
         views::ScrollView::ScrollWithLayers::kEnabled);
     settings_scroll_view_ = scroll.get();
+    scroll->SetVerticalScrollBar(libcr::OverlayScrollBar::CreateWithExpandingThumb(
+        views::ScrollBar::Orientation::kVertical));
     scroll->SetBackgroundColor(ui::kColorPrimaryBackground);
     scroll->SetHorizontalScrollBarMode(
         views::ScrollView::ScrollBarMode::kDisabled);
@@ -303,19 +305,21 @@ class OfficeSettingsDialog : public views::DialogDelegate {
     column->SetLayoutManager(std::make_unique<views::BoxLayout>(
         views::BoxLayout::Orientation::kVertical, gfx::Insets(), large ? 12 : 10));
     layout->SetFlexForView(column, 1);
+    const auto& default_font = views::Label::GetDefaultFontList();
+    const auto body_font = large ? default_font.DeriveWithSizeDelta(2) : default_font;
     auto label = [&](views::View* parent, std::u16string text, bool primary = false) {
       auto* view = parent->AddChildView(std::make_unique<views::Label>(std::move(text)));
       view->SetHorizontalAlignment(gfx::ALIGN_TO_HEAD);
       view->SetEnabledColor(primary ? ui::kColorSysOnSurface : ui::kColorSysOnSurfaceSecondary);
       view->SetMultiLine(true);
-      if (large) view->SetFontList(view->font_list().DeriveWithSizeDelta(2));
+      view->SetFontList(body_font);
     };
-    auto link = [&](views::View* parent, std::u16string text, base::RepeatingClosure callback) {
-      auto* view = parent->AddChildView(std::make_unique<AboutLink>(text));
+    auto link = [&](std::u16string text, base::RepeatingClosure callback) {
+      auto view = std::make_unique<AboutLink>(text);
       view->SetHorizontalAlignment(gfx::ALIGN_TO_HEAD);
       view->SetForceUnderline(false);
       view->SetCallback(std::move(callback));
-      if (large) view->SetFontList(view->font_list().DeriveWithSizeDelta(2));
+      view->SetFontList(body_font);
       return view;
     };
     auto row = [&] {
@@ -331,29 +335,37 @@ class OfficeSettingsDialog : public views::DialogDelegate {
           base::ASCIIToUTF16(std::string_view(CROFFICE_BUILD_TIME))));
     auto* project = row();
     label(project, GetStringUTF16(IDS_CROFFICE_PROJECT));
-    link(project, base::ASCIIToUTF16(std::string_view(kProjectUrl)), base::BindRepeating(&OpenOfficeLink, kProjectUrl));
+    project->AddChildView(link(base::ASCIIToUTF16(std::string_view(kProjectUrl)),
+                               base::BindRepeating(&OpenOfficeLink, kProjectUrl)));
     auto* author = row();
     label(author, GetStringUTF16(IDS_CROFFICE_AUTHOR) + u": wuruxu");
-    email_ = link(author, std::u16string(kAuthorEmail), base::BindRepeating(
-        &OfficeSettingsDialog::CopyEmail, base::Unretained(this)));
+    email_ = author->AddChildView(link(std::u16string(kAuthorEmail), base::BindRepeating(
+        &OfficeSettingsDialog::CopyEmail, base::Unretained(this))));
     constexpr std::u16string_view kDocument = u"MS-OI29500";
     const auto reference = l10n_util::GetStringFUTF16(IDS_CROFFICE_FORMAT_REFERENCE,
         u"Microsoft [" + std::u16string(kDocument) + u"]", u"25.0", u"2026-08-18");
     auto* spec = column->AddChildView(std::make_unique<views::StyledLabel>());
     spec->SetText(reference);
-    spec->SetTextContext(large ? views::style::CONTEXT_DIALOG_BODY_TEXT : views::style::CONTEXT_LABEL);
-    spec->SetDefaultTextStyle(views::style::STYLE_SECONDARY);
+    spec->SetDefaultEnabledColorId(ui::kColorSysOnSurfaceSecondary);
+    spec->SetLineHeight(body_font.GetHeight());
+    views::StyledLabel::RangeStyleInfo body_style;
+    body_style.custom_font = body_font;
+    const size_t length = spec->GetText().size();
     const size_t start = reference.find(kDocument);
     if (start != std::u16string::npos) {
-      auto spec_link = std::make_unique<AboutLink>(std::u16string(kDocument), spec->GetTextContext());
-      spec_link->SetCallback(base::BindRepeating(&OpenOfficeLink, kSpecificationUrl));
+      const size_t end = start + kDocument.size();
+      if (start > 0) spec->AddStyleRange(gfx::Range(0, start), body_style);
+      auto spec_link = link(std::u16string(kDocument), base::BindRepeating(&OpenOfficeLink, kSpecificationUrl));
       constexpr std::u16string_view tooltip = u"Office Implementation Information for ISO/IEC 29500 Standards Support";
       spec_link->SetCustomTooltipText(tooltip);
       spec_link->GetViewAccessibility().SetName(std::u16string(kDocument) + u" — " + std::u16string(tooltip));
       views::StyledLabel::RangeStyleInfo style;
       style.custom_view = spec_link.get();
       spec->AddCustomView(std::move(spec_link));
-      spec->AddStyleRange(gfx::Range(start, start + kDocument.size()), style);
+      spec->AddStyleRange(gfx::Range(start, end), style);
+      if (end < length) spec->AddStyleRange(gfx::Range(end, length), body_style);
+    } else if (length > 0) {
+      spec->AddStyleRange(gfx::Range(0, length), body_style);
     }
     auto* icon = body->AddChildView(std::make_unique<views::ImageView>(OfficeAppIcon(115)));
     icon->SetPreferredSize(gfx::Size(156, 115));

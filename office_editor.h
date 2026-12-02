@@ -30,6 +30,7 @@ class OfficeEditor : public views::View {
   virtual const base::FilePath& path() const = 0;
   virtual const base::FilePath& save_destination() const = 0;
   virtual bool IsWordDocument() const = 0;
+  virtual bool IsSlideDocument() const = 0;
   virtual bool IsStartPage() const = 0;
   virtual std::u16string TabTitle() const = 0;
   virtual const ui::ImageModel& icon() const = 0;

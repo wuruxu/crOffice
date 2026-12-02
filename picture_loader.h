@@ -11,6 +11,7 @@
 
 #include "base/functional/callback.h"
 #include "base/memory/weak_ptr.h"
+#include "base/threading/sequence_bound.h"
 #include "crOffice/engine/package.h"
 
 namespace croffice {
@@ -25,6 +26,7 @@ class PictureLoader {
   using Reply = base::OnceCallback<void(Result)>;
   void Request(const std::string& part, gfx::Size size, bool svg, Reply reply = {});
   void ClearPrefetch();
+  base::SequenceBound<GifPlayback> OpenGif(const std::string& part) const;
 
  private:
   using Key = std::pair<std::string, bool>;

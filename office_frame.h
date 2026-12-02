@@ -13,6 +13,8 @@ class Widget;
 }
 
 namespace croffice {
+inline constexpr int kOfficeWindowCornerRadius = 8;
+
 // Match the native image button's ink-drop highlight on both tab strips.
 inline constexpr float kAddButtonHoverOpacity = 0.128f;
 

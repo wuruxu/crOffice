@@ -4,6 +4,7 @@
 
 #include "base/containers/span.h"
 #include "base/no_destructor.h"
+#include "base/time/time.h"
 #include "crOffice/grit/croffice_strings.h"
 #include "libcr/svg_icon.h"
 #include "ui/base/resource/resource_bundle.h"
@@ -21,14 +22,35 @@
 #include "ui/menus/simple_menu_model.h"
 #include "ui/views/controls/menu/menu_runner.h"
 #include "ui/gfx/text_utils.h"
+#include "ui/gfx/canvas.h"
+#include "ui/native_theme/native_theme.h"
 #include "ui/views/accessibility/view_accessibility.h"
+#include "ui/views/animation/ink_drop.h"
+#include "ui/views/animation/ink_drop_host.h"
+#include "ui/views/background.h"
 #include "ui/views/border.h"
 #include "ui/views/controls/button/image_button_factory.h"
+#include "ui/views/controls/highlight_path_generator.h"
 #include "ui/views/controls/separator.h"
+#include "ui/views/widget/widget.h"
 
 namespace croffice {
 
 namespace {
+class OfficeToolbarBackground : public views::Background {
+ public:
+  OfficeToolbarBackground() { set_color(ui::kColorSysBase); }
+
+  void OnViewThemeChanged(views::View* view) override {
+    set_color(OfficeToolbarBackgroundColor(*view));
+    view->SchedulePaint();
+  }
+
+  void Paint(gfx::Canvas* canvas, views::View* view) const override {
+    canvas->DrawColor(color().ResolveToSkColor(view->GetColorProvider()));
+  }
+};
+
 int ToolbarIconResource(int label) {
   switch (label) {
     case IDS_CROFFICE_NEW: return IDR_CROFFICE_TOOL_NEW;
@@ -39,6 +61,15 @@ int ToolbarIconResource(int label) {
     case IDS_APP_PASTE: return IDR_CROFFICE_TOOL_PASTE;
     case IDS_CROFFICE_UNDO: return IDR_CROFFICE_TOOL_UNDO;
     case IDS_CROFFICE_REDO: return IDR_CROFFICE_TOOL_REDO;
+    case IDS_CROFFICE_PAGE_SETUP: return IDR_CROFFICE_TOOL_PAGE_SETUP;
+    case IDS_CROFFICE_SUPERSCRIPT: return IDR_CROFFICE_TOOL_SUPERSCRIPT;
+    case IDS_CROFFICE_SUBSCRIPT: return IDR_CROFFICE_TOOL_SUBSCRIPT;
+    case IDS_CROFFICE_CURRENCY: return IDR_CROFFICE_TOOL_CURRENCY;
+    case IDS_CROFFICE_INCREASE_DECIMALS: return IDR_CROFFICE_TOOL_INCREASE_DECIMALS;
+    case IDS_CROFFICE_DECREASE_DECIMALS: return IDR_CROFFICE_TOOL_DECREASE_DECIMALS;
+    case IDS_CROFFICE_ALIGN_TO_SLIDE: return IDR_CROFFICE_TOOL_ALIGN_TO_SLIDE;
+    case IDS_CROFFICE_AUTOSUM: return IDR_CROFFICE_TOOL_AUTOSUM;
+    case IDS_CROFFICE_PLAY_FROM_SLIDE: return IDR_CROFFICE_TOOL_PLAY_FROM_SLIDE;
     case IDS_CROFFICE_INSERT_TABLE: return IDR_CROFFICE_TOOL_INSERT_TABLE;
     case IDS_CROFFICE_BOLD: return IDR_CROFFICE_TOOL_BOLD;
     case IDS_CROFFICE_ITALIC: return IDR_CROFFICE_TOOL_ITALIC;
@@ -80,6 +111,35 @@ int ToolbarIconResource(int label) {
 }
 }  // namespace
 
+ui::ColorId OfficeToolbarBackgroundColor(const views::View& view) {
+  const auto* widget = view.GetWidget();
+  const bool tinted = widget && widget->GetColorMode() == ui::ColorProviderKey::ColorMode::kLight &&
+      widget->GetNativeTheme()->preferred_contrast() != ui::NativeTheme::PreferredContrast::kMore &&
+      widget->GetForcedColors() == ui::ColorProviderKey::ForcedColors::kNone;
+  return tinted ? ui::kColorSysSurface3 : ui::kColorSysBase;
+}
+
+void SetOfficeToolbarBackground(views::View* row) {
+  row->SetBackground(std::make_unique<OfficeToolbarBackground>());
+}
+
+void ConfigureOfficeToolbarButton(views::Button* button, bool circular) {
+  if (circular) views::InstallCircleHighlightPathGenerator(button);
+  else views::InstallRoundRectHighlightPathGenerator(button, gfx::Insets(), 8);
+  button->SetAnimateOnStateChange(true);
+  button->SetAnimationDuration(base::Milliseconds(160));
+  button->SetHasInkDropActionOnClick(true);
+  auto* ink = views::InkDrop::Get(button->ink_drop_view());
+  ink->SetMode(views::InkDropHost::InkDropMode::ON);
+  // Keep feedback visible over the persistent fill of a checked formatting button.
+  ink->SetLayerRegion(views::LayerRegion::kAbove);
+  ink->SetBaseColor(ui::kColorSysPrimary);
+  ink->SetVisibleOpacity(0.16f);
+  ink->SetHighlightOpacity(0.09f);
+  ink->GetInkDrop()->SetShowHighlightOnHover(true);
+  ink->GetInkDrop()->SetShowHighlightOnFocus(true);
+}
+
 gfx::ImageSkia OfficeToolImage(int label) {
   static base::NoDestructor<std::map<int, gfx::ImageSkia>> cache;
   auto [entry, inserted] = cache->try_emplace(label);
@@ -98,6 +158,7 @@ gfx::ImageSkia OfficeToolImage(int label) {
 
 views::ImageButton* AddOfficeAction(views::View* row, int label, views::Button::PressedCallback callback) {
   auto* button = row->AddChildView(views::CreateVectorImageButton(std::move(callback)));
+  ConfigureOfficeToolbarButton(button);
   auto image = OfficeToolImage(label);
   button->SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel::FromImageSkia(image));
   button->SetImageModel(views::Button::STATE_DISABLED, ui::ImageModel::FromImageSkia(
@@ -110,7 +171,57 @@ views::ImageButton* AddOfficeAction(views::View* row, int label, views::Button::
   return button;
 }
 
+views::MenuButton* AddToolbarMenuArrow(views::View* row, int label, views::Button::PressedCallback callback) {
+  auto* button = row->AddChildView(std::make_unique<views::MenuButton>(std::move(callback)));
+  ConfigureOfficeToolbarButton(button, /*circular=*/false);
+  button->SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel::FromVectorIcon(
+      vector_icons::kCaretDownOldIcon, ui::kColorIcon, 12));
+  button->SetPreferredSize(gfx::Size(16, kToolbarButtonSize));
+  button->SetRequestFocusOnPress(false);
+  const auto name = l10n_util::GetStringUTF16(label);
+  button->GetViewAccessibility().SetName(name);
+  button->SetTooltipText(name);
+  return button;
+}
+
 namespace {
+class SlideAlignmentMenu : public views::MenuButton, public ui::SimpleMenuModel::Delegate {
+  METADATA_HEADER(SlideAlignmentMenu, views::MenuButton)
+ public:
+  explicit SlideAlignmentMenu(base::RepeatingCallback<void(int)> align)
+      : MenuButton(base::BindRepeating(&SlideAlignmentMenu::Open, base::Unretained(this))),
+        align_(std::move(align)) {
+    ConfigureOfficeToolbarButton(this);
+    SetRequestFocusOnPress(false);
+    SetBorder(views::CreateEmptyBorder(gfx::Insets()));
+    SetPreferredSize(gfx::Size(28, 28));
+    SetHorizontalAlignment(gfx::ALIGN_CENTER);
+    SetImageModel(STATE_NORMAL, ui::ImageModel::FromImageSkia(OfficeToolImage(IDS_CROFFICE_ALIGN_TO_SLIDE)));
+    const auto label = l10n_util::GetStringUTF16(IDS_CROFFICE_ALIGN_TO_SLIDE);
+    GetViewAccessibility().SetName(label);
+    SetTooltipText(label);
+    for (int id : {IDS_CROFFICE_ALIGN_LEFT, IDS_CROFFICE_ALIGN_CENTER, IDS_CROFFICE_ALIGN_RIGHT,
+                   IDS_CROFFICE_ALIGN_TOP, IDS_CROFFICE_ALIGN_MIDDLE, IDS_CROFFICE_ALIGN_BOTTOM}) {
+      if (id == IDS_CROFFICE_ALIGN_TOP) menu_.AddSeparator(ui::NORMAL_SEPARATOR);
+      menu_.AddItemWithIcon(id, l10n_util::GetStringUTF16(id), ui::ImageModel::FromImageSkia(OfficeToolImage(id)));
+    }
+  }
+  ~SlideAlignmentMenu() override = default;
+ private:
+  void Open(const ui::Event& event) {
+    if (runner_ && runner_->IsRunning()) return;
+    runner_ = std::make_unique<views::MenuRunner>(&menu_, views::MenuRunner::COMBOBOX);
+    runner_->RunMenuAt(GetWidget(), button_controller(), GetBoundsInScreen(),
+                       views::MenuAnchorPosition::kTopLeft, ui::GetMenuSourceTypeForEvent(event));
+  }
+  void ExecuteCommand(int id, int) override { align_.Run(id); }
+  base::RepeatingCallback<void(int)> align_;
+  ui::SimpleMenuModel menu_{this};
+  std::unique_ptr<views::MenuRunner> runner_;
+};
+BEGIN_METADATA(SlideAlignmentMenu)
+END_METADATA
+
 class ColorMenu : public views::MenuButton, public ui::SimpleMenuModel::Delegate {
   METADATA_HEADER(ColorMenu, views::MenuButton)
  public:
@@ -121,7 +232,9 @@ class ColorMenu : public views::MenuButton, public ui::SimpleMenuModel::Delegate
     SetTooltipText(name);
     GetViewAccessibility().SetName(name);
     SetRequestFocusOnPress(false);
-    if (!full_icon && (clear_label || label == IDS_CROFFICE_FONT_COLOR)) {
+    const bool arrow_only = !full_icon && (clear_label || label == IDS_CROFFICE_FONT_COLOR);
+    ConfigureOfficeToolbarButton(this, !arrow_only);
+    if (arrow_only) {
       SetPreferredSize(gfx::Size(16, kToolbarButtonSize));
       if (clear_label) {
         menu_.AddItemWithStringId(1, clear_label);
@@ -160,6 +273,10 @@ class ColorMenu : public views::MenuButton, public ui::SimpleMenuModel::Delegate
 BEGIN_METADATA(ColorMenu)
 END_METADATA
 }  // namespace
+
+views::MenuButton* AddSlideAlignmentMenu(views::View* row, base::RepeatingCallback<void(int)> align) {
+  return row->AddChildView(std::make_unique<SlideAlignmentMenu>(std::move(align)));
+}
 
 views::MenuButton* AddToolbarPalette(views::View* row, int label, int clear_label,
     base::RepeatingCallback<void(std::optional<uint32_t>)> pick, bool full_icon) {

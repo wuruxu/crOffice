@@ -13,6 +13,7 @@
 #include "base/strings/utf_string_conversions.h"
 #include "components/vector_icons/vector_icons.h"
 #include "crOffice/grit/croffice_strings.h"
+#include "crOffice/toolbar_controls.h"
 #include "crOffice/word_layout.h"
 #include "third_party/icu/source/i18n/unicode/numfmt.h"
 #include "ui/base/l10n/l10n_util.h"
@@ -79,8 +80,9 @@ class FormatPicker : public views::View, public views::TextfieldController,
                      public ui::SimpleMenuModel::Delegate, public views::ViewObserver {
   METADATA_HEADER(FormatPicker, views::View)
  public:
-  FormatPicker(int id, int width, base::RepeatingCallback<bool(std::u16string_view)> commit)
-      : id_(id), commit_(std::move(commit)) {
+  FormatPicker(int id, int width, base::RepeatingCallback<bool(std::u16string_view)> commit,
+               base::RepeatingCallback<void(bool)> step = {})
+      : id_(id), commit_(std::move(commit)), step_(std::move(step)) {
     const auto name = GetStringUTF16(id);
     SetPreferredSize(gfx::Size(width, 28));
     auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal));
@@ -93,6 +95,7 @@ class FormatPicker : public views::View, public views::TextfieldController,
     layout->SetFlexForView(entry_, 1);
     arrow_ = AddChildView(std::make_unique<views::MenuButton>(
         base::BindRepeating(&FormatPicker::Open, base::Unretained(this))));
+    ConfigureOfficeToolbarButton(arrow_, /*circular=*/false);
     arrow_->SetPreferredSize(gfx::Size(23, 26));
     arrow_->GetViewAccessibility().SetName(name);
     arrow_->SetTooltipText(name);
@@ -132,6 +135,11 @@ class FormatPicker : public views::View, public views::TextfieldController,
       for (const auto& family : InstalledWordFontFamilies()) menu_.AddItem(menu_.GetItemCount() + 1, family);
       if (menu_.GetItemCount() == 0) return;
     } else {
+      if (step_ && !value_.empty()) {
+        menu_.AddItemWithStringId(kGrow, IDS_CROFFICE_GROW_FONT);
+        menu_.AddItemWithStringId(kShrink, IDS_CROFFICE_SHRINK_FONT);
+        menu_.AddSeparator(ui::NORMAL_SEPARATOR);
+      }
       for (const auto& name : NamedSizes()) menu_.AddItem(menu_.GetItemCount() + 1, name);
       if (!NamedSizes().empty()) menu_.AddSeparator(ui::NORMAL_SEPARATOR);
       for (int size : {12, 14, 16, 18, 20, 21, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 144})
@@ -141,9 +149,14 @@ class FormatPicker : public views::View, public views::TextfieldController,
     runner_->RunMenuAt(GetWidget(), arrow_->button_controller(), GetBoundsInScreen(),
                        views::MenuAnchorPosition::kTopLeft, ui::GetMenuSourceTypeForEvent(event));
   }
-  void ExecuteCommand(int command, int) override { commit_.Run(menu_.GetLabelAt(command - 1)); }
+  static constexpr int kGrow = 1000, kShrink = 1001;
+  void ExecuteCommand(int command, int) override {
+    if (step_ && (command == kGrow || command == kShrink)) step_.Run(command == kGrow);
+    else commit_.Run(menu_.GetLabelAt(command - 1));
+  }
   const int id_;
   base::RepeatingCallback<bool(std::u16string_view)> commit_;
+  base::RepeatingCallback<void(bool)> step_;
   std::u16string value_;
   raw_ptr<views::Textfield> entry_;
   raw_ptr<views::MenuButton> arrow_;
@@ -156,13 +169,14 @@ END_METADATA
 class Fonts : public ToolbarFonts {
   METADATA_HEADER(Fonts, ToolbarFonts)
  public:
-  Fonts(base::RepeatingCallback<void(const CharacterFormat&)> apply, int min_half_points, int max_half_points)
+  Fonts(base::RepeatingCallback<void(const CharacterFormat&)> apply, int min_half_points, int max_half_points,
+        base::RepeatingCallback<void(bool)> step_size)
       : apply_(std::move(apply)), min_half_points_(min_half_points), max_half_points_(max_half_points) {
     SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 2));
     font_ = AddChildView(std::make_unique<FormatPicker>(IDS_CROFFICE_FONT, 152,
         base::BindRepeating(&Fonts::Font, base::Unretained(this))));
     size_ = AddChildView(std::make_unique<FormatPicker>(IDS_CROFFICE_FONT_SIZE, 66,
-        base::BindRepeating(&Fonts::Size, base::Unretained(this))));
+        base::BindRepeating(&Fonts::Size, base::Unretained(this)), std::move(step_size)));
   }
   void Update(std::u16string family, bool mixed_family, double points, bool mixed_size) override {
     font_->ShowValue(std::move(family), mixed_family);
@@ -193,7 +207,8 @@ END_METADATA
 }  // namespace
 
 std::unique_ptr<ToolbarFonts> CreateToolbarFonts(base::RepeatingCallback<void(const CharacterFormat&)> apply,
-                                                int min_half_points, int max_half_points) {
-  return std::make_unique<Fonts>(std::move(apply), min_half_points, max_half_points);
+                                                int min_half_points, int max_half_points,
+                                                base::RepeatingCallback<void(bool)> step_size) {
+  return std::make_unique<Fonts>(std::move(apply), min_half_points, max_half_points, std::move(step_size));
 }
 }  // namespace croffice

@@ -11,8 +11,11 @@
 #include "base/scoped_observation.h"
 #include "chrome/app/vector_icons/vector_icons.h"
 #include "cc/paint/paint_flags.h"
+#include "third_party/skia/include/core/SkPath.h"
 #include "third_party/skia/include/core/SkPathBuilder.h"
+#include "third_party/skia/include/core/SkRRect.h"
 #include "crOffice/grit/croffice_strings.h"
+#include "crOffice/toolbar_controls.h"
 #include "libcr/titlebar_controls.h"
 #include "ui/base/hit_test.h"
 #include "ui/base/l10n/l10n_util.h"
@@ -34,6 +37,9 @@
 #include "ui/color/color_provider.h"
 #include "ui/gfx/canvas.h"
 #include "ui/gfx/color_utils.h"
+#include "ui/gfx/geometry/rrect_f.h"
+#include "ui/gfx/shadow_value.h"
+#include "ui/gfx/skia_paint_util.h"
 #include "ui/strings/grit/ui_strings.h"
 #include "ui/views/accessibility/view_accessibility.h"
 #include "ui/views/animation/ink_drop.h"
@@ -65,6 +71,8 @@ namespace croffice {
 namespace {
 
 constexpr int kHeight = libcr::kTitlebarControlSize;
+constexpr int kShadowMargin = 12;
+constexpr int kResizeBorder = 6;
 
 class CloseButtonTargeterDelegate : public views::ViewTargeterDelegate {
  public:
@@ -82,12 +90,13 @@ class CloseButtonTargeterDelegate : public views::ViewTargeterDelegate {
   }
 };
 
-class DocumentTab : public views::Button {
+class DocumentTab : public views::Button, public views::FocusChangeListener {
   METADATA_HEADER(DocumentTab, views::Button)
  public:
   DocumentTab(OfficeTabModel* model, size_t index)
       : views::Button(base::BindRepeating(&OfficeTabModel::SelectTab, base::Unretained(model), index)) {
     SetRequestFocusOnPress(false);
+    SetNotifyEnterExitOnChild(true);
     GetViewAccessibility().SetRole(ax::mojom::Role::kTab);
     icon_ = AddChildView(std::make_unique<views::ImageView>());
     icon_->SetImageSize(gfx::Size(20, 20));
@@ -104,6 +113,7 @@ class DocumentTab : public views::Button {
         std::make_unique<CloseButtonTargeterDelegate>()));
     close_->SetRequestFocusOnPress(false);
     close_->SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
+    close_->SetVisible(false);
     close_->SetInstallFocusRingOnFocus(true);
     close_->SetAnimationDuration(base::TimeDelta());
     auto* ink = views::InkDrop::Get(close_);
@@ -131,7 +141,31 @@ class DocumentTab : public views::Button {
     GetViewAccessibility().SetIsSelected(selected);
     label_->SetEnabledColor(selected ? ui::kColorSysOnSurface : ui::kColorSysOnSurfaceSecondary);
     UpdateCloseIcon();
+    UpdateCloseVisibility();
     SchedulePaint();
+  }
+  void OnMouseEntered(const ui::MouseEvent& event) override {
+    views::Button::OnMouseEntered(event);
+    hovered_ = true;
+    UpdateCloseVisibility();
+  }
+  void OnMouseExited(const ui::MouseEvent& event) override {
+    views::Button::OnMouseExited(event);
+    hovered_ = false;
+    UpdateCloseVisibility();
+  }
+  void AddedToWidget() override {
+    views::Button::AddedToWidget();
+    if (auto* manager = GetFocusManager()) focus_observation_.Observe(manager);
+  }
+  void RemovedFromWidget() override {
+    focus_observation_.Reset();
+    hovered_ = false;
+    close_->SetVisible(selected_);
+    views::Button::RemovedFromWidget();
+  }
+  void OnDidChangeFocus(views::View* before, views::View* after) override {
+    if (Contains(before) || Contains(after)) UpdateCloseVisibility();
   }
   void Layout(PassKey) override {
     icon_->SetBounds(14, 10, 20, 20);
@@ -151,7 +185,7 @@ class DocumentTab : public views::Button {
           .lineTo(8, 14).cubicTo(8, 8, 12, 4, 18, 4)
           .lineTo(w - 18, 4).cubicTo(w - 12, 4, w - 8, 8, w - 8, 14)
           .lineTo(w - 8, h - 8).cubicTo(w - 8, h - 3, w - 5, h, w, h).close();
-      paint.setColor(GetColorProvider()->GetColor(ui::kColorSysSurface2));
+      paint.setColor(GetColorProvider()->GetColor(OfficeToolbarBackgroundColor(*this)));
       canvas->DrawPath(path.detach(), paint);
     } else {
       if (GetState() == STATE_HOVERED || GetState() == STATE_PRESSED) {
@@ -163,6 +197,9 @@ class DocumentTab : public views::Button {
     }
   }
  private:
+  void UpdateCloseVisibility() {
+    close_->SetVisible(selected_ || hovered_ || HasFocus() || close_->HasFocus());
+  }
   // Follow Chrome's TabCloseButton metrics and glyph selection.
   int CloseIconSize() const {
     if (ui::TouchUiController::Get()->touch_ui()) return 24;
@@ -184,15 +221,17 @@ class DocumentTab : public views::Button {
   SkColor CloseInkColor() const {
     if (!GetWidget()) return SK_ColorBLACK;
     const bool active = GetWidget()->ShouldPaintAsActive();
-    const auto background = selected_ ? ui::kColorSysSurface2 :
+    const auto background = selected_ ? OfficeToolbarBackgroundColor(*this) :
                             active ? ui::kColorSysHeader : ui::kColorSysHeaderInactive;
     return color_utils::GetColorWithMaxContrast(GetColorProvider()->GetColor(background));
   }
   bool selected_ = false;
+  bool hovered_ = false;
   raw_ptr<views::ImageView> icon_;
   raw_ptr<views::Label> label_;
   raw_ptr<views::ImageButton> close_;
   base::CallbackListSubscription touch_subscription_;
+  base::ScopedObservation<views::FocusManager, views::FocusChangeListener> focus_observation_{this};
 };
 BEGIN_METADATA(DocumentTab)
 END_METADATA
@@ -322,37 +361,44 @@ class OfficeFrame : public views::FrameView, public views::WidgetObserver {
                        base::BindRepeating(&views::Widget::Restore, widget->GetWeakPtr()));
     close_ = Caption(libcr::CaptionButtonType::kClose, IDS_APP_ACCNAME_CLOSE,
                      base::BindRepeating(&views::Widget::Close, widget->GetWeakPtr()));
+    close_->SetPaintToLayer();
+    close_->layer()->SetFillsBoundsOpaquely(false);
     observation_.Observe(widget);
     refresh = base::BindRepeating(&OfficeFrame::RefreshCommands, weak_.GetWeakPtr());
     RefreshCommands();
   }
 
   gfx::Rect GetBoundsForClientView() const override {
-    if (widget_->IsFullscreen()) return GetLocalBounds();
-    const int border = widget_->IsMaximized() ? 0 : 1;
-    return gfx::Rect(border, kHeight, std::max(0, width() - 2 * border), std::max(0, height() - kHeight - border));
+    auto bounds = GetLocalBounds();
+    bounds.Inset(ClientInsets());
+    return bounds;
   }
 
   gfx::Rect GetWindowBoundsForClientBounds(const gfx::Rect& bounds) const override {
-    if (widget_->IsFullscreen()) return bounds;
-    const int border = widget_->IsMaximized() ? 0 : 1;
-    return gfx::Rect(bounds.x() - border, bounds.y() - kHeight, bounds.width() + 2 * border,
-                     bounds.height() + kHeight + border);
+    auto window = bounds;
+    window.Inset(-ClientInsets());
+    return window;
   }
 
-  gfx::Size GetMinimumSize() const override { return {600, 360}; }
+  gfx::Size GetMinimumSize() const override {
+    const int extra = 2 * ShadowMargin();
+    return {600 + extra, 360 + extra};
+  }
   bool HasWindowTitle() const override { return !widget_->IsFullscreen(); }
   bool IsWindowTitleVisible() const override { return HasWindowTitle(); }
 
   int NonClientHitTest(const gfx::Point& point) override {
-    if (!GetLocalBounds().Contains(point)) return HTNOWHERE;
+    const auto surface = SurfaceBounds();
+    if (!surface.Contains(point)) return HTNOWHERE;
     if (overlay_ || widget_->IsFullscreen()) return HTCLIENT;
-    if (point.y() < kHeight && views::GetHitTestComponent(this, point) == HTCLIENT) return HTCLIENT;
+    const bool titlebar = point.y() < surface.y() + kHeight;
+    if (titlebar && views::GetHitTestComponent(this, point) == HTCLIENT) return HTCLIENT;
     if (!widget_->IsMaximized()) {
-      int hit = GetHTComponentForFrame(point, gfx::Insets(6), 6, 6, widget_->widget_delegate()->CanResize());
+      const int edge = surface.x() + kResizeBorder;
+      int hit = GetHTComponentForFrame(point, gfx::Insets(edge), edge, edge, widget_->widget_delegate()->CanResize());
       if (hit != HTNOWHERE) return hit;
     }
-    return point.y() < kHeight ? HTCAPTION : widget_->client_view()->NonClientHitTest(point);
+    return titlebar ? HTCAPTION : widget_->client_view()->NonClientHitTest(point);
   }
 
   void Layout(PassKey) override {
@@ -363,7 +409,8 @@ class OfficeFrame : public views::FrameView, public views::WidgetObserver {
       if (child != widget_->client_view() && child != maximize_ && child != restore_) child->SetVisible(show);
     maximize_->SetVisible(show && !widget_->IsMaximized());
     restore_->SetVisible(show && widget_->IsMaximized());
-    const int available = std::max(0, width() - 248);
+    const auto surface = SurfaceBounds();
+    const int available = std::max(0, surface.width() - 248);
     const int count = static_cast<int>(tabs_->children().size());
     const int tab_width = std::clamp(available / std::max(1, count), 112, 208);
     for (views::View* tab : tabs_->children()) {
@@ -372,21 +419,24 @@ class OfficeFrame : public views::FrameView, public views::WidgetObserver {
     }
     const int viewport = std::min(count * tab_width, available);
     const bool resized = scroll_->width() != viewport;
-    icon_->SetBounds(8, (kHeight - 20) / 2, 20, 20);
-    scroll_->SetBounds(32, 0, viewport, kHeight);
-    add_->SetBounds(viewport + 35, 3, 30, 30);
+    icon_->SetBounds(surface.x() + 8, surface.y() + (kHeight - 20) / 2, 20, 20);
+    scroll_->SetBounds(surface.x() + 32, surface.y(), viewport, kHeight);
+    add_->SetBounds(surface.x() + viewport + 35, surface.y() + 3, 30, 30);
     if (show && active_ < tabs_->children().size() && (resized || reveal_)) {
       scroll_->DeprecatedLayoutImmediately();
       tabs_->DeprecatedLayoutImmediately();
       tabs_->children()[active_]->ScrollViewToVisible();
       reveal_ = false;
     }
-    options_->SetBounds(width() - 161, 0, kHeight, kHeight);
-    separator_->SetBounds(width() - 117, 8, 1, 20);
-    minimize_->SetBounds(width() - 108, 0, kHeight, kHeight);
-    maximize_->SetBounds(width() - 72, 0, kHeight, kHeight);
+    options_->SetBounds(surface.right() - 161, surface.y(), kHeight, kHeight);
+    separator_->SetBounds(surface.right() - 117, surface.y() + 8, 1, 20);
+    minimize_->SetBounds(surface.right() - 108, surface.y(), kHeight, kHeight);
+    maximize_->SetBounds(surface.right() - 72, surface.y(), kHeight, kHeight);
     restore_->SetBoundsRect(maximize_->bounds());
-    close_->SetBounds(width() - 36, 0, kHeight, kHeight);
+    close_->SetBounds(surface.right() - 36, surface.y(), kHeight, kHeight);
+    const float radius = ShadowMargin() ? kOfficeWindowCornerRadius : 0;
+    close_->layer()->SetRoundedCornerRadius(
+        gfx::RoundedCornersF(GetMirrored() ? radius : 0, GetMirrored() ? 0 : radius, 0, 0));
     LayoutMenu();
   }
 
@@ -396,11 +446,20 @@ class OfficeFrame : public views::FrameView, public views::WidgetObserver {
   }
 
   void OnPaint(gfx::Canvas* canvas) override {
-    const auto* colors = GetColorProvider();
-    canvas->FillRect(GetLocalBounds(), colors->GetColor(widget_->ShouldPaintAsActive()
-        ? ui::kColorSysHeader : ui::kColorSysHeaderInactive));
-    if (!widget_->IsMaximized() && !widget_->IsFullscreen())
-      canvas->DrawRect(gfx::RectF(GetLocalBounds()), colors->GetColor(ui::kColorSysOnHeaderDivider));
+    const bool active = widget_->ShouldPaintAsActive();
+    const auto color = GetColorProvider()->GetColor(active ? ui::kColorSysHeader : ui::kColorSysHeaderInactive);
+    if (!ShadowMargin()) {
+      canvas->FillRect(GetLocalBounds(), widget_->IsFullscreen() ? SK_ColorBLACK : color);
+      return;
+    }
+    cc::PaintFlags paint;
+    paint.setAntiAlias(true);
+    paint.setColor(color);
+    paint.setLooper(gfx::CreateShadowDrawLooper({gfx::ShadowValue(
+        gfx::Vector2d(0, 3), 16, SkColorSetA(SK_ColorBLACK, active ? 72 : 40))}));
+    constexpr float radius = kOfficeWindowCornerRadius;
+    const gfx::RRectF outline(gfx::RectF(SurfaceBounds()), radius, radius, radius, radius, 0, 0, 0, 0);
+    canvas->DrawPath(SkPath::RRect(SkRRect{outline}), paint);
   }
   void OnWidgetActivationChanged(views::Widget*, bool active) override {
     if (!active) CloseMenu();
@@ -411,6 +470,20 @@ class OfficeFrame : public views::FrameView, public views::WidgetObserver {
   void OnWidgetDestroyed(views::Widget*) override { observation_.Reset(); }
 
  private:
+  int ShadowMargin() const {
+    return widget_->IsMaximized() || widget_->IsFullscreen() ? 0 : kShadowMargin;
+  }
+  gfx::Rect SurfaceBounds() const {
+    auto bounds = GetLocalBounds();
+    bounds.Inset(ShadowMargin());
+    return bounds;
+  }
+  gfx::Insets ClientInsets() const {
+    if (widget_->IsFullscreen()) return {};
+    const int margin = ShadowMargin();
+    const int edge = margin + (widget_->IsMaximized() ? 0 : 1);
+    return gfx::Insets::TLBR(margin + kHeight, edge, edge, edge);
+  }
   views::Button* Caption(libcr::CaptionButtonType type, int label, base::RepeatingClosure action) {
     auto* button = AddChildView(std::make_unique<libcr::CaptionButton>(std::move(action), type));
     button->SetTooltipText(l10n_util::GetStringUTF16(label));
@@ -446,11 +519,11 @@ class OfficeFrame : public views::FrameView, public views::WidgetObserver {
   }
   void LayoutMenu() {
     if (!overlay_) return;
-    overlay_->SetBoundsRect(GetLocalBounds());
+    overlay_->SetBoundsRect(SurfaceBounds());
     const auto size = menu_->GetPreferredSize();
     const auto insets = menu_->GetInsets();
-    int x = std::clamp(options_->bounds().right() - size.width() + insets.right(),
-                       0, std::max(0, width() - size.width()));
+    int x = std::clamp(options_->bounds().right() - overlay_->x() - size.width() + insets.right(),
+                       0, std::max(0, overlay_->width() - size.width()));
     menu_->SetBounds(x, kHeight - insets.top(), size.width(), size.height());
   }
   void CloseMenu() {

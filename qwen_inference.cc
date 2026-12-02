@@ -23,19 +23,22 @@ constexpr int kBatch = 256;
 constexpr int kMaxOutput = 512;
 
 constexpr char kWordPrompt[] =
-    "Return one JSON edit. scope: paragraph for the current paragraph (当前段落), line for the current "
-    "visual line (当前行), selection for selected text (选中内容、选区) and by default. "
-    "Reject other scopes such as page or document. "
-    "format or replace: match the exact literal, "
-    "or use an empty match for the entire scope. style: bold, italic, underline, strike, yellowHighlight. "
-    "enabled turns it on or off. replace: text is the replacement (empty to delete). "
-    "Changing one quoted string to another is a text replacement. "
-    "append: add text once at the end of the scope. Copy literals without surrounding quotes. "
+    "Translate the user's Word editing request into one JSON object. Interpret paraphrases in any language. "
+    "Scope is selection by default, paragraph for the current paragraph, or line for the current visual line. "
+    "Scope tells WHERE to search. If the user names text to format, match is that exact text, even when "
+    "the scope is implicit. Strip the surrounding quotation marks, including mismatched straight/curly quotes. "
+    "For format use match for named text. To format a whole scope, use styleText instead of match: copy the style wording from the request verbatim. "
+    "format: enabled=true applies a style; enabled=false removes it. Removing a style preserves the text. "
+    "replace: text is the replacement, empty to delete. append: add text once at the end. "
+    "Return unsupported for other scopes, ambiguous requests, or multiple operations. Examples:\n"
     "把当前段落中的“Title”改成“新标题” => {\"op\":\"replace\",\"scope\":\"paragraph\",\"match\":\"Title\",\"text\":\"新标题\"}. "
     "把选中内容里的“旧名”替换成“新名” => {\"op\":\"replace\",\"scope\":\"selection\",\"match\":\"旧名\",\"text\":\"新名\"}. "
+    "让选中的文字更粗一些 => {\"op\":\"format\",\"scope\":\"selection\",\"styleText\":\"更粗一些\",\"style\":\"bold\",\"enabled\":true}. "
+    "把 '标题‘ 改成 粗体 => {\"op\":\"format\",\"scope\":\"selection\",\"match\":\"标题\",\"style\":\"bold\",\"enabled\":true}. "
+    "把选区设为“斜体” => {\"op\":\"format\",\"scope\":\"selection\",\"styleText\":\"斜体\",\"style\":\"italic\",\"enabled\":true}. "
+    "取消选区加粗 => {\"op\":\"format\",\"scope\":\"selection\",\"styleText\":\"加粗\",\"style\":\"bold\",\"enabled\":false}. "
     "把当前行中的‘属性’加粗 => {\"op\":\"format\",\"scope\":\"line\",\"match\":\"属性\",\"style\":\"bold\",\"enabled\":true}. "
-    "在当前段落末尾添加‘我的时间’ => {\"op\":\"append\",\"scope\":\"paragraph\",\"text\":\"我的时间\"}. "
-    "Return {\"op\":\"unsupported\"} for ambiguous, multi-step or unsupported edits.";
+    "在当前段落末尾添加‘我的时间’ => {\"op\":\"append\",\"scope\":\"paragraph\",\"text\":\"我的时间\"}. ";
 constexpr char kAreaPrompt[] =
     "Return JSON with target and edit. For headers and footers include sections (first/current/document) "
     "and pages (first/even/default/all). Put the requested operation inside edit. Examples of edit objects: "
@@ -63,14 +66,17 @@ area-set ::= "{" ws "\"op\"" colon "\"set\"" comma "\"text\"" colon str ws "}"
 area-bold ::= "{" ws "\"op\"" colon "\"bold\"" ws "}"
 area-font ::= "{" ws "\"op\"" colon "\"font\"" comma "\"name\"" colon str comma "\"size\"" colon str ws "}"
 sheet ::= (aggregate | unsupported)
-format ::= "{" ws "\"op\"" colon "\"format\"" comma scope comma "\"match\"" colon str comma "\"style\"" colon "\"" ("bold" | "italic" | "underline" | "strike" | "yellowHighlight") "\"" comma "\"enabled\"" colon ("true" | "false") ws "}"
+format ::= "{" ws "\"op\"" colon "\"format\"" comma scope comma format-target comma "\"style\"" colon "\"" ("bold" | "italic" | "underline" | "strike" | "yellowHighlight") "\"" comma "\"enabled\"" colon ("true" | "false") ws "}"
+format-target ::= "\"match\"" colon nonempty-str | "\"styleText\"" colon nonempty-str
 replace ::= "{" ws "\"op\"" colon "\"replace\"" comma scope comma "\"match\"" colon str comma "\"text\"" colon str ws "}"
 append ::= "{" ws "\"op\"" colon "\"append\"" comma scope comma "\"text\"" colon str ws "}"
 scope ::= "\"scope\"" colon "\"" ("selection" | "paragraph" | "line") "\""
 aggregate ::= "{" ws "\"op\"" colon "\"aggregate\"" comma "\"function\"" colon "\"" ("SUM" | "AVERAGE" | "MIN" | "MAX" | "COUNT") "\"" comma "\"range\"" colon "\"" cell (":" cell)? "\"" comma "\"target\"" colon "\"" cell "\"" ws "}"
 unsupported ::= "{" ws "\"op\"" colon "\"unsupported\"" ws "}"
 cell ::= [A-Z]{1,3} [1-9] [0-9]{0,6}
-str ::= "\"" ([^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4}))* "\""
+str ::= "\"" char* "\""
+nonempty-str ::= "\"" char+ "\""
+char ::= [^"\\\x00-\x1f] | "\\" (["\\/bfnrt] | "u" [0-9a-fA-F]{4})
 ws ::= [ \t\r\n]{0,4}
 colon ::= ws ":" ws
 comma ::= ws "," ws

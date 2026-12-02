@@ -66,6 +66,9 @@ void Emit(const Node& node, std::string& out) {
 }  // namespace
 
 Ns Namespace(std::string_view uri) {
+  if (uri == "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main") return Ns::kSheet2010;
+  if (uri == "http://schemas.microsoft.com/office/excel/2006/main") return Ns::kExcel2006;
+  if (uri == "http://schemas.microsoft.com/office/drawing/2007/8/2/chart") return Ns::kChart2010;
   constexpr std::string_view trans = "http://schemas.openxmlformats.org/";
   constexpr std::string_view strict = "http://purl.oclc.org/ooxml/";
   if (uri.starts_with(trans)) {

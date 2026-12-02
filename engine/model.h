@@ -11,6 +11,12 @@ inline constexpr Ns S = Ns::kSheet;
 inline constexpr Ns P = Ns::kPresentation;
 inline constexpr Ns A = Ns::kDrawing;
 
+std::optional<DrawingShadow> ReadDrawingShadow(Node* node, std::optional<uint32_t> color);
+std::map<std::string, std::string> ShapeStyle(Node* shape);
+double ShapeUnit(std::string_view value, double fallback = 0);
+std::optional<SlideGeometry::Kind> PresetShape(std::string_view preset);
+void ApplyPresetAdjustments(Node* preset, SlideGeometry& shape);
+float ReadSoftEdge(Node* effects);
 void ReadLineDash(Node* line, DrawingLinePattern& pattern);
 
 struct Binding {
@@ -31,7 +37,8 @@ class Model {
   ~Model();
   bool Add(Block block, Binding binding);
   bool Word(Node* root, DocumentEdits& edits);
-  std::map<Node*, Node*> story_section_fields;
+  std::map<std::u16string, SheetTableStyle::Element> named_sheet_styles;
+  std::map<Node*, Node*> story_section_fields, ref_format_sources;
   std::map<std::string, std::string> open_bookmarks;
   std::map<std::string, std::shared_ptr<const WordCommentThread>> comment_threads;
   struct ContentsField {
@@ -41,8 +48,11 @@ class Model {
   std::vector<std::unique_ptr<Node>> removed_toc_nodes;
   // Keep projected SmartArt shapes alive for the existing paragraph bindings.
   std::vector<std::unique_ptr<Node>> diagram_shapes;
+  std::map<Node*, std::pair<Binding, Binding>> diagram_paragraphs;
+  std::map<size_t, Binding> diagram_data_bindings;
   size_t diagram_nodes = 0;
-  std::vector<ContentsField> contents;
+  std::vector<ContentsField> contents, indexes;
+  bool unsupported_index = false;
   struct FormBinding {
     raw_ptr<Node> properties;
     std::vector<Node*> text;
@@ -56,6 +66,7 @@ class Model {
   bool has_footnotes = false;
   std::set<Node*> section_ends;
   std::set<std::pair<bool, std::string>> move_ranges;
+  std::map<std::pair<WordRevision::Kind, std::string>, size_t> review_index;
   std::set<int> revision_ids;
   int next_revision_id = 0;
   void StampRevision(Node* change);
@@ -68,32 +79,50 @@ class Model {
   bool AccountText(size_t units);
   void AddValidationInputs();
   bool Slides(Node* root);
+  bool WriteSheetAction(Node* root, const DocumentEdits::SheetAction& action);
+  bool WriteSlideAction(Node* root, const DocumentEdits::SlideAction& action);
   std::shared_ptr<const OfficeDocument> ReadWordDiagram(Node* ids, Node* theme, gfx::Size size);
   bool WriteShapeOffset(int shape, gfx::Vector2d delta);
   bool WriteShapeFill(int shape, uint32_t rgb);
   struct SlidePlacementBinding { Binding properties; gfx::Transform parent; };
   std::map<int, SlidePlacementBinding> move_bindings;
   bool WriteSlideConnections(const std::map<int, gfx::Vector2d>& offsets);
-  std::map<int, Binding> fill_bindings;
+  std::map<int, Binding> fill_bindings, bend_bindings;
+  bool WriteConnectorBend(int shape, int adjustment);
   bool ReadPivotTables(const std::string& path, WorksheetStyles& styles);
-  bool RefreshPivotTables(Node* workbook);
-  struct PivotTrack { int original; std::optional<SheetOperand> label; std::string error; };
+  bool RefreshPivotTables(Node* workbook, const DocumentEdits& edits);
+  struct PivotTrack {
+    int original;
+    std::optional<SheetOperand> label;
+    std::string error;
+    int label_offset = 1;
+    std::optional<int> group;
+    std::optional<SheetOperand> parent_label;
+    std::string parent_error;
+  };
   bool ResizePivot(size_t sheet, CellRange old, CellRange result, int data_row, int data_column,
                    const std::vector<PivotTrack>& rows, const std::vector<PivotTrack>& columns);
   bool WritePivotValue(size_t sheet, CellAddress address, std::optional<double> value, const std::string& error);
   bool FinishWorkbook();
   struct ChartSource { std::string part; raw_ptr<Node> reference; SheetCommand::RangeArgument range; };
   std::map<Node*, ChartSource> chart_sources;
-  bool WriteChartCaches(const DocumentEdits& edits);
+  bool WriteChartCaches(const DocumentEdits& edits, bool all_sources = false);
   bool ExtendTable(size_t sheet, CellAddress selection);
   bool WriteValueFilter(const SheetValueFilter& filter);
+  bool ReapplySort(size_t sheet, const WorksheetStyles::Filter& filter);
+  bool EnsureStylesPart(std::string& path);
   bool WriteCellFormats(const DocumentEdits& edits);
   bool WriteWorkbookTabs(Node* root, DocumentEdits::WorkbookTabs tabs);
-  bool WriteSheetSelection(size_t sheet, CellAddress address);
+  bool WriteSheetSelection(size_t sheet, const DocumentEdits::SheetSelection& state);
   bool WriteTrackSize(SheetTrack track, double size, bool automatic);
   std::map<std::pair<std::string, CellAddress>, bool> formula_changes;
   bool UpdateCalculationChain();
   bool UpdateFormula(const SheetFormula& formula);
+  bool WriteLookupArrays(const DocumentEdits& edits);
+  std::set<std::string> dynamic_metadata;
+  std::optional<std::string> EnsureDynamicMetadata();
+  std::map<std::pair<size_t, unsigned>, std::vector<std::pair<CellAddress, Node*>>> shared_members;
+  void DetachSharedFormulas(const ParagraphEdits& edits);
   void UpdateFormulaCache(Node* cell, const Calculation& result);
   std::vector<std::string> worksheets;
   std::vector<std::string> sheet_ids;
@@ -114,6 +143,8 @@ class Model {
   size_t run_count_ = 0;
 };
 
+OfficeChart::Reference ChartSourceRange(Node* ref, const OfficeDocument& doc, size_t sheet);
+bool ResolveCellLink(std::string_view ref, const OfficeDocument& doc, size_t section, WorksheetStyles::Hyperlink& link);
 bool ResolveSheetQualifier(std::string_view& ref, const OfficeDocument& doc, size_t& sheet);
 std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links, Node* reference,
                                       base::FunctionRef<std::optional<uint32_t>(Node*, size_t)> color, std::optional<size_t> sheet = {});
@@ -128,8 +159,11 @@ Node* First(Node* node, Ns ns, std::string_view local);
 std::optional<TextOverflow> ReadTextOverflow(Node* body);
 std::string Attr(Node* node, std::string_view key, Ns ns = Ns::kOther);
 std::string Value(Node* node);
+std::optional<SkColor> PresetColor(std::string name);
 uint32_t ApplyDrawingColorTransforms(Node* source, uint32_t color);
 double DrawingPercent(std::string_view value, double fallback, double low, double high);
+std::string EmbeddedImage(const Package& package, const Relationships& links, Node* blip, bool svg);
+std::string EmbeddedSvg(const Package& package, const Relationships& links, Node* blip);
 gfx::RectF PictureSource(Node* fill);
 int Units(std::string_view value, double per_pixel, int fallback, int low, int high);
 const Relationship* Related(const Relationships& links, std::string_view role);

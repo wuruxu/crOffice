@@ -13,7 +13,7 @@
 
 namespace croffice::ooxml {
 
-enum class Ns { kOther, kWord, kSheet, kPresentation, kDrawing, kChart, kMath, kOfficeRel, kPackageRel, kTypes };
+enum class Ns { kOther, kWord, kSheet, kSheet2010, kExcel2006, kPresentation, kDrawing, kChart, kChart2010, kMath, kOfficeRel, kPackageRel, kTypes };
 Ns Namespace(std::string_view uri);
 
 struct Attribute {

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
 #include <string_view>
 #include <tuple>
 #include <vector>
@@ -31,8 +32,10 @@ struct WordPiece {
   size_t text_start = 0;
   size_t text_end = SIZE_MAX;
   size_t visible_text_end = SIZE_MAX;
+  bool endnote_divider = false;
   bool beneath_text = false;
   bool ellipsis = false;
+  std::optional<gfx::Rect> cell_bounds;
   bool operator==(const WordPiece&) const = default;
 };
 
@@ -47,6 +50,7 @@ struct WordPageNumber {
 struct WordBookmarkReference {
   WordPageNumber page;
   std::optional<std::u16string> text;
+  std::shared_ptr<const WordListNumber> number;
   bool operator==(const WordBookmarkReference&) const = default;
 };
 
@@ -73,6 +77,7 @@ struct BlockPage {
   int top = 0;
   int height = 0;
   std::vector<WordPiece> pieces;
+  std::map<size_t, int> textbox_height_changes;
   WordBorderLines cell_borders;
   WordCellFills cell_fills;
   std::vector<WordPiece> footnotes;
@@ -83,6 +88,7 @@ struct BlockPage {
     bool operator==(const Picture&) const = default;
   };
   std::vector<Picture> pictures;
+  bool has_nonoverlapping_picture = false;
   std::vector<gfx::Rect> frame_exclusions;  // Column coordinates, relative to the body top.
   int footnote_height = 0;
   int beneath_note_height = 0;
@@ -127,11 +133,15 @@ class WordFieldLayout {
   gfx::RenderText* right() const { return right_.get(); }
  private:
   int tab_;
+  bool fit_cell_;
+  float grid_pitch_;
   std::unique_ptr<gfx::RenderText> left_, right_;
 };
 
 using TabLeaders = std::map<size_t, ParagraphFormat::TabStop::Leader>;
-gfx::Size LayoutWordMatrix(const WordMatrix& matrix, gfx::Canvas* canvas = nullptr, gfx::Size bounds = {}, int* baseline = nullptr);
+gfx::Size LayoutWordMatrix(const WordMatrix& matrix, gfx::Canvas* canvas = nullptr, gfx::Size bounds = {}, int* baseline = nullptr,
+                           std::vector<int>* row_bottoms = nullptr, int layout_width = 0);
+void DrawUnderlinePattern(gfx::Canvas& canvas, gfx::Rect box, Run::LinePattern style, bool heavy, SkColor color);
 void DrawWordTabLeader(gfx::Canvas& canvas, ParagraphFormat::TabStop::Leader leader,
                        int left, int right, int baseline, int font_size, SkColor color);
 struct WordMetrics;
@@ -158,8 +168,13 @@ class WordInlineLayout {
   std::vector<Link> links_;
   struct StrikeSpan { int begin, end, size; uint32_t rgb; };
   std::vector<StrikeSpan> double_strikes_;
+  struct UnderlineSegment { gfx::Rect bounds; Run::LinePattern pattern; bool heavy; SkColor color; };
+  std::vector<UnderlineSegment> underlines_;
+  struct EmphasisMark { gfx::Rect bounds; char16_t glyph; gfx::FontList font; SkColor color; };
+  std::vector<EmphasisMark> emphasis_;
   std::vector<int> images_;
   std::vector<std::pair<size_t, size_t>> display_only_;
+  std::map<size_t, std::string> object_text_;
   std::vector<size_t> tab_bytes_;
   // Source scalar for a displayed small capital, keyed by its shaped UTF-8 offset.
   std::vector<std::pair<size_t, int32_t>> small_cap_sources_;
@@ -174,10 +189,12 @@ class WordInlineLayout {
 struct WordMetrics {
   std::shared_ptr<WordInlineLayout> inline_layout;
   int width = 0;
+  int overflow_left = 0, overflow_right = 0;
   int text_width = 0;
   gfx::Insets insets;
   std::vector<WordLine> lines;
   std::vector<gfx::Rect> picture_bounds;
+  int math_layout_width = 0;
   std::map<size_t, std::u16string> field_values;
 };
 
@@ -209,7 +226,8 @@ class WordPagination {
     Flow content_end;
     size_t first_piece;
     size_t piece_count;
-    size_t clipped_end = 0;
+    size_t end;
+    bool clipped = false;
   };
   // A merged box is ready once the last participating row has a height.
   std::multimap<int, LaidOutCell> cells_;
@@ -235,12 +253,14 @@ class WordPagination {
     int top = 0;
     int height = 0;
     std::vector<WordPiece> pieces;
+    std::vector<BlockPage::Picture> pictures;
     WordCellFills fills;
     WordBorderLines borders;
   };
   TableHeader header_;
   std::set<int> placed_notes_;
   size_t last_note_page_ = 0;
+  std::map<std::pair<size_t, size_t>, int> endnote_pages_;  // Bottom of the divider in body coordinates.
   struct NoteDecorationLayout {
     int height = 0;
     std::vector<int> paragraphs;
@@ -253,7 +273,12 @@ class WordPagination {
 
 const std::vector<std::u16string>& InstalledWordFontFamilies();
 int WordMirrorOffset(const Block& block, size_t page);
+int WordGridTextWidth(int width, float pitch);
 int WordSideIndent(const Block& block, bool right, const gfx::FontList* fallback = nullptr);
+char16_t WordEmphasisGlyph(const Run& run);
+std::u16string_view WordHangingPunctuation(const Run& run);
+std::vector<gfx::Range> WordRtlRanges(const Run& run, std::u16string_view text, int32_t before, int32_t after);
+float WordUnderlineDescent(const Block& block, const Run& run, int32_t cp, int pixels);
 const std::string& WordFontFamily(const Run& run, int32_t codepoint);
 gfx::FontList FormFont(const WordFormChoices& choices, size_t selection);
 gfx::Size InlineObjectSize(const InlinePicture& object, int* baseline = nullptr);
@@ -263,6 +288,7 @@ std::map<size_t, float> WordTabWidths(const Block& block, base::span<const Run> 
 gfx::RenderText::CellSpacing WordCellSpacing(const Block& block, const Run& run, int32_t cp, int32_t next, int font_size,
                                             std::map<std::string_view, bool>& fixed_pitch);
 libcr::DocumentBreakOptions ParagraphBreakOptions(const Block& block, base::span<const Run> runs);
+void FitWordCellText(gfx::RenderText& text, int width);
 bool StyleRuns(gfx::RenderText* render, const Block& block, base::span<const Run> runs, TabLeaders* leaders = nullptr);
 gfx::Rect WordMarkerBounds(const Block& block);
 int WordSpacingPixels(const Block& block, bool before, const gfx::FontList* fallback = nullptr);
@@ -271,7 +297,7 @@ gfx::Insets WordInsets(const OfficeDocument& doc, size_t index);
 std::vector<BlockPage> PaginateWord(const OfficeDocument& doc, std::vector<WordMetrics>& cache,
                                     WordPagination::StoryMeasure measure_story);
 std::u16string PageFieldText(const Run& run, const WordPageNumber& page, size_t count,
-                             const std::map<std::string, WordBookmarkReference>& references);
+                             const std::map<std::string, WordBookmarkReference>& references, const WordListNumber* source = nullptr);
 
 }  // namespace croffice
 #endif

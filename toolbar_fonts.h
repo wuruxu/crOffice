@@ -14,7 +14,8 @@ class ToolbarFonts : public views::View {
 };
 
 std::unique_ptr<ToolbarFonts> CreateToolbarFonts(base::RepeatingCallback<void(const CharacterFormat&)> apply,
-                                                int min_half_points = 1, int max_half_points = 768);
+                                                int min_half_points = 1, int max_half_points = 768,
+                                                base::RepeatingCallback<void(bool)> step_size = {});
 }  // namespace croffice
 
 #endif

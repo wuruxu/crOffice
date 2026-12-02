@@ -6,6 +6,11 @@
 
 namespace croffice {
 
+// Resolve a scope-format request against its quoted operands. An empty result
+// string means the whole scope; nullopt means the target is ambiguous.
+std::optional<std::string_view> QwenFormatTarget(std::string_view instruction,
+                                                 std::string_view style_text);
+
 // The selector is resolved from the user's words. The model supplies the
 // operation and operands, never a document index or package part name.
 struct QwenArea {
@@ -26,16 +31,6 @@ bool MatchesQwenAreaInstruction(std::string_view instruction, std::string_view o
                                 std::string_view match, std::string_view text,
                                 std::string_view family, std::string_view points);
 
-struct QwenWordIntent {
-  std::string_view operation;
-  std::string_view scope;
-  std::string_view match = {};
-  std::string_view text = {};
-  std::string_view style = {};
-  bool enabled = true;
-};
-
-bool MatchesQwenWordInstruction(std::string_view instruction, const QwenWordIntent& edit);
 bool MatchesQwenSheetInstruction(std::string_view instruction, std::string_view function,
                                  std::string_view first_cell, std::string_view last_cell,
                                  std::string_view target);

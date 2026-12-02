@@ -84,6 +84,15 @@
       <include name="IDR_CROFFICE_TOOL_SHAPE_FILL" file="icons/elementary/backgroundcolor.svg" type="BINDATA" />
       <include name="IDR_CROFFICE_TOOL_GROW_FONT" file="icons/elementary/grow.svg" type="BINDATA" />
       <include name="IDR_CROFFICE_TOOL_SHRINK_FONT" file="icons/elementary/shrink.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_PAGE_SETUP" file="icons/elementary/pagesetup.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_AUTOSUM" file="icons/elementary/autosum.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_PLAY_FROM_SLIDE" file="icons/elementary/presentationcurrentslide.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_SUPERSCRIPT" file="icons/elementary/superscript.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_SUBSCRIPT" file="icons/elementary/subscript.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_CURRENCY" file="icons/elementary/currencyfield.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_INCREASE_DECIMALS" file="icons/elementary/numberformatincdecimals.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_DECREASE_DECIMALS" file="icons/elementary/numberformatdecdecimals.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_TOOL_ALIGN_TO_SLIDE" file="icons/elementary/objectalignleft.svg" type="BINDATA" />
     </includes>
     <messages first_id="31000">
       <message name="IDS_CROFFICE_OPEN" desc="Office editor: open">Open…</message>
@@ -171,6 +180,7 @@
       <message name="IDS_CROFFICE_FIELD_ENABLED" desc="Word legacy form field setting or command">Enable this field</message>
       <message name="IDS_CROFFICE_FORM_FAILED" desc="Word legacy form field setting or command">Could not change form protection.</message>
       <message name="IDS_CROFFICE_FILTER_COLUMN" desc="Worksheet column filter">Filter column</message>
+      <message name="IDS_CROFFICE_REAPPLY_FILTER" desc="Apply the saved column filter again">Reapply Filter</message>
       <message name="IDS_CROFFICE_CLEAR_FILTER" desc="Worksheet column filter">Clear filter</message>
       <message name="IDS_CROFFICE_FILTER_BLANKS" desc="Worksheet column filter">(Blanks)</message>
       <message name="IDS_CROFFICE_FILTER_FAILED" desc="Worksheet column filter">The filter could not be applied.</message>
@@ -235,6 +245,8 @@
       <message name="IDS_CROFFICE_AI_WORD_HINT" desc="Local Qwen document editing">Describe the Word edit</message>
       <message name="IDS_CROFFICE_AI_ENABLE_EVEN" desc="Confirm a Word header or footer edit">Enable different odd and even headers and footers? Other even-page content will keep its current appearance.</message>
       <message name="IDS_CROFFICE_AI_REPLACE_STORY" desc="Confirm a Word header or footer edit">Replace the entire header or footer, including its fields, pictures and layout?</message>
+      <message name="IDS_CROFFICE_AI_PAGE_UNIT" desc="Unit selector for page setup values">Unit for values entered without a unit</message>
+      <message name="IDS_CROFFICE_AI_PAGE_INVALID" desc="Page setup rejected by the Word engine">Cannot apply page setup. Check the dimensions and section protection.</message>
       <message name="IDS_CROFFICE_AI_SHEET_HINT" desc="Local Qwen document editing">Specify the calculation, range and destination cell</message>
       <message name="IDS_CROFFICE_AI_WORKING" desc="Local Qwen document editing">Interpreting…</message>
       <message name="IDS_CROFFICE_AI_OFFLINE" desc="Local Qwen document editing">Could not load Qwen3.5. Set --qwen-model to a local text GGUF file.</message>
@@ -247,22 +259,108 @@
       <message name="IDS_CROFFICE_AI_NO_MATCH" desc="Local Qwen document editing">No matching text found.</message>
       <message name="IDS_CROFFICE_AI_UNCHANGED" desc="Local Qwen document editing">The requested edit is already in place.</message>
       <message name="IDS_CROFFICE_AI_APPLIED" desc="Local Qwen document editing">Edit applied.</message>
-      <message name="IDS_CROFFICE_REJECT_DELETIONS" desc="Word revision review">Reject text deletions in document body</message>
+      <message name="IDS_CROFFICE_ACCEPT_ONE" desc="Office editing command or field">Accept a change…</message>
+      <message name="IDS_CROFFICE_REJECT_ONE" desc="Office editing command or field">Reject a change…</message>
+      <message name="IDS_CROFFICE_REVISION" desc="Office editing command or field">Tracked change</message>
+      <message name="IDS_CROFFICE_INSERTION" desc="Office editing command or field">Insertion</message>
+      <message name="IDS_CROFFICE_DELETION" desc="Office editing command or field">Deletion</message>
+      <message name="IDS_CROFFICE_RUN_FORMAT" desc="Office editing command or field">Character formatting</message>
+      <message name="IDS_CROFFICE_PARAGRAPH_FORMAT" desc="Office editing command or field">Paragraph formatting</message>
+      <message name="IDS_CROFFICE_CHART_DATA" desc="Office editing command or field">Edit chart data…</message>
+      <message name="IDS_CROFFICE_REJECT_DELETIONS" desc="Word revision review">Reject all deletions in document body</message>
       <message name="IDS_CROFFICE_REJECT_DELETIONS_FAILED" desc="Word revision review">Could not restore deleted text.</message>
       <message name="IDS_CROFFICE_ACCEPT_FORMATTING" desc="Review formatting revisions in Word">Accept all character formatting changes in document body</message>
       <message name="IDS_CROFFICE_REJECT_FORMATTING" desc="Review formatting revisions in Word">Reject all character formatting changes in document body</message>
       <message name="IDS_CROFFICE_FORMAT_REVIEW_FAILED" desc="Review formatting revisions in Word">Could not update formatting revisions.</message>
       <message name="IDS_CROFFICE_SORT_ASCENDING" desc="Worksheet sort indicator before priority number">Ascending, priority</message>
       <message name="IDS_CROFFICE_SORT_DESCENDING" desc="Worksheet sort indicator before priority number">Descending, priority</message>
-      <message name="IDS_CROFFICE_ACCEPT_INSERTIONS" desc="Office document command or status">Accept text insertions in document body</message>
-      <message name="IDS_CROFFICE_REJECT_INSERTIONS" desc="Office document command or status">Reject text insertions in document body</message>
-      <message name="IDS_CROFFICE_ACCEPT_DELETIONS" desc="Office document command or status">Accept text deletions in document body</message>
+      <message name="IDS_CROFFICE_ACCEPT_INSERTIONS" desc="Office document command or status">Accept all insertions in document body</message>
+      <message name="IDS_CROFFICE_REJECT_INSERTIONS" desc="Office document command or status">Reject all insertions in document body</message>
+      <message name="IDS_CROFFICE_ACCEPT_DELETIONS" desc="Office document command or status">Accept all deletions in document body</message>
       <message name="IDS_CROFFICE_ACCEPT_PARAGRAPH_FORMAT" desc="Office document command or status">Accept paragraph formatting changes in document body</message>
       <message name="IDS_CROFFICE_REJECT_PARAGRAPH_FORMAT" desc="Office document command or status">Reject paragraph formatting changes in document body</message>
       <message name="IDS_CROFFICE_REVISION_FAILED" desc="Office document command or status">Could not update the revisions.</message>
       <message name="IDS_CROFFICE_APPEND_TABLE_ROW" desc="Office document command or status">Extend table by one row</message>
       <message name="IDS_CROFFICE_EXTEND_TABLE_FAILED" desc="Office document command or status">Could not extend the table.</message>
       <message name="IDS_CROFFICE_SPEAKER_NOTES" desc="Office document command or status">Speaker notes</message>
+      <message name="IDS_CROFFICE_CHART_TITLE" desc="Automatic chart title">Chart Title</message>
+      <message name="IDS_CROFFICE_PAGE_SETUP" desc="Word page setup dialog">Page setup</message>
+      <message name="IDS_CROFFICE_PAPER_SIZE" desc="Word paper size selector">Paper size</message>
+      <message name="IDS_CROFFICE_KEEP_PAPER" desc="Custom paper size option">Keep original size</message>
+      <message name="IDS_CROFFICE_LANDSCAPE" desc="Word landscape checkbox">Landscape orientation</message>
+      <message name="IDS_CROFFICE_MARGIN_TOP" desc="Word top margin in points">Top margin (pt)</message>
+      <message name="IDS_CROFFICE_MARGIN_BOTTOM" desc="Word bottom margin in points">Bottom margin (pt)</message>
+      <message name="IDS_CROFFICE_MARGIN_LEFT" desc="Word left margin in points">Left margin (pt)</message>
+      <message name="IDS_CROFFICE_MARGIN_RIGHT" desc="Word right margin in points">Right margin (pt)</message>
+      <message name="IDS_CROFFICE_ALL_SECTIONS" desc="Word page setup scope">Apply to all sections</message>
+      <message name="IDS_CROFFICE_AUTOSUM" desc="Insert a suggested SUM formula">AutoSum</message>
+      <message name="IDS_CROFFICE_AGGREGATES" desc="Spreadsheet aggregate function menu">Aggregate functions</message>
+      <message name="IDS_CROFFICE_FROM_BEGINNING" desc="Start the slide show at the beginning">From beginning</message>
+      <message name="IDS_CROFFICE_SUPERSCRIPT" desc="Office formatting toolbar command">Superscript</message>
+      <message name="IDS_CROFFICE_SUBSCRIPT" desc="Office formatting toolbar command">Subscript</message>
+      <message name="IDS_CROFFICE_CURRENCY" desc="Office formatting toolbar command">Currency format</message>
+      <message name="IDS_CROFFICE_INCREASE_DECIMALS" desc="Office formatting toolbar command">Increase decimal places</message>
+      <message name="IDS_CROFFICE_DECREASE_DECIMALS" desc="Office formatting toolbar command">Decrease decimal places</message>
+      <message name="IDS_CROFFICE_ALIGN_TO_SLIDE" desc="Office formatting toolbar command">Align to slide</message>
+      <message name="IDS_CROFFICE_REFRESH_PIVOT" desc="Office document command or status">Refresh selected PivotTable</message>
+      <message name="IDS_CROFFICE_REFRESH_PIVOTS" desc="Office document command or status">Refresh all PivotTables</message>
+      <message name="IDS_CROFFICE_INSERT_ROW_REVISION" desc="Office document command or status">Inserted row</message>
+      <message name="IDS_CROFFICE_DELETE_ROW_REVISION" desc="Office document command or status">Deleted row</message>
+      <message name="IDS_CROFFICE_PIVOT_ALL" desc="Office document command or status">(All)</message>
+      <message name="IDS_CROFFICE_PIVOT_MULTIPLE" desc="Office document command or status">(Multiple items)</message>
+      <message name="IDS_CROFFICE_ORIGINAL_PREVIEW" desc="Office document command or status">Preview original document</message>
+      <message name="IDS_CROFFICE_MARKUP_PREVIEW" desc="Office document command or status">Preview revision markup</message>
+      <message name="IDS_CROFFICE_UPDATE_INDEX" desc="Office document command or status">Insert or update index</message>
+      <message name="IDS_CROFFICE_INDEX_FAILED" desc="Office document command or status">The index could not be updated.</message>
+      <message name="IDS_CROFFICE_INSERT_CELL_REVISION" desc="Tracked Word table cell revision">Inserted cell</message>
+      <message name="IDS_CROFFICE_DELETE_CELL_REVISION" desc="Tracked Word table cell revision">Deleted cell</message>
+      <message name="IDS_CROFFICE_MERGE_CELL_REVISION" desc="Tracked Word table cell revision">Changed cell merge</message>
+      <message name="IDS_CROFFICE_RESOLVED_COMMENT" desc="Word comment thread">Resolved comment</message>
+      <message name="IDS_CROFFICE_RESOLVE_COMMENT" desc="Word comment thread">Resolve thread</message>
+      <message name="IDS_CROFFICE_REOPEN_COMMENT" desc="Word comment thread">Reopen thread</message>
+      <message name="IDS_CROFFICE_QUERY_TABLE" desc="Worksheet filter menu">Query table</message>
+      <message name="IDS_CROFFICE_SORT_FAILED" desc="Worksheet sort error">The saved sort could not be applied.</message>
+      <message name="IDS_CROFFICE_REAPPLY_SORT" desc="Worksheet filter menu">Reapply sort</message>
+      <message name="IDS_CROFFICE_CELL_COLOR" desc="Worksheet filter menu">Cell color</message>
+      <message name="IDS_CROFFICE_SORT_ICON" desc="Worksheet filter menu">Icon</message>
+      <message name="IDS_CROFFICE_NO_FILL" desc="Worksheet color filter choice">No fill</message>
+      <message name="IDS_CROFFICE_AUTOMATIC_COLOR" desc="Worksheet color filter choice">Automatic</message>
+      <message name="IDS_CROFFICE_SLIDE_NAVIGATE" desc="Slide thumbnail navigation menu">Go to slide</message>
+      <message name="IDS_CROFFICE_SLIDE_PREVIOUS" desc="Slide thumbnail navigation menu">Previous slide</message>
+      <message name="IDS_CROFFICE_SLIDE_NEXT" desc="Slide thumbnail navigation menu">Next slide</message>
+      <message name="IDS_CROFFICE_SLIDE_RENAME" desc="Slide thumbnail pane">Rename slide</message>
+      <message name="IDS_CROFFICE_SLIDE_NAME" desc="Slide thumbnail pane">Slide name</message>
+      <message name="IDS_CROFFICE_SLIDE_HIDDEN" desc="Slide thumbnail pane">Hidden slide</message>
+      <message name="IDS_CROFFICE_SLIDE_HIDE" desc="Slide thumbnail pane">Hide slide</message>
+      <message name="IDS_CROFFICE_SLIDE_SHOW_PAGE" desc="Slide thumbnail pane">Show slide</message>
+      <message name="IDS_CROFFICE_SLIDE_FIRST" desc="Slide thumbnail pane">First slide</message>
+      <message name="IDS_CROFFICE_SLIDE_LAST" desc="Slide thumbnail pane">Last slide</message>
+      <message name="IDS_CROFFICE_SLIDE_MOVE" desc="Slide thumbnail pane">Move slide</message>
+      <message name="IDS_CROFFICE_SLIDE_MOVE_FIRST" desc="Slide thumbnail pane">Move to beginning</message>
+      <message name="IDS_CROFFICE_SLIDE_UP" desc="Slide thumbnail pane">Move up</message>
+      <message name="IDS_CROFFICE_SLIDE_DOWN" desc="Slide thumbnail pane">Move down</message>
+      <message name="IDS_CROFFICE_SLIDE_MOVE_LAST" desc="Slide thumbnail pane">Move to end</message>
+      <message name="IDS_CROFFICE_SLIDE_EDIT_FAILED" desc="Slide thumbnail pane">Could not update the slide.</message>
+      <message name="IDS_CROFFICE_NAV_PAGES" desc="Document navigation or sheet tab command">Pages</message>
+      <message name="IDS_CROFFICE_NAV_HEADINGS" desc="Document navigation or sheet tab command">Headings</message>
+      <message name="IDS_CROFFICE_NAV_BOOKMARKS" desc="Document navigation or sheet tab command">Bookmarks</message>
+      <message name="IDS_CROFFICE_NAV_INTERNAL" desc="Document navigation or sheet tab command">Internal bookmarks</message>
+      <message name="IDS_CROFFICE_NAV_EXPAND" desc="Document navigation or sheet tab command">Expand heading</message>
+      <message name="IDS_CROFFICE_NAV_COLLAPSE" desc="Document navigation or sheet tab command">Collapse heading</message>
+      <message name="IDS_CROFFICE_NAV_UP" desc="Document navigation or sheet tab command">Move chapter up</message>
+      <message name="IDS_CROFFICE_NAV_DOWN" desc="Document navigation or sheet tab command">Move chapter down</message>
+      <message name="IDS_CROFFICE_NAV_MOVE_FAILED" desc="Document navigation or sheet tab command">Could not move this chapter. Check for fields or ranges that cross the chapter boundary.</message>
+      <message name="IDS_CROFFICE_TAB_RENAME" desc="Document navigation or sheet tab command">Rename sheet</message>
+      <message name="IDS_CROFFICE_TAB_LEFT" desc="Document navigation or sheet tab command">Move sheet left</message>
+      <message name="IDS_CROFFICE_TAB_RIGHT" desc="Document navigation or sheet tab command">Move sheet right</message>
+      <message name="IDS_CROFFICE_TAB_HIDE" desc="Document navigation or sheet tab command">Hide sheet</message>
+      <message name="IDS_CROFFICE_TAB_SHOW" desc="Document navigation or sheet tab command">Show hidden sheet</message>
+      <message name="IDS_CROFFICE_TAB_COLOR" desc="Document navigation or sheet tab command">Tab color</message>
+      <message name="IDS_CROFFICE_TAB_CLEAR" desc="Document navigation or sheet tab command">Reset tab color</message>
+      <message name="IDS_CROFFICE_TAB_GRID" desc="Document navigation or sheet tab command">Show gridlines</message>
+      <message name="IDS_CROFFICE_TAB_NAME" desc="Document navigation or sheet tab command">Sheet name</message>
+      <message name="IDS_CROFFICE_TAB_RGB" desc="Document navigation or sheet tab command">Color (#RRGGBB)</message>
+      <message name="IDS_CROFFICE_TAB_FAILED" desc="Document navigation or sheet tab command">Could not update the worksheet. Check the sheet name and workbook protection.</message>
     </messages>
   </release>
 </grit>

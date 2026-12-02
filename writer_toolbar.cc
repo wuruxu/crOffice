@@ -7,7 +7,6 @@
 #include "base/functional/bind.h"
 #include "base/i18n/number_formatting.h"
 #include "base/strings/utf_string_conversions.h"
-#include "cc/paint/paint_flags.h"
 #include "components/vector_icons/vector_icons.h"
 #include "crOffice/grit/croffice_strings.h"
 #include "crOffice/word_layout.h"
@@ -22,6 +21,7 @@
 #include "ui/gfx/canvas.h"
 #include "ui/menus/simple_menu_model.h"
 #include "ui/views/accessibility/view_accessibility.h"
+#include "ui/views/background.h"
 #include "ui/views/border.h"
 #include "ui/views/controls/button/menu_button.h"
 #include "ui/views/controls/menu/menu_runner.h"
@@ -41,6 +41,7 @@ class FormatButton : public views::Button {
   METADATA_HEADER(FormatButton, views::Button)
  public:
   FormatButton(int id, base::RepeatingClosure action) : views::Button(std::move(action)), image_(OfficeToolImage(id)) {
+    ConfigureOfficeToolbarButton(this);
     SetPreferredSize(gfx::Size(28, 28));
     SetRequestFocusOnPress(false);
     SetTooltipText(GetStringUTF16(id));
@@ -54,7 +55,7 @@ class FormatButton : public views::Button {
     if (checked_ == checked) return;
     checked_ = checked;
     GetViewAccessibility().SetCheckedState(checked);
-    SchedulePaint();
+    SetBackground(checked == Checked::kTrue ? views::CreatePillBackground(ui::kColorSysSecondaryContainer) : nullptr);
   }
   void SetSwatch(uint32_t rgb) {
     swatch_ = SkColorSetA(rgb, 255);
@@ -64,13 +65,6 @@ class FormatButton : public views::Button {
  private:
   void PaintButtonContents(gfx::Canvas* canvas) override {
     const auto* colors = GetColorProvider();
-    const bool active = checked_ == Checked::kTrue;
-    if (active || GetState() == STATE_HOVERED || GetState() == STATE_PRESSED) {
-      cc::PaintFlags paint;
-      paint.setAntiAlias(true);
-      paint.setColor(colors->GetColor(active ? ui::kColorSysSecondaryContainer : ui::kColorSysStateHoverOnSubtle));
-      canvas->DrawRoundRect(GetLocalBounds(), 3, paint);
-    }
     auto ink = colors->GetColor(GetEnabledInViewsSubtree() ? ui::kColorIcon : ui::kColorIconDisabled);
     const int x = (width() - kOfficeIconSize) / 2;
     const int y = (height() - kOfficeIconSize) / 2;
@@ -91,6 +85,7 @@ class ParagraphMenu : public views::MenuButton, public ui::SimpleMenuModel::Dele
   ParagraphMenu(int label, base::RepeatingCallback<void(std::string)> choose)
       : MenuButton(base::BindRepeating(&ParagraphMenu::Open, base::Unretained(this))),
         choose_(std::move(choose)) {
+    ConfigureOfficeToolbarButton(this, label == IDS_CROFFICE_LINE_SPACING);
     const auto name = GetStringUTF16(label);
     SetTooltipText(name);
     GetViewAccessibility().SetName(name);
@@ -174,7 +169,8 @@ class Toolbar : public WriterToolbar {
       : apply_(std::move(apply)) {
     SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 2));
     style_ = AddChildView(std::make_unique<ParagraphMenu>(IDS_CROFFICE_PARAGRAPH_STYLE, std::move(style)));
-    fonts_ = AddChildView(CreateToolbarFonts(apply_));
+    fonts_ = AddChildView(CreateToolbarFonts(apply_, 1, 768,
+        base::BindRepeating(&Toolbar::StepSize, base::Unretained(this))));
     grow_ = AddOfficeAction(this, IDS_CROFFICE_GROW_FONT, base::BindRepeating(&Toolbar::StepSize, base::Unretained(this), true));
     shrink_ = AddOfficeAction(this, IDS_CROFFICE_SHRINK_FONT, base::BindRepeating(&Toolbar::StepSize, base::Unretained(this), false));
     AddToolbarDivider(this);
@@ -190,6 +186,14 @@ class Toolbar : public WriterToolbar {
         }, apply_)));
     strike_ = AddChildView(std::make_unique<FormatButton>(IDS_CROFFICE_STRIKE,
         base::BindRepeating(&Toolbar::ToggleStrike, base::Unretained(this))));
+    auto add_baseline = [&](int label, Run::Baseline baseline) {
+      auto* button = AddChildView(std::make_unique<FormatButton>(label,
+          base::BindRepeating(&Toolbar::ToggleBaseline, base::Unretained(this), baseline)));
+      word_actions_.push_back(button);
+      return button;
+    };
+    superscript_ = add_baseline(IDS_CROFFICE_SUPERSCRIPT, Run::Baseline::kSuperscript);
+    subscript_ = add_baseline(IDS_CROFFICE_SUBSCRIPT, Run::Baseline::kSubscript);
     color_ = AddChildView(std::make_unique<FormatButton>(IDS_CROFFICE_FONT_COLOR,
         base::BindRepeating(&Toolbar::ApplyColor, base::Unretained(this))));
     color_->SetSwatch(last_color_);
@@ -228,6 +232,10 @@ class Toolbar : public WriterToolbar {
     color_->SetSwatch(last_color_);
     ApplyColor();
   }
+  void ToggleBaseline(Run::Baseline baseline) {
+    const auto* button = baseline == Run::Baseline::kSuperscript ? superscript_.get() : subscript_.get();
+    apply_.Run({.baseline = button->checked() == Checked::kTrue ? Run::Baseline::kNormal : baseline});
+  }
   void ToggleStrike() { apply_.Run({.strike = strike_->checked() != Checked::kTrue}); }
   void ToggleUnderline() {
     apply_.Run({.underline = underline_->checked() == Checked::kTrue ? Run::Underline::kNone : Run::Underline::kSingle});
@@ -255,11 +263,14 @@ class Toolbar : public WriterToolbar {
     grow_->SetVisible(slide);
     shrink_->SetVisible(slide);
     SetEnabled(editable);
-    CommonValue<bool> bold, italic, underline, strike;
+    CommonValue<bool> bold, italic, underline, strike, superscript, subscript;
     CommonValue<std::optional<uint32_t>> highlight;
     CommonValue<int> size;
     CommonValue<std::string_view> font;
     auto collect = [&](const Run& run, size_t begin, size_t end) {
+      const auto baseline = typing && typing->baseline ? *typing->baseline : run.baseline;
+      superscript.Add(baseline == Run::Baseline::kSuperscript);
+      subscript.Add(baseline == Run::Baseline::kSubscript);
       strike.Add(typing && typing->strike ? *typing->strike : (run.strike || run.double_strike));
       highlight.Add(typing && typing->highlight ? *typing->highlight : run.highlight);
       underline.Add((typing && typing->underline ? *typing->underline : run.underline) != Run::Underline::kNone);
@@ -302,6 +313,8 @@ class Toolbar : public WriterToolbar {
     auto checked = [](const CommonValue<bool>& v) {
       return v.mixed ? Checked::kMixed : v.value.value_or(false) ? Checked::kTrue : Checked::kFalse;
     };
+    superscript_->SetChecked(checked(superscript));
+    subscript_->SetChecked(checked(subscript));
     strike_->SetChecked(checked(strike));
     underline_->SetChecked(checked(underline));
     highlight_->SetChecked(highlight.mixed ? Checked::kMixed : highlight.value.value_or(std::nullopt) ? Checked::kTrue : Checked::kFalse);
@@ -309,9 +322,9 @@ class Toolbar : public WriterToolbar {
     italic_->SetChecked(checked(italic));
     int hp = size.value.value_or(0);
     if (block && !hp) hp = (views::Textfield::GetDefaultFontList().GetFontSize() * 3 + 1) / 2;
-    slide_half_points_ = slide && !size.mixed ? hp : 0;
-    grow_->SetEnabled(slide_half_points_ > 0 && slide_half_points_ < kSlideSizes.back());
-    shrink_->SetEnabled(slide_half_points_ > kSlideSizes.front());
+    current_half_points_ = !size.mixed ? hp : 0;
+    grow_->SetEnabled(current_half_points_ > 0 && current_half_points_ < kFontSizes.back());
+    shrink_->SetEnabled(current_half_points_ > kFontSizes.front());
     fonts_->Update(font.value && !font.mixed ? base::UTF8ToUTF16(*font.value) : std::u16string(),
                    font.mixed, hp / 2.0, size.mixed);
     std::string_view alignment = block ? block->DisplayAlignment() : std::string_view();
@@ -319,19 +332,19 @@ class Toolbar : public WriterToolbar {
       aligns_[i]->SetChecked(alignment == kAlignment[i] ? Checked::kTrue : Checked::kFalse);
   }
  private:
-  static constexpr std::array kSlideSizes = {2, 8, 12, 16, 18, 20, 21, 22, 24, 28, 32, 36, 40, 44,
+  static constexpr std::array kFontSizes = {2, 8, 12, 16, 18, 20, 21, 22, 24, 28, 32, 36, 40, 44,
                                              48, 52, 56, 64, 72, 80, 88, 96, 108, 120, 144, 192, 256, 384, 512, 768};
   void StepSize(bool increase) {
-    if (!slide_half_points_) return;
+    if (!current_half_points_) return;
     if (increase) {
-      auto next = std::ranges::upper_bound(kSlideSizes, slide_half_points_);
-      if (next != kSlideSizes.end()) apply_.Run({.half_points = *next});
+      auto next = std::ranges::upper_bound(kFontSizes, current_half_points_);
+      if (next != kFontSizes.end()) apply_.Run({.half_points = *next});
     } else {
-      auto current = std::ranges::lower_bound(kSlideSizes, slide_half_points_);
-      if (current != kSlideSizes.begin()) apply_.Run({.half_points = *std::prev(current)});
+      auto current = std::ranges::lower_bound(kFontSizes, current_half_points_);
+      if (current != kFontSizes.begin()) apply_.Run({.half_points = *std::prev(current)});
     }
   }
-  int slide_half_points_ = 0;
+  int current_half_points_ = 0;
   raw_ptr<views::ImageButton> grow_, shrink_;
   raw_ptr<ParagraphMenu> style_;
   raw_ptr<FormatButton> color_;
@@ -341,7 +354,7 @@ class Toolbar : public WriterToolbar {
   static constexpr std::array<std::string_view, 4> kAlignment = {"left", "center", "right", "justified"};
   base::RepeatingCallback<void(const CharacterFormat&)> apply_;
   raw_ptr<ToolbarFonts> fonts_;
-  raw_ptr<FormatButton> bold_, italic_, underline_, strike_, highlight_;
+  raw_ptr<FormatButton> bold_, italic_, underline_, strike_, superscript_, subscript_, highlight_;
   std::array<raw_ptr<FormatButton>, kAlignment.size()> aligns_;
 };
 BEGIN_METADATA(Toolbar)

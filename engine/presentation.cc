@@ -8,8 +8,13 @@
 #include <set>
 #include <tuple>
 
+#include "base/i18n/unicodestring.h"
 #include "base/strings/string_split.h"
+#include "base/time/time.h"
+#include "third_party/icu/source/common/unicode/locid.h"
+#include "third_party/icu/source/i18n/unicode/smpdtfmt.h"
 #include "third_party/skia/include/core/SkPathBuilder.h"
+#include "third_party/skia/include/core/SkPathMeasure.h"
 
 #include "base/numerics/checked_math.h"
 #include "base/numerics/clamped_math.h"
@@ -18,7 +23,6 @@
 #include "base/strings/string_util.h"
 #include "base/strings/stringprintf.h"
 #include "base/strings/utf_string_conversions.h"
-#include "third_party/skia/include/utils/SkParse.h"
 #include "ui/gfx/color_utils.h"
 #include "ui/gfx/geometry/rect_f.h"
 #include "ui/gfx/geometry/vector3d_f.h"
@@ -64,7 +68,7 @@ std::optional<gfx::RectF> Coordinates(Node* transform, std::string_view offset,
 std::optional<Placement> Bounds(Node* shape) {
   auto* transform = shape->Is(P, "graphicFrame") ? First(shape, P, "xfrm") : First(First(shape, P, "spPr"), A, "xfrm");
   const auto preset = Attr(First(First(shape, P, "spPr"), A, "prstGeom"), "prst");
-  const bool line = shape->Is(P, "cxnSp") || preset == "line" || preset == "straightConnector1";
+  const bool line = shape->Is(P, "cxnSp") || preset == "line" || preset == "straightConnector1" || preset == "bentConnector3";
   auto rect = Coordinates(transform, "off", "ext", line);
   if (!rect) return {};
   gfx::Transform matrix;
@@ -144,7 +148,7 @@ struct SlideLayout {
   std::string master_path;
   raw_ptr<const Relationships> default_links = nullptr;
   Relationships master_links, layout_links, theme_links;
-  bool background_from_master = false;
+  bool background_from_master = false, date_placeholder_enabled = true;
   Rects bounds;
   std::map<std::string, Node*> placeholders;
   std::map<std::string, Node*> master_placeholders;
@@ -166,18 +170,6 @@ std::optional<Placement> ShapePlacement(Node* shape, const SlideLayout& layout) 
     if (auto it = layout.bounds.find(Key(ph, false)); it != layout.bounds.end()) return it->second;
   }
   return {};
-}
-
-std::optional<SkColor> PresetColor(std::string name) {
-  if (name.starts_with("dk")) name.replace(0, 2, "dark");
-  else if (name.starts_with("lt")) name.replace(0, 2, "light");
-  else if (name.starts_with("med") && name.size() > 3 && base::IsAsciiUpper(name[3]))
-    name.replace(0, 3, "medium");
-  name = base::ToLowerASCII(name);
-  base::ReplaceSubstringsAfterOffset(&name, 0, "grey", "gray");
-  if (name == "lightgray") name = "lightgrey";  // Spelling in Skia's named-color table.
-  SkColor color;
-  return SkParse::FindNamedColor(name.c_str(), name.size(), &color) ? std::optional(color) : std::nullopt;
 }
 
 struct SlideColors {
@@ -292,15 +284,6 @@ SlideGradient ReadGradient(Node* gradient, const SlideColors& colors, std::optio
   return result;
 }
 
-std::string EmbeddedImage(const Package& package, const Relationships& links, Node* blip, bool svg) {
-  auto link = links.find(Attr(blip, "embed", Ns::kOfficeRel));
-  if (link == links.end() || link->second.external || !link->second.Is("image")) return {};
-  const auto type = package.Type(link->second.target);
-  return (svg ? type == "image/svg+xml" : type == "image/png" || type == "image/gif" || type == "image/jpeg" ||
-      type == "image/wmf" || type == "image/x-wmf" || type == "image/emf" || type == "image/x-emf") ?
-      link->second.target : std::string();
-}
-
 void ReadPictureEffects(InlinePicture& picture, Node* blip, const SlideColors& colors,
                         std::optional<uint32_t> placeholder = {}) {
   if (!blip) return;
@@ -325,9 +308,11 @@ SlidePictureFill ReadSlidePictureFill(Node* picture, const Package& package, con
                                      const SlideColors& colors, std::optional<uint32_t> placeholder, gfx::Size size) {
   SlidePictureFill result;
   if (!picture) return result;
-  auto part = EmbeddedImage(package, links, First(picture, A, "blip"), false);
+  auto* blip = First(picture, A, "blip");
+  auto part = EmbeddedImage(package, links, blip, false);
+  auto svg = EmbeddedSvg(package, links, blip);
   auto source = PictureSource(picture);
-  if (part.empty() || source.IsEmpty()) return result;
+  if ((part.empty() && svg.empty()) || source.IsEmpty()) return result;
   if (auto* tile = First(picture, A, "tile")) {
     unsigned dpi = 0;
     base::StringToUint(Attr(picture, "dpi"), &dpi);
@@ -346,7 +331,8 @@ SlidePictureFill ReadSlidePictureFill(Node* picture, const Package& package, con
     result.tile = SlidePictureFill::Tile{scale("sx"), scale("sy"), x, y, offset("tx"), offset("ty"),
                                         flip == "x" || flip == "xy", flip == "y" || flip == "xy"};
     result.picture = InlinePicture{std::move(part), size, {}, 0, source};
-    ReadPictureEffects(*result.picture, First(picture, A, "blip"), colors, placeholder);
+    result.picture->svg_part = std::move(svg);
+    ReadPictureEffects(*result.picture, blip, colors, placeholder);
     return result;
   }
   auto* fill_rect = First(First(picture, A, "stretch"), A, "fillRect");
@@ -362,7 +348,8 @@ SlidePictureFill ReadSlidePictureFill(Node* picture, const Package& package, con
   source = gfx::RectF(source.x() + (visible.x() - dest.x()) * sx, source.y() + (visible.y() - dest.y()) * sy,
                       visible.width() * sx, visible.height() * sy);
   result.picture = InlinePicture{std::move(part), visible.size(), {}, 0, source};
-  ReadPictureEffects(*result.picture, First(picture, A, "blip"), colors, placeholder);
+  result.picture->svg_part = std::move(svg);
+  ReadPictureEffects(*result.picture, blip, colors, placeholder);
   result.picture_origin = visible.origin();
   return result;
 }
@@ -387,6 +374,35 @@ SlideBackground ReadBackground(Node* bg, const SlideLayout& style, const SlideCo
   SlideBackground result{colors.Resolve(solid, true, placeholder).value_or(base_color), ReadGradient(gradient, colors, placeholder)};
   result.image = ReadSlidePictureFill(picture, package, *links, colors, placeholder, size);
   return result;
+}
+
+std::optional<std::u16string> SlideDate(Node* field, const std::string& language, base::Time time) {
+  if (!field || !field->Is(A, "fld")) return {};
+  auto type = base::ToLowerASCII(field->Attr("type"));
+  if (!type.starts_with("datetime")) return {};
+  int format = 1;
+  if (type != "datetime" && type != "datetimefigureout" &&
+      (!base::StringToInt(std::string_view(type).substr(8), &format) || format < 1 || format > 13)) return {};
+  UErrorCode status = U_ZERO_ERROR;
+  auto locale = language.empty() ? icu::Locale::getDefault() : icu::Locale::forLanguageTag(language, status);
+  if (U_FAILURE(status)) return {};
+  // Office defines distinct day-first and month-first US formats. For other
+  // locales ICU supplies native ordering, separators, calendar and day periods.
+  constexpr std::array us{u"M/d/yyyy", u"EEEE, MMMM d, yyyy", u"d MMMM yyyy", u"MMMM d, yyyy",
+      u"dd-MMM-yy", u"MMMM yy", u"MMM-yy", u"M/d/yyyy h:mm a", u"M/d/yyyy h:mm:ss a",
+      u"HH:mm", u"HH:mm:ss", u"h:mm a", u"h:mm:ss a"};
+  constexpr std::array skeletons{u"yMd", u"yMMMMEEEEd", u"yMMMMd", u"yMMMMd", u"yyMMMd",
+      u"yyMMMM", u"yyMMM", u"yMdhm", u"yMdhms", u"Hm", u"Hms", u"hm", u"hms"};
+  std::unique_ptr<icu::DateFormat> formatter;
+  if (std::string_view(locale.getLanguage()) == "en" &&
+      (!*locale.getCountry() || std::string_view(locale.getCountry()) == "US"))
+    formatter = std::make_unique<icu::SimpleDateFormat>(icu::UnicodeString(us[format - 1]), locale, status);
+  else
+    formatter.reset(icu::DateFormat::createInstanceForSkeleton(icu::UnicodeString(skeletons[format - 1]), locale, status));
+  if (U_FAILURE(status) || !formatter) return {};
+  icu::UnicodeString result;
+  formatter->format(time.InMillisecondsFSinceUnixEpochIgnoringNull(), result);
+  return base::i18n::UnicodeStringToString16(result);
 }
 
 struct TextLanguage { std::string primary, alternate; };
@@ -414,17 +430,7 @@ std::optional<DrawingShadow> ReadShadow(Node* effects, std::string_view type, co
                                          std::optional<uint32_t> placeholder = {}) {
   auto* node = First(effects, A, type);
   auto color = colors.Resolve(node, true, placeholder);
-  if (!color) return {};
-  auto units = [&](const char* key) {
-    int64_t value = 0;
-    base::StringToInt64(node->Attr(key), &value);
-    return value;
-  };
-  const double angle = units("dir") * (std::numbers::pi / 10800000.);
-  const double distance = std::clamp(units("dist") / 9525., 0., 32768.);
-  return DrawingShadow{static_cast<float>(distance * std::cos(angle)), static_cast<float>(distance * std::sin(angle)),
-      static_cast<float>(std::clamp(units("blurRad") / 9525., 0., 1024.)), *color,
-      node->Attr("rotWithShape").empty() || Flag(node, "rotWithShape")};
+  return ReadDrawingShadow(node, color);
 }
 
 void TextProperties(Node* props, const SlideColors& colors, Run& run, TextLanguage& language) {
@@ -450,6 +456,11 @@ void TextProperties(Node* props, const SlideColors& colors, Run& run, TextLangua
   int threshold;
   if (base::StringToInt(Attr(props, "kern"), &threshold) && threshold >= 0 && threshold <= 400000)
     run.kerning_threshold = threshold;
+  if (props->First(A, "uFillTx")) run.underline_color.reset();
+  if (auto* fill = props->First(A, "uFill")) {
+    if (fill->First(A, "noFill")) run.underline_color = 0;
+    else if (auto color = colors.Resolve(fill->First(A, "solidFill"), true)) run.underline_color = color;
+  }
   const auto underline = Attr(props, "u");
   if (!underline.empty()) {
     using Line = Run::Underline;
@@ -501,12 +512,14 @@ struct SlideContent {
   std::string kinsoku_language;
   std::shared_ptr<const std::pair<std::u16string, std::u16string>> kinsoku;
   int64_t slide_number = 1;
+  base::Time field_time = base::Time::Now();
   bool fixed_objects = false;
   base::span<Node* const> cell_style_parts;
   Relationships links;
   SlideColors colors;
   std::map<Node*, int> shapes;
-  struct Connector { int shape; std::string start, end; unsigned start_site, end_site; gfx::PointF first, last; };
+  std::map<Node*, std::pair<gfx::PointF, double>> rotation_origins;
+  struct Connector { int shape; std::string start, end; unsigned start_site, end_site; gfx::PointF first, last; gfx::Transform parent; };
   struct SiteGeometry { raw_ptr<Node> shape; gfx::Size size; Placement placement; gfx::Transform parent; };
   std::map<int, SiteGeometry> site_geometry;
   std::vector<Connector> connectors;
@@ -514,29 +527,255 @@ struct SlideContent {
   size_t body_id = 0;
 };
 
-void ReadFlyIn(Node* animation, OfficeDocument::SlideEffect& effect) {
+void ReadPositionAnimation(Node* animation, OfficeDocument::SlideEffect& effect) {
   auto* behavior = animation->First(P, "cBhvr");
-  auto axis = Value(First(First(behavior, P, "attrNameLst"), P, "attrName"));
+  const auto axis = Value(First(First(behavior, P, "attrNameLst"), P, "attrName"));
   if (axis != "ppt_x" && axis != "ppt_y") return;
+  const auto mode = animation->Attr("calcmode");
+  if (!mode.empty() && mode != "lin") return;
   auto* list = animation->First(P, "tavLst");
-  if (!list) return;
-  auto keys = list->All(P, "tav");
-  if (keys.size() != 2 || keys[0]->Attr("tm") != "0" || keys[1]->Attr("tm") != "100000") return;
-  auto expression = [](Node* key) { return Attr(First(First(key, P, "val"), P, "strVal"), "val"); };
-  if (expression(keys[1]) != "#" + axis) return;
-  auto start = expression(keys[0]);
-  const bool x = axis == "ppt_x";
-  const std::string half = x ? "#ppt_w/2" : "#ppt_h/2";
-  int edge = start == "0-" + half ? -1 : start == "1+" + half ? 1 : 0;
   int duration;
-  if (!edge || !base::StringToInt(Attr(First(behavior, P, "cTn"), "dur"), &duration) || duration <= 0) return;
-  (x ? effect.x_edge : effect.y_edge) = edge;
+  if (!base::StringToInt(Attr(First(behavior, P, "cTn"), "dur"), &duration) || duration <= 0) return;
+  auto track = std::make_shared<OfficeDocument::SlideEffect::Track>();
+  const std::string position = "#" + axis;
+  const std::string half = axis == "ppt_x" ? "#ppt_w/2" : "#ppt_h/2";
+  using Position = OfficeDocument::SlideEffect::Position;
+  auto parse = [&](std::string_view value, int ms) -> std::optional<Position> {
+    Position point{ms};
+    if (value == position) point.relative = true;
+    else if (value == "0-" + half) point.extent = -.5;
+    else if (value == "1+" + half) { point.slide = 1; point.extent = .5; }
+    else {
+      std::string_view number(value);
+      if (number.starts_with(position)) {
+        number.remove_prefix(position.size());
+        if (!number.starts_with('+') && !number.starts_with('-')) return {};
+        point.relative = true;
+        if (number.starts_with('+')) number.remove_prefix(1);
+      }
+      if (!base::StringToDouble(number, &point.slide) || !std::isfinite(point.slide)) return {};
+    }
+    return point;
+  };
+  if (list) {
+    for (auto* key : list->All(P, "tav")) {
+      int time;
+      if (!key->Attr("fmla").empty() || !base::StringToInt(key->Attr("tm"), &time) ||
+          time < 0 || time > 100000) return;
+      const int ms = base::ClampRound(duration * (time / 100000.0));
+      if (!track->empty() && ms <= track->back().ms) return;
+      auto* val = key->First(P, "val");
+      auto value = Attr(First(val, P, "strVal"), "val");
+      if (value.empty()) value = Attr(First(val, P, "fltVal"), "val");
+      auto point = parse(value, ms);
+      if (!point) return;
+      track->push_back(*point);
+    }
+  } else {
+    const auto type = animation->Attr("valueType");
+    if (!type.empty() && type != "num") return;
+    auto from = animation->Attr("from"), to = animation->Attr("to"), by = animation->Attr("by");
+    if (to.empty() && by.empty()) return;
+    auto start = parse(from.empty() ? "0" : from, 0);
+    auto finish = parse(to.empty() ? by : to, duration);
+    if (!start || !finish) return;
+    if (to.empty()) {
+      finish->slide += start->slide;
+      finish->extent += start->extent;
+      finish->relative += start->relative;
+    }
+    track->push_back(*start);
+    track->push_back(*finish);
+  }
+  if (track->size() < 2 || track->front().ms != 0 || track->back().ms != duration) return;
+  (axis == "ppt_x" ? effect.x : effect.y) = std::move(track);
   effect.travel_ms = duration;
 }
 
-void ReadSlideBuild(Node* timing, const SlideContent& content, OfficeDocument::SlideBuild& build) {
+void ReadMotionPath(Node* animation, gfx::Size page, OfficeDocument::SlideEffect& effect) {
+  auto* timing = First(animation->First(P, "cBhvr"), P, "cTn");
+  int duration;
+  if (!base::StringToInt(Attr(timing, "dur"), &duration) || duration <= 0 || page.IsEmpty()) return;
+  const auto path = animation->Attr("path");
+  std::string_view input(path);
+  const auto trim = [&] { input = base::TrimWhitespaceASCII(input, base::TRIM_LEADING); };
+  auto coordinate = [&](float& value, int extent) {
+    trim();
+    size_t n = input.starts_with('+') || input.starts_with('-') ? 1 : 0;
+    const size_t first = n;
+    while (n < input.size() && base::IsAsciiDigit(input[n])) ++n;
+    const bool leading_dot = n == first && n < input.size() && input[n] == '.';
+    if (n < input.size() && input[n] == '.') {
+      ++n;
+      while (n < input.size() && base::IsAsciiDigit(input[n])) ++n;
+      if (leading_dot && n == first + 1) return false;
+    } else if (n == first) return false;
+    if (n < input.size() && base::ToUpperASCII(input[n]) == 'E') {
+      size_t exponent = n + 1;
+      if (exponent < input.size() && (input[exponent] == '+' || input[exponent] == '-')) ++exponent;
+      if (exponent < input.size() && base::IsAsciiDigit(input[exponent])) {
+        n = exponent + 1;
+        while (n < input.size() && base::IsAsciiDigit(input[n])) ++n;
+      }
+    }
+    auto token = input.substr(0, n);
+    double number;
+    // Office ignores a decimal point without a leading digit in motion paths.
+    if (leading_dot) token.remove_prefix(first + 1);
+    if (!base::StringToDouble(token, &number) || !std::isfinite(number) || std::abs(number) > 1000000) return false;
+    if (leading_dot && input.front() == '-') number = -number;
+    value = static_cast<float>(number * extent);
+    input.remove_prefix(n);
+    trim();
+    if (input.starts_with(',')) input.remove_prefix(1);
+    return true;
+  };
+  struct Sample { SkPoint point; double distance; };
+  std::vector<Sample> samples;
+  SkPoint current{}, start{};
+  double distance = 0;
+  trim();
+  while (!input.empty()) {
+    const char action = input.front();
+    input.remove_prefix(1);
+    const char op = base::ToUpperASCII(action);
+    if (op == 'E') break;
+    if (samples.size() >= 4096 || (samples.empty() && op != 'M')) return;
+    auto point = [&](SkPoint& result) {
+      if (!coordinate(result.fX, page.width()) || !coordinate(result.fY, page.height())) return false;
+      if (op != action) result += current;
+      return true;
+    };
+    SkPoint next;
+    if (op == 'M') {
+      if (!point(next)) return;
+      start = next;
+    } else if (op == 'L' || op == 'Z') {
+      next = start;
+      if (op == 'L' && !point(next)) return;
+      distance += SkPoint::Distance(current, next);
+    } else if (op == 'C') {
+      SkPoint a, b;
+      if (!point(a) || !point(b) || !point(next)) return;
+      SkPathBuilder segment;
+      segment.moveTo(current).cubicTo(a, b, next);
+      SkPathMeasure curve(segment.detach(), false);
+      const float length = curve.getLength();
+      if (!std::isfinite(length)) return;
+      const int steps = std::clamp(base::ClampCeil(length / 8), 1, 128);
+      for (int i = 1; i < steps; ++i) {
+        SkPoint sample;
+        const float along = length * (float(i) / steps);
+        if (!curve.getPosTan(along, &sample, nullptr)) return;
+        samples.push_back({sample, distance + along});
+      }
+      distance += length;
+    } else return;
+    samples.push_back({next, distance});
+    current = next;
+    trim();
+  }
+  if (samples.empty() || !std::isfinite(distance)) return;
+  const bool relative = animation->Attr("origin") == "layout";
+  auto x = std::make_shared<OfficeDocument::SlideEffect::Track>();
+  auto y = std::make_shared<OfficeDocument::SlideEffect::Track>();
+  for (const auto& sample : samples) {
+    const int ms = distance ? base::ClampRound(duration * (sample.distance / distance)) : 0;
+    x->push_back({ms, sample.point.x() / page.width(), 0, relative});
+    y->push_back({ms, sample.point.y() / page.height(), 0, relative});
+  }
+  effect.x = std::move(x);
+  effect.y = std::move(y);
+  effect.travel_ms = duration;
+}
+
+using SlideClock = OfficeDocument::SlideEffect::Clock;
+
+SlideClock ReadClock(Node* node, int simple) {
+  SlideClock clock;
+  clock.simple = simple;
+  const auto fill = node->Attr("fill");
+  if (fill == "remove" || fill == "transition") clock.fill = SlideClock::kRemove;
+  else if (fill == "hold") clock.fill = SlideClock::kHold;
+  else if (fill == "freeze") clock.fill = SlideClock::kFreeze;
+  clock.reverse = Flag(node, "autoRev");
+  clock.accel = DrawingPercent(node->Attr("accel"), 0, 0, 1);
+  clock.decel = DrawingPercent(node->Attr("decel"), 0, 0, 1);
+  if (clock.accel + clock.decel > 1) clock.accel = clock.decel = 0;
+  const auto repeat = node->Attr("repeatCount");
+  const auto cap = node->Attr("repeatDur");
+  const int cycle = base::ClampMul(simple, clock.reverse ? 2 : 1);
+  int count, duration;
+  if (repeat == "indefinite" || (repeat.empty() && !cap.empty())) clock.active = INT_MAX;
+  else if (base::StringToInt(repeat, &count) && count >= 0)
+    clock.active = base::ClampRound(double(cycle) * count / 1000);
+  else clock.active = cycle;
+  if (base::StringToInt(cap, &duration) && duration >= 0) clock.active = std::min(clock.active, duration);
+  if (!simple) clock.active = 0;
+  return clock;
+}
+
+std::optional<OfficeDocument::SlideEffect::ColorAnimation> ReadColorAnimation(Node* animation, const SlideColors& colors) {
+  auto* behavior = animation->First(P, "cBhvr");
+  auto* property = First(First(behavior, P, "attrNameLst"), P, "attrName");
+  int duration;
+  using Target = OfficeDocument::SlideEffect::ColorAnimation::Target;
+  Target target;
+  const auto name = Value(property);
+  if (name == "fillcolor") target = Target::kFill;
+  else if (name == "stroke.color") target = Target::kStroke;
+  else if (name == "style.color") target = Target::kText;
+  else return {};
+  if (!base::StringToInt(Attr(First(behavior, P, "cTn"), "dur"), &duration) ||
+      duration <= 0) return {};
+  auto* start = animation->First(P, "from");
+  auto from = start ? colors.Resolve(start, true) : std::optional<uint32_t>(SK_ColorBLACK);
+  if (!from) return {};
+  auto* end = animation->First(P, "to");
+  auto to = colors.Resolve(end, true);
+  if (!end) {
+    auto* by = animation->First(P, "by");
+    if (auto* rgb = First(by, P, "rgb")) {
+      auto channel = [&](const char* key, int initial) {
+        return std::clamp(initial + base::ClampRound(255 * DrawingPercent(rgb->Attr(key), 0, -1, 1)), 0, 255);
+      };
+      to = SkColorSetARGB(SkColorGetA(*from), channel("r", SkColorGetR(*from)),
+                          channel("g", SkColorGetG(*from)), channel("b", SkColorGetB(*from)));
+    } else if (auto* delta = First(by, P, "hsl")) {
+      int angle;
+      if (!base::StringToInt(delta->Attr("h"), &angle)) return {};
+      color_utils::HSL hsl;
+      color_utils::SkColorToHSL(*from, &hsl);
+      hsl.h += angle / 21600000.;
+      hsl.h -= std::floor(hsl.h);
+      hsl.s = std::clamp(hsl.s + DrawingPercent(delta->Attr("s"), 0, -1, 1), 0., 1.);
+      hsl.l = std::clamp(hsl.l + DrawingPercent(delta->Attr("l"), 0, -1, 1), 0., 1.);
+      to = color_utils::HSLToSkColor(hsl, SkColorGetA(*from));
+    }
+  }
+  if (!to) return {};
+  return OfficeDocument::SlideEffect::ColorAnimation{target, *from, *to, duration, animation->Attr("clrSpc") == "hsl",
+                                               animation->Attr("dir") == "ccw"};
+}
+
+void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, OfficeDocument::SlideBuild& build,
+                    base::span<const Block> blocks, size_t block_start) {
   if (!timing) return;
+  struct TextSpan { int paragraph; size_t first, end; };
+  std::map<int, std::vector<TextSpan>> text_spans;
+  auto index_text = [&] {
+    for (size_t i = 0; i < blocks.size(); ++i) {
+      const auto& block = blocks[i];
+      if (block.shape < 0 || block.slide_body > block_start + i) continue;
+      auto& spans = text_spans[block.shape];
+      size_t first = spans.empty() ? 0 : spans.back().end + 1;  // Paragraph break.
+      size_t length = 0;
+      for (const auto& run : block.runs) length += run.text.size();
+      spans.push_back({static_cast<int>(block_start + i - block.slide_body), first, first + length});
+    }
+  };
   std::map<std::string, std::set<int>> targets;
+  std::map<std::string, Node*> target_nodes;
   for (auto [owner, shape] : content.shapes) {
     for (auto* node = owner; node; node = node->parent) {
       if (!(node->Is(P, "sp") || node->Is(P, "pic") || node->Is(P, "grpSp") ||
@@ -544,7 +783,7 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, OfficeDocument::S
       for (const auto& child : node->children) {
         if (!child->Local().starts_with("nv")) continue;
         auto id = Attr(First(child.get(), P, "cNvPr"), "id");
-        if (!id.empty()) targets[id].insert(shape);
+        if (!id.empty()) { targets[id].insert(shape); target_nodes.try_emplace(id, node); }
         break;
       }
     }
@@ -586,142 +825,352 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, OfficeDocument::S
     }
     return {target->Attr("spid"), {}};
   };
-  auto sequence = [&](auto&& self, Node* node) -> Node* {
-    if (node->Is(P, "cTn") && node->Attr("nodeType") == "mainSeq") return node;
-    for (const auto& child : node->children)
-      if (auto* found = self(self, child.get())) return found;
-    return nullptr;
+  std::vector<std::pair<Node*, int>> sequences;
+  auto find_sequences = [&](auto&& self, Node* node) -> void {
+    if (node->Is(P, "cTn")) {
+      const auto type = node->Attr("nodeType");
+      if (type == "mainSeq") { sequences.emplace_back(node, 0); return; }
+      if (type == "interactiveSeq") {
+        const int id = static_cast<int>(sequences.size()) + 1;
+        bool bound = false;
+        if (auto* start = node->First(P, "stCondLst")) {
+          for (auto* cond : start->All(P, "cond")) {
+            if (cond->Attr("evt") != "onClick") continue;
+            auto* target = First(First(cond, P, "tgtEl"), P, "spTgt");
+            auto it = targets.find(Attr(target, "spid"));
+            if (it == targets.end()) continue;
+            int delay = 0;
+            if (!cond->Attr("delay").empty() && (!base::StringToInt(cond->Attr("delay"), &delay) || delay < 0)) continue;
+            for (int shape : it->second) {
+              auto entry = build.triggers[shape].try_emplace(id, delay).first;
+              entry->second = std::min(entry->second, delay);
+            }
+            bound = true;
+          }
+        }
+        if (bound) {
+          auto& sequence = build.interactive[id];
+          sequence.restart = node->Attr("restart") != "never";
+          sequence.wait_for_end = node->Attr("restart") == "whenNotActive";
+          sequences.emplace_back(node, id);
+        }
+        return;
+      }
+    }
+    for (const auto& child : node->children) self(self, child.get());
   };
-  auto* main = sequence(sequence, timing);
-  auto* children = First(main, P, "childTnLst");
-  if (!children) return;
+  find_sequences(find_sequences, timing);
   // Explicit targets already encode the order and click count for this build.
   if (!paragraphs.empty()) {
-    std::vector<Node*> pending{main};
+    std::vector<Node*> pending{timing};
     while (!pending.empty()) {
       auto* node = pending.back();
       pending.pop_back();
-      if (node->Is(P, "spTgt") && First(node->First(P, "txEl"), P, "pRg")) {
+      if (node->Is(P, "spTgt") && node->First(P, "txEl")) {
         auto it = paragraphs.find(build_key(node));
         if (it != paragraphs.end()) it->second.has_ranges = true;
       }
       for (const auto& child : node->children) pending.push_back(child.get());
     }
   }
-  std::set<std::tuple<int, int, int>> seen;
-  for (const auto& group : children->children) {
-    auto* node = group->First(P, "cTn");
-    if (!node) continue;
-    bool automatic = false;
-    int group_delay = 0;
-    if (auto* start = node->First(P, "stCondLst")) {
-      for (auto* cond : start->All(P, "cond"))
-        if (cond->Attr("evt") == "onBegin" && Attr(First(cond, P, "tn"), "val") == main->Attr("id")) {
-          int delay = Units(cond->Attr("delay"), 1, 0, 0, INT_MAX);
-          group_delay = automatic ? std::min(group_delay, delay) : delay;
-          automatic = true;
-        }
-    }
-    const int step = automatic ? 0 : build.steps + 1;
-    // Resolve the local timeline within one click. Parallel siblings share a
-    // start time, sequential siblings begin after the preceding node ends.
-    std::map<Node*, int> starts;
-    auto schedule = [&](auto&& self, Node* common, int start) -> int {
-      starts[common] = start;
-      auto* children = First(common, P, "childTnLst");
-      int end = start, previous_start = start, previous_end = start;
-      const bool sequence = common->parent && common->parent->Is(P, "seq");
-      if (children) for (const auto& item : children->children) {
-        auto* child = First(item.get(), P, "cTn");
-        if (!child) child = First(First(item.get(), P, "cBhvr"), P, "cTn");
-        if (!child) continue;
-        auto type = child->Attr("nodeType");
-        int delay = 0;
-        if (auto* list = First(child, P, "stCondLst")) {
-          std::optional<int> earliest;
-          for (auto* condition : list->All(P, "cond")) {
-            int ms;
-            if (condition->Attr("evt").empty() && base::StringToInt(condition->Attr("delay"), &ms) && ms >= 0)
-              earliest = std::min(earliest.value_or(ms), ms);
-          }
-          delay = earliest.value_or(0);
-        }
-        int origin = start;
-        if (type == "afterEffect") origin = previous_end;
-        else if ((type == "afterGroup" && !delay) || sequence) origin = end;
-        else if (type == "withEffect") origin = previous_start;
-        previous_start = base::ClampAdd(origin, delay);
-        previous_end = self(self, child, previous_start);
-        end = std::max(end, previous_end);
-      }
-      int duration;
-      if (base::StringToInt(common->Attr("dur"), &duration) && duration >= 0)
-        return base::ClampAdd(start, duration);
-      return end;
-    };
-    schedule(schedule, node, group_delay);
-    std::map<std::tuple<int, int, int, int>, OfficeDocument::SlideEffect> effects;
-    auto collect = [&](auto&& self, Node* item, bool entrance, OfficeDocument::SlideEffect effect) -> void {
-      if (item->Is(P, "anim")) ReadFlyIn(item, effect);
-      if (item->Is(P, "cTn") && !item->Attr("presetClass").empty()) {
-        entrance = item->Attr("presetClass") == "entr";
-        if (auto it = starts.find(item); it != starts.end()) effect.start_ms = it->second;
-      }
-      if (item->Is(P, "animEffect") && item->Attr("transition") == "in") {
-        entrance = true;
-        if (item->Attr("filter") == "fade") {
-          int duration = 0;
-          if (base::StringToInt(Attr(First(First(item, P, "cBhvr"), P, "cTn"), "dur"), &duration) && duration > 0)
-            effect.fade_ms = duration;
-        }
-      }
-      if (entrance && item->Is(P, "spTgt")) {
-        auto shapes = targets.find(item->Attr("spid"));
-        if (shapes == targets.end()) return;
-        int first = -1, last = -1;
-        if (auto* text = item->First(P, "txEl")) {
-          auto* range = text->First(P, "pRg");
-          if (!range || !base::StringToInt(range->Attr("st"), &first) ||
-              !base::StringToInt(range->Attr("end"), &last) || first < 0 || last < first) return;
-        }
-        auto add = [&](int shape, int from, int to, int click) {
-          auto [it, added] = effects.try_emplace({shape, from, to, click}, effect);
-          auto& target = it->second;
-          target.start_ms = std::min(target.start_ms, effect.start_ms);
-          target.fade_ms = std::max(target.fade_ms, effect.fade_ms);
-          target.travel_ms = std::max(target.travel_ms, effect.travel_ms);
-          if (effect.x_edge) target.x_edge = effect.x_edge;
-          if (effect.y_edge) target.y_edge = effect.y_edge;
-        };
-        auto group = paragraphs.find(build_key(item));
-        for (int shape : shapes->second) {
-          if (item->First(P, "bg")) {
-            add(shape, OfficeDocument::kShapeBackground, OfficeDocument::kShapeBackground, 0);
-            continue;
-          }
-          if (group == paragraphs.end()) { add(shape, first, last, 0); continue; }
-          const auto& spec = group->second;
-          if (spec.background) add(shape, OfficeDocument::kShapeBackground, OfficeDocument::kShapeBackground, 0);
-          if (first >= 0) add(shape, first, last, 0);
-          else if (!spec.has_ranges) {
-            if (spec.ranges.empty()) add(shape, 0, INT_MAX, 0);
-            else {
-              int click = 0;
-              for (const auto& [from, to] : spec.ranges) add(shape, from, to, click++);
+  for (auto [sequence_node, sequence_id] : sequences) {
+    auto* owner_sequence = sequence_node->parent.get();
+    if (owner_sequence && owner_sequence->Is(P, "seq")) {
+      using Build = OfficeDocument::SlideBuild;
+      auto conditions = [&](const char* tag) -> Build::Conditions {
+        auto* list = owner_sequence->First(P, tag);
+        if (!list) return {};
+        std::vector<Build::NavigationCondition> result;
+        for (auto* cond : list->All(P, "cond")) {
+          const auto name = cond->Attr("evt");
+          Build::Event event;
+          if (name == "onNext") event = Build::Event::kNext;
+          else if (name == "onPrev") event = Build::Event::kPrevious;
+          else if (name == "onClick") event = Build::Event::kClick;
+          else if (name.empty()) event = Build::Event::kTime;
+          else continue;
+          int delay = 0;
+          if (!cond->Attr("delay").empty() && (!base::StringToInt(cond->Attr("delay"), &delay) || delay < 0)) continue;
+          if (cond->First(P, "tn") || cond->First(P, "rtn")) continue;
+          auto* target = cond->First(P, "tgtEl");
+          if (!target || target->First(P, "sldTgt")) result.push_back({event, -1, delay});
+          else if (auto* shape = target->First(P, "spTgt"); shape && event != Build::Event::kTime) {
+            if (std::ranges::any_of(shape->children, [](const auto& child) { return !child->name.empty(); })) continue;
+            auto found = targets.find(shape->Attr("spid"));
+            if (found == targets.end()) continue;
+            for (int id : found->second) {
+              result.push_back({event, id, delay});
+              build.has_shape_conditions = true;
             }
           }
         }
-        return;
+        return result;
+      };
+      build.advance[sequence_id] = {Flag(owner_sequence, "concurrent"), owner_sequence->Attr("nextAc") == "seek",
+                                    conditions("prevCondLst"), conditions("nextCondLst")};
+    }
+    auto* children = sequence_node->First(P, "childTnLst");
+    if (!children) continue;
+    int& steps = sequence_id ? build.interactive.at(sequence_id).steps : build.steps;
+    for (const auto& group : children->children) {
+      auto* node = group->First(P, "cTn");
+      if (!node) continue;
+      bool automatic = false;
+      int group_delay = 0;
+      if (auto* start = node->First(P, "stCondLst")) {
+        for (auto* cond : start->All(P, "cond"))
+          if (cond->Attr("evt") == "onBegin" && Attr(First(cond, P, "tn"), "val") == sequence_node->Attr("id")) {
+            int delay = Units(cond->Attr("delay"), 1, 0, 0, INT_MAX);
+            group_delay = automatic ? std::min(group_delay, delay) : delay;
+            automatic = true;
+          }
       }
-      for (const auto& child : item->children) self(self, child.get(), entrance, effect);
-    };
-    collect(collect, node, false, {});
-    for (const auto& [key, effect] : effects) {
-      auto [shape, first, last, offset] = key;
-      if (!seen.emplace(shape, first, last).second) continue;
-      int click = base::ClampAdd(step, offset);
-      build.entrances.push_back({shape, first, last, click, effect});
-      build.steps = std::max(build.steps, click);
+      const int step = automatic ? (sequence_id ? 1 : 0) : steps + 1;
+      // Resolve the local timeline within one click. Parallel siblings share a
+      // start time, sequential siblings begin after the preceding node ends.
+      std::map<Node*, int> starts;
+      std::map<Node*, SlideClock> clocks;
+      auto schedule = [&](auto&& self, Node* common, int start) -> int {
+        starts[common] = start;
+        auto* children = First(common, P, "childTnLst");
+        int end = start, previous_start = start, previous_end = start;
+        const bool sequence = common->parent && common->parent->Is(P, "seq");
+        const bool exclusive = common->parent && common->parent->Is(P, "excl");
+        Node* previous_child = nullptr;
+        if (children) for (const auto& item : children->children) {
+          auto* child = First(item.get(), P, "cTn");
+          if (!child) child = First(First(item.get(), P, "cBhvr"), P, "cTn");
+          if (!child) continue;
+          auto type = child->Attr("nodeType");
+          int delay = 0;
+          if (auto* list = First(child, P, "stCondLst")) {
+            std::optional<int> earliest;
+            for (auto* condition : list->All(P, "cond")) {
+              int ms;
+              if (condition->Attr("evt").empty() && base::StringToInt(condition->Attr("delay"), &ms) && ms >= 0)
+                earliest = std::min(earliest.value_or(ms), ms);
+            }
+            delay = earliest.value_or(0);
+          }
+          int origin = start;
+          if (type == "afterEffect") origin = previous_end;
+          else if ((type == "afterGroup" && !delay) || sequence) origin = end;
+          else if (type == "withEffect") origin = previous_start;
+          previous_start = base::ClampAdd(origin, delay);
+          if (previous_child && (sequence || exclusive))
+            clocks.at(previous_child).next_sibling_ms = previous_start - starts.at(previous_child);
+          previous_child = child;
+          previous_end = self(self, child, previous_start);
+          end = std::max(end, previous_end);
+        }
+        int duration;
+        if (!base::StringToInt(common->Attr("dur"), &duration) || duration < 0) duration = end - start;
+        auto clock = ReadClock(common, duration);
+        clocks.emplace(common, clock);
+        return base::ClampAdd(start, clock.active);
+      };
+      schedule(schedule, node, group_delay);
+      auto bind_timing = [&](Node* leaf, OfficeDocument::SlideEffect& effect) {
+        if (!starts.contains(leaf)) return;
+        effect.behavior_start_ms = effect.start_ms = starts.at(leaf);
+        std::vector<Node*> chain;
+        for (auto* ancestor = leaf; ancestor; ancestor = ancestor->parent.get())
+          if (clocks.contains(ancestor)) chain.push_back(ancestor);
+        std::ranges::reverse(chain);
+        auto first = std::ranges::find_if(chain, [&](Node* part) {
+          const auto& clock = clocks.at(part);
+          return clock.reverse || clock.active != clock.simple || clock.accel || clock.decel;
+        });
+        // Fill is scoped to the parent's lifetime. Include its clocks even
+        // when they do not retime the child, so an inactive parent releases it.
+        if (effect.visibility.has_value() || std::ranges::any_of(chain, [&](Node* part) {
+              return clocks.at(part).fill != SlideClock::kUnspecified;
+            })) first = chain.begin();
+        if (first == chain.end()) return;
+        effect.freeze_until_next_cue = clocks.at(chain.front()).fill == SlideClock::kFreeze &&
+            owner_sequence && (owner_sequence->Is(P, "seq") || owner_sequence->Is(P, "excl"));
+        auto mapping = std::make_shared<std::vector<SlideClock>>();
+        effect.start_ms = starts.at(*first);
+        int parent_start = effect.start_ms;
+        for (; first != chain.end(); ++first) {
+          auto clock = clocks.at(*first);
+          const int start = starts.at(*first);
+          clock.offset = start - parent_start;
+          mapping->push_back(clock);
+          parent_start = start;
+        }
+        effect.clocks = std::move(mapping);
+      };
+      std::map<std::tuple<int, int, int, int, int, bool, size_t>, OfficeDocument::SlideEffect> effects;
+      size_t serial = 0;
+      auto collect = [&](auto&& self, Node* item, bool visibility_effect, OfficeDocument::SlideEffect effect) -> void {
+        if (item->Is(P, "anim") || item->Is(P, "animMotion")) {
+          if (item->Is(P, "animMotion")) ReadMotionPath(item, page, effect);
+          else ReadPositionAnimation(item, effect);
+          if (effect.travel_ms) {
+            auto it = starts.find(First(First(item, P, "cBhvr"), P, "cTn"));
+            if (it != starts.end()) effect.start_ms = it->second;
+          }
+        }
+        if (item->Is(P, "animClr")) {
+          effect.color = ReadColorAnimation(item, content.colors);
+          if (!effect.color) return;
+        }
+        if (item->Is(P, "animScale")) {
+          auto point = [&](const char* key) -> std::optional<gfx::PointF> {
+            auto* value = item->First(P, key);
+            if (!value) return {};
+            const double x = DrawingPercent(value->Attr("x"), NAN, -21475, 21475);
+            const double y = DrawingPercent(value->Attr("y"), NAN, -21475, 21475);
+            if (!std::isfinite(x) || !std::isfinite(y)) return {};
+            return gfx::PointF(x, y);
+          };
+          const auto from = point("from"), to = point("to"), by = point("by");
+          auto* behavior = item->First(P, "cBhvr");
+          auto* timing = First(behavior, P, "cTn");
+          auto* names = First(behavior, P, "attrNameLst");
+          bool x = false, y = false;
+          if (names) for (auto* name : names->All(P, "attrName")) {
+            x |= name->Value() == "ScaleX";
+            y |= name->Value() == "ScaleY";
+          }
+          int duration;
+          if (x && y && (to || by) && base::StringToInt(Attr(timing, "dur"), &duration) && duration > 0) {
+            const auto start = from.value_or(to ? gfx::PointF() : gfx::PointF(1, 1));
+            const auto finish = to ? *to : gfx::PointF(start.x() * by->x(), start.y() * by->y());
+            effect.scale = OfficeDocument::SlideEffect::Scale{start, finish, duration};
+            if (auto it = starts.find(timing); it != starts.end()) effect.start_ms = it->second;
+          }
+        }
+        if (item->Is(P, "animRot")) {
+          OfficeDocument::SlideEffect::Rotation rotation;
+          auto angle = [&](const char* attribute) -> std::optional<double> {
+            int value;
+            if (!base::StringToInt(item->Attr(attribute), &value)) return {};
+            return value / 60000.;
+          };
+          rotation.from = angle("from");
+          rotation.to = angle("to");
+          auto by = angle("by");
+          auto* timing = First(item->First(P, "cBhvr"), P, "cTn");
+          if ((rotation.to || by) && base::StringToInt(Attr(timing, "dur"), &rotation.duration) && rotation.duration > 0) {
+            rotation.by = by.value_or(0);
+            effect.rotation = rotation;
+            if (auto it = starts.find(timing); it != starts.end()) effect.start_ms = it->second;
+          }
+        }
+        if (item->Is(P, "set")) {
+          auto* attributes = First(item->First(P, "cBhvr"), P, "attrNameLst");
+          if (attributes && std::ranges::any_of(attributes->All(P, "attrName"), [](Node* name) {
+                return name->Value() == "style.visibility";
+              })) {
+            const auto value = Attr(First(item->First(P, "to"), P, "strVal"), "val");
+            if (value == "visible" || value == "hidden") effect.visibility = value == "visible";
+          }
+        }
+        if (item->Is(P, "cTn") && !item->Attr("presetClass").empty()) {
+          effect.exit = item->Attr("presetClass") == "exit";
+          visibility_effect = effect.exit || item->Attr("presetClass") == "entr";
+          if (auto it = starts.find(item); it != starts.end()) effect.start_ms = it->second;
+        }
+        if (item->Is(P, "animEffect") && (item->Attr("transition") == "in" || item->Attr("transition") == "out")) {
+          effect.exit = item->Attr("transition") == "out";
+          visibility_effect = true;
+          auto* timing = First(item->First(P, "cBhvr"), P, "cTn");
+          int duration;
+          if (base::StringToInt(Attr(timing, "dur"), &duration) && duration > 0) {
+            const auto filter = item->Attr("filter");
+            using Wipe = OfficeDocument::SlideEffect::Wipe;
+            if (filter == "fade") effect.fade_ms = duration;
+            else if (filter == "wipe(left)") effect.wipe = Wipe::kLeft;
+            else if (filter == "wipe(right)") effect.wipe = Wipe::kRight;
+            else if (filter == "wipe(up)") effect.wipe = Wipe::kUp;
+            else if (filter == "wipe(down)") effect.wipe = Wipe::kDown;
+            if (effect.wipe != Wipe::kNone) effect.wipe_ms = duration;
+            if (auto it = starts.find(timing); it != starts.end()) effect.start_ms = it->second;
+          }
+        }
+        if ((effect.visibility.has_value() || visibility_effect || effect.travel_ms || effect.color || effect.rotation || effect.scale) && item->Is(P, "spTgt")) {
+          auto* behavior = item->parent ? item->parent->parent.get() : nullptr;
+          // A start condition can target a different shape than the behavior.
+          if (!behavior || !behavior->Is(P, "cBhvr")) return;
+          bind_timing(behavior->First(P, "cTn"), effect);
+          effect.motion_only = !visibility_effect;
+          auto shapes = targets.find(item->Attr("spid"));
+          if (shapes == targets.end()) return;
+          if (effect.rotation || effect.scale) {
+            auto origin = content.rotation_origins.find(target_nodes.at(shapes->first));
+            if (origin != content.rotation_origins.end()) {
+              effect.transform_center = origin->second.first;
+              effect.shape_angle = origin->second.second;
+            }
+          }
+          int first = -1, last = -1;
+          bool characters = false;
+          if (auto* text = item->First(P, "txEl")) {
+            auto* range = text->First(P, "pRg");
+            if (!range) {
+              range = text->First(P, "charRg");
+              if (!effect.color || effect.color->target != OfficeDocument::SlideEffect::ColorAnimation::Target::kText) return;
+              characters = true;
+            }
+            if (!range || !base::StringToInt(range->Attr("st"), &first) ||
+                !base::StringToInt(range->Attr("end"), &last) || first < 0 || last < first || (characters && first == last)) return;
+          }
+          auto add = [&](int shape, int from, int to, int click) {
+            auto [it, added] = effects.try_emplace({shape, from, to, click, effect.start_ms, effect.exit,
+                                                  effect.clocks || effect.color || effect.wipe_ms || effect.visibility.has_value() || effect.rotation || effect.scale ? ++serial : 0}, effect);
+            auto& target = it->second;
+            target.fade_ms = std::max(target.fade_ms, effect.fade_ms);
+            target.travel_ms = std::max(target.travel_ms, effect.travel_ms);
+            target.motion_only &= effect.motion_only;
+            if (effect.x) target.x = effect.x;
+            if (effect.y) target.y = effect.y;
+          };
+          auto group = paragraphs.find(build_key(item));
+          for (int shape : shapes->second) {
+            if (characters) {
+              if (text_spans.empty()) index_text();
+              auto spans = text_spans.find(shape);
+              if (spans == text_spans.end() || static_cast<size_t>(last) > spans->second.back().end) continue;
+              // PowerPoint charRg ends just past the last character, unlike pRg.
+              for (const auto& span : spans->second) {
+                if (span.first >= static_cast<size_t>(last)) break;
+                const size_t begin = std::max(span.first, static_cast<size_t>(first));
+                const size_t end = std::min(span.end, static_cast<size_t>(last));
+                if (begin >= end) continue;
+                effect.text_range = gfx::Range(begin - span.first, end - span.first);
+                add(shape, span.paragraph, span.paragraph, 0);
+              }
+              continue;
+            }
+            if (item->First(P, "bg")) {
+              add(shape, OfficeDocument::kShapeBackground, OfficeDocument::kShapeBackground, 0);
+              continue;
+            }
+            if (group == paragraphs.end()) { add(shape, first, last, 0); continue; }
+            const auto& spec = group->second;
+            if (spec.background) add(shape, OfficeDocument::kShapeBackground, OfficeDocument::kShapeBackground, 0);
+            if (first >= 0) add(shape, first, last, 0);
+            else if (!spec.has_ranges) {
+              if (spec.ranges.empty()) add(shape, 0, INT_MAX, 0);
+              else {
+                int click = 0;
+                for (const auto& [from, to] : spec.ranges) add(shape, from, to, click++);
+              }
+            }
+          }
+          return;
+        }
+        for (const auto& child : item->children) self(self, child.get(), visibility_effect, effect);
+      };
+      collect(collect, node, false, {});
+      for (const auto& [key, effect] : effects) {
+        auto [shape, first, last, offset, start_ms, exit, behavior] = key;
+        int click = base::ClampAdd(step, offset);
+        build.animations.push_back({shape, first, last, click, effect, sequence_id});
+        steps = std::max(steps, click);
+      }
     }
   }
 }
@@ -845,8 +1294,10 @@ void SlideParagraphStyle(const SlideLayout& layout, const SlideContent& content,
         inset("lIns", block.slide_insets.left()), inset("bIns", block.slide_insets.bottom()),
         inset("rIns", block.slide_insets.right()));
     auto anchor = Attr(properties, "anchor");
-    if (!anchor.empty()) block.cell_alignment = anchor == "ctr" ? Block::CellAlignment::kCenter :
-        anchor == "b" ? Block::CellAlignment::kBottom : Block::CellAlignment::kTop;
+    // MS-OI29500 2.1.1337 excludes just and dist in Office.
+    if (anchor == "t") block.cell_alignment = Block::CellAlignment::kTop;
+    else if (anchor == "ctr") block.cell_alignment = Block::CellAlignment::kCenter;
+    else if (anchor == "b") block.cell_alignment = Block::CellAlignment::kBottom;
   };
   auto placeholder = [&](Node* parent) {
     auto* body = First(parent, P, "txBody");
@@ -929,6 +1380,9 @@ void Place(Model& model, SlideContent& content, Node* owner, const Placement& re
     block.bounds = gfx::Rect(std::max(1, base::ClampRound(width)), std::max(1, base::ClampRound(height)));
     auto [entry, inserted] = content.shapes.try_emplace(owner, model.doc->slide_transforms.size());
     if (inserted) {
+      int angle = 0;
+      base::StringToInt(Attr(rect.transform, "rot"), &angle);
+      content.rotation_origins.emplace(owner, std::pair(matrix.MapPoint(gfx::PointF(rect.size.width() / 2, rect.size.height() / 2)), angle / 60000.));
       matrix.Scale(rect.size.width() / block.bounds.width(), rect.size.height() / block.bounds.height());
       model.doc->slide_transforms.push_back(matrix);
     }
@@ -962,11 +1416,21 @@ std::string SlideLinkTarget(Node* link, const Relationships& links) {
     auto rel = links.find(link->Attr("id", Ns::kOfficeRel));
     if (rel != links.end() && rel->second.Is("slide")) return rel->second.target;
   }
+  constexpr std::string_view custom = "ppaction://customshow?id=";
+  if (action.starts_with(custom)) {
+    auto id = std::string_view(action).substr(custom.size());
+    if (id.ends_with("&return=true")) id.remove_suffix(std::string_view("&return=true").size());
+    unsigned number;
+    if (base::StringToUint(id, &number)) return action;
+  }
   constexpr std::string_view prefix = "ppaction://hlinkshowjump?jump=";
   if (action.starts_with(prefix)) {
     auto target = std::string_view(action).substr(prefix.size());
+    size_t page;
+    if (!target.empty() && target.find_first_not_of("0123456789") == target.npos &&
+        base::StringToSizeT(target, &page) && page > 0) return action;
     if (target == "firstslide" || target == "lastslide" || target == "nextslide" ||
-        target == "previousslide" || target == "lastslideviewed") return action;
+        target == "previousslide" || target == "lastslideviewed" || target == "endshow") return action;
   }
   return {};
 }
@@ -1019,7 +1483,87 @@ Node* DiagramChild(Node* node, std::string_view local) {
   return nullptr;
 }
 
-Node* DiagramTree(Model& model, const Relationships& links, Node* ids) {
+struct DiagramText {
+  std::string data_path, drawing_path;
+  std::map<std::string, Node*> bodies;
+};
+
+// A saved diagramDrawing is optional. Lay out semantic nodes as an ordered
+// outline when the producer supplied the data model without a drawing cache.
+Node* DiagramOutline(Model& model, Node* data, gfx::SizeF size) {
+  auto child = [&](Node* owner, std::string_view name) -> Node* {
+    if (owner) for (const auto& item : owner->children)
+      if (item->uri == data->uri && item->Local() == name) return item.get();
+    return nullptr;
+  };
+  auto* points = child(data, "ptLst");
+  if (!points || size.IsEmpty() || model.diagram_nodes >= kMaxDocumentBlocks || points->children.size() > kMaxDocumentBlocks) return nullptr;
+  std::map<std::string, Node*> nodes;
+  std::vector<std::string> order;
+  for (const auto& point : points->children) {
+    const auto type = point->Attr("type"), id = point->Attr("modelId");
+    if (point->Local() != "pt" || id.empty() || (!type.empty() && type != "node" && type != "doc" && type != "asst")) continue;
+    if (nodes.emplace(id, point.get()).second) order.push_back(id);
+  }
+  std::map<std::string, std::vector<std::pair<unsigned, std::string>>> children;
+  std::set<std::string> parented;
+  if (auto* connections = child(data, "cxnLst")) {
+    for (const auto& edge : connections->children) {
+      const auto type = edge->Attr("type"), from = edge->Attr("srcId"), to = edge->Attr("destId");
+      if ((!type.empty() && type != "parOf") || !nodes.contains(from) || !nodes.contains(to) || !parented.insert(to).second) continue;
+      unsigned index = 0;
+      base::StringToUint(edge->Attr("srcOrd"), &index);
+      children[from].emplace_back(index, to);
+    }
+  }
+  for (auto& [id, edges] : children) std::stable_sort(edges.begin(), edges.end(),
+      [](const auto& left, const auto& right) { return left.first < right.first; });
+  std::vector<std::pair<std::string, int>> pending;
+  for (auto it = order.rbegin(); it != order.rend(); ++it)
+    if (!parented.contains(*it)) pending.emplace_back(*it, 0);
+  std::vector<std::pair<Node*, int>> rows;
+  while (!pending.empty()) {
+    auto [id, depth] = std::move(pending.back());
+    pending.pop_back();
+    auto* point = nodes.at(id);
+    if (auto* body = child(point, "t"); body && point->Attr("type") != "doc" && body->First(A, "p")) {
+      rows.emplace_back(body, depth);
+      ++depth;
+    }
+    auto it = children.find(id);
+    if (it != children.end()) for (auto e = it->second.rbegin(); e != it->second.rend(); ++e)
+      pending.emplace_back(e->second, depth);
+  }
+  if (rows.empty()) return nullptr;
+  auto tree = std::make_unique<Node>();
+  tree->name = "dsp:spTree";
+  tree->uri = kDiagramShape;
+  const double height = size.height() / rows.size();
+  for (size_t i = 0; i < rows.size(); ++i) {
+    auto [source, depth] = rows[i];
+    auto* shape = tree->Add("sp");
+    auto* props = shape->Add("spPr");
+    auto* transform = props->Add("xfrm");
+    transform->name = "a:xfrm";
+    transform->uri = source->First(A, "p")->uri;
+    const double left = std::min(size.width() * .6, depth * std::min(22., size.width() * .08));
+    auto* offset = transform->Add("off");
+    offset->SetAttr("x", base::NumberToString(base::ClampRound(left * 9525)));
+    offset->SetAttr("y", base::NumberToString(base::ClampRound(i * height * 9525)));
+    auto* extent = transform->Add("ext");
+    extent->SetAttr("cx", base::NumberToString(base::ClampRound((size.width() - left) * 9525)));
+    extent->SetAttr("cy", base::NumberToString(std::max(1, base::ClampRound(height * 9525))));
+    auto body = source->Clone();
+    body->uri = kDiagramShape;
+    body->name = "dsp:txBody";
+    shape->Insert(std::move(body));
+  }
+  auto* result = tree.get();
+  model.diagram_shapes.push_back(std::move(tree));
+  return result;
+}
+
+Node* DiagramTree(Model& model, const Relationships& links, Node* ids, gfx::SizeF size, DiagramText* text = nullptr) {
   auto data = links.find(ids->Attr("dm", Ns::kOfficeRel));
   if (data == links.end() || !data->second.Is("diagramData")) return nullptr;
   auto* root = model.package->Part(data->second.target);
@@ -1033,14 +1577,41 @@ Node* DiagramTree(Model& model, const Relationships& links, Node* ids) {
       if (drawing == links.end() || drawing->second.external ||
           drawing->second.type != "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing") continue;
       auto* saved = model.package->Part(drawing->second.target);
-      if (saved && saved->uri == kDiagramShape && saved->Local() == "drawing") return DiagramChild(saved, "spTree");
+      if (!saved || saved->uri != kDiagramShape || saved->Local() != "drawing") continue;
+      auto* tree = DiagramChild(saved, "spTree");
+      if (!tree || (!DiagramChild(tree, "sp") && !DiagramChild(tree, "grpSp"))) continue;
+      if (text) {
+        text->data_path = data->second.target;
+        text->drawing_path = drawing->second.target;
+        std::map<std::string, Node*> points;
+        std::map<std::string, std::vector<std::string>> presentations;
+        for (const auto& collection : root->children) {
+          if (collection->uri != root->uri) continue;
+          for (const auto& item : collection->children) {
+            if (item->uri != root->uri) continue;
+            if (collection->Local() == "ptLst" && item->Local() == "pt") {
+              for (const auto& child : item->children)
+                if (child->uri == root->uri && child->Local() == "t")
+                  points.emplace(item->Attr("modelId"), child.get());
+            } else if (collection->Local() == "cxnLst" && item->Local() == "cxn" && item->Attr("type") == "presOf") {
+              presentations[item->Attr("srcId")].push_back(item->Attr("destId"));
+            }
+          }
+        }
+        for (const auto& [id, views] : presentations) {
+          auto point = points.find(id);
+          if (point != points.end() && views.size() == 1)
+            text->bodies.emplace(views.front(), point->second);
+        }
+      }
+      return tree;
     }
   }
-  return nullptr;
+  return DiagramOutline(model, root, size);
 }
 
 // Diagram shapes reuse DrawingML geometry and text. Project their container names
-// into read-only presentation shapes without modifying the original diagram part.
+// for layout. Editable text is bound separately to the drawing and data parts.
 std::unique_ptr<Node> ProjectDiagram(Model& model, Node* source, const std::string& presentation_ns) {
   if (model.diagram_nodes >= kMaxDocumentBlocks) return {};
   ++model.diagram_nodes;
@@ -1066,7 +1637,8 @@ double GuideValue(const ShapeGuides& guides, std::string_view key) {
   return base::StringToDouble(key, &n) && std::isfinite(n) ? n : std::numeric_limits<double>::quiet_NaN();
 }
 
-std::optional<ShapeGuides> ReadGuides(Node* geometry, gfx::SizeF size) {
+std::optional<ShapeGuides> ReadGuides(Node* geometry, gfx::SizeF size,
+                                      std::string_view adjusted = {}, int adjustment = 0) {
   const double w = size.width() * 9525., h = size.height() * 9525.;
   std::map<std::string, double, std::less<>> guides{{"w", w}, {"h", h}, {"r", w}, {"b", h},
       {"t", 0}, {"l", 0}, {"hc", w / 2}, {"vc", h / 2}, {"ss", std::min(w, h)},
@@ -1090,6 +1662,10 @@ std::optional<ShapeGuides> ReadGuides(Node* geometry, gfx::SizeF size) {
     if (!list) continue;
     for (auto* gd : list->All(A, "gd")) {
       if (guides.size() > 16384) return {};
+      if (!adjusted.empty() && list->Is(A, "avLst") && gd->Attr("name") == adjusted) {
+        guides[std::string(adjusted)] = adjustment;
+        continue;
+      }
       auto expression = gd->Attr("fmla");
       auto args = base::SplitStringPiece(expression, " ", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
       if (args.size() < 2 || args.size() > 4) return {};
@@ -1161,11 +1737,9 @@ OfficeDocument::SiteResolver SlideSites(const SlideContent::SiteGeometry& target
   };
 }
 
-std::vector<SlideGeometry::Path> ReadCustomPaths(Node* geometry, gfx::SizeF size) {
+std::vector<SlideGeometry::Path> ReadCustomPaths(Node* geometry, gfx::SizeF size, const ShapeGuides& guides) {
   const double w = size.width() * 9525., h = size.height() * 9525.;
-  auto guides = ReadGuides(geometry, size);
-  if (!guides) return {};
-  auto value = [&](std::string_view key) { return GuideValue(*guides, key); };
+  auto value = [&](std::string_view key) { return GuideValue(guides, key); };
   constexpr double rad = std::numbers::pi / 10800000.;
   std::vector<SlideGeometry::Path> result;
   auto* list = First(geometry, A, "pathLst");
@@ -1217,17 +1791,77 @@ std::vector<SlideGeometry::Path> ReadCustomPaths(Node* geometry, gfx::SizeF size
   return result;
 }
 
+std::optional<SlideGeometry::Handle> ReadSingleAxisHandle(Node* geometry, gfx::SizeF size, const ShapeGuides& guides) {
+  auto* list = First(geometry, A, "ahLst");
+  if (!list || list->All(A, "ahXY").size() != 1 || list->First(A, "ahPolar") || size.IsEmpty()) return {};
+  auto* handle = list->First(A, "ahXY");
+  auto* pos = handle->First(A, "pos");
+  const bool horizontal = !handle->Attr("gdRefX").empty();
+  if (horizontal == !handle->Attr("gdRefY").empty()) return {};
+  const auto name = handle->Attr(horizontal ? "gdRefX" : "gdRefY");
+  auto* adjustments = geometry->First(A, "avLst");
+  if (!pos || !adjustments ||
+      !std::ranges::any_of(adjustments->All(A, "gd"), [&](Node* guide) { return guide->Attr("name") == name; })) return {};
+  const double low = std::ceil(GuideValue(guides, handle->Attr(horizontal ? "minX" : "minY")));
+  const double high = std::floor(GuideValue(guides, handle->Attr(horizontal ? "maxX" : "maxY")));
+  const double current = GuideValue(guides, name);
+  if (!(low >= INT_MIN && low < high && high <= INT_MAX && current >= low && current <= high)) return {};
+  auto position = [size, x = pos->Attr("x"), y = pos->Attr("y")](const ShapeGuides& values) {
+    return gfx::PointF(GuideValue(values, x) / (size.width() * 9525.), GuideValue(values, y) / (size.height() * 9525.));
+  };
+  auto start = ReadGuides(geometry, size, name, low), end = ReadGuides(geometry, size, name, high);
+  if (!start || !end) return {};
+  auto axis = [horizontal, position](const ShapeGuides& values) {
+    auto point = position(values);
+    return horizontal ? point.x() : point.y();
+  };
+  const double a = axis(*start), b = axis(*end);
+  const auto at = position(guides);
+  if (!std::isfinite(a) || !std::isfinite(b) || a == b || !std::isfinite(at.x()) || !std::isfinite(at.y())) return {};
+  std::shared_ptr<Node> source = geometry->Clone();
+  auto adjustment_at = [source, size, name, axis, a, b, low, high](double target) {
+    const double fraction = std::clamp((target - a) / (b - a), 0., 1.);
+    int left = static_cast<int>(low), right = static_cast<int>(high);
+    int candidate = base::ClampRound(std::lerp(low, high, fraction));
+    // Linear guides resolve on the first pass. Pinning and derived guides
+    // can move a single-axis handle nonlinearly.
+    while (left < right) {
+      auto values = ReadGuides(source.get(), size, name, candidate);
+      if (!values) break;
+      const double actual = axis(*values);
+      if (!std::isfinite(actual) || std::abs(actual - target) < .00001) break;
+      if ((actual < target) == (a < b)) {
+        if (candidate == right) break;
+        left = candidate + 1;
+      } else {
+        if (candidate == left) break;
+        right = candidate - 1;
+      }
+      candidate = left + (int64_t(right) - left) / 2;
+    }
+    return candidate;
+  };
+  return SlideGeometry::Handle{base::ClampRound(current), at, horizontal, std::move(adjustment_at),
+      [source, size, name, position](int value) -> SlideGeometry::Handle::State {
+        auto adjusted = ReadGuides(source.get(), size, name, value);
+        if (!adjusted) return {};
+        return {position(*adjusted), ReadCustomPaths(source.get(), size, *adjusted)};
+      }};
+}
+
 bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLayout& inherited,
-                SlideContent& content, gfx::Transform parent = {}, bool editable = true, GroupPaint group = {});
+                SlideContent& content, gfx::Transform parent = {}, bool editable = true, GroupPaint group = {},
+                Node* date_owner = nullptr);
 
 bool ReadDiagramShapes(Model& model, Node* tree, const std::string& presentation_ns, const std::string& path,
-                       const SlideLayout& inherited, SlideContent& content, const gfx::Transform& parent, GroupPaint group) {
+                       const SlideLayout& inherited, SlideContent& content, const gfx::Transform& parent, GroupPaint group,
+                       const DiagramText* text = nullptr) {
   auto matrix = GroupTransform(First(DiagramChild(tree, "grpSpPr"), A, "xfrm"), parent);
   for (const auto& source : tree->children) {
     if (source->uri == kDiagramShape && source->Local() == "grpSp") {
       if (model.diagram_nodes >= kMaxDocumentBlocks) return true;
       ++model.diagram_nodes;
-      if (!ReadDiagramShapes(model, source.get(), presentation_ns, path, inherited, content, matrix, group)) return false;
+      if (!ReadDiagramShapes(model, source.get(), presentation_ns, path, inherited, content, matrix, group, text)) return false;
       continue;
     }
     if (source->uri != kDiagramShape || source->Local() != "sp") continue;
@@ -1235,6 +1869,33 @@ bool ReadDiagramShapes(Model& model, Node* tree, const std::string& presentation
     if (!shape) return true;
     std::unique_ptr<Node> text_shape;
     auto* body = shape->First(P, "txBody");
+    if (text && body) {
+      const auto source_body = text->bodies.find(source->Attr("modelId"));
+      auto* cached = DiagramChild(source.get(), "txBody");
+      if (source_body != text->bodies.end() && cached) {
+        auto paragraphs = body->All(A, "p");
+        auto drawing = cached->All(A, "p");
+        auto data = source_body->second->All(A, "p");
+        auto bind = [](const std::string& path, Node* p) -> std::optional<Binding> {
+          Binding binding{path, p};
+          for (const auto& run : p->children) {
+            if (run->Is(A, "br")) binding.leaves.push_back(run.get());
+            else if (run->Is(A, "r") && run->First(A, "t")) binding.leaves.push_back(run->First(A, "t"));
+            else if (!run->name.empty() && !run->Is(A, "pPr") && !run->Is(A, "endParaRPr")) return {};
+          }
+          return binding;
+        };
+        if (paragraphs.size() == drawing.size() && drawing.size() == data.size()) {
+          for (size_t i = 0; i < paragraphs.size(); ++i) {
+            auto visual = bind(text->drawing_path, drawing[i]);
+            auto semantic = bind(text->data_path, data[i]);
+            if (visual && semantic && std::ranges::equal(visual->leaves, semantic->leaves, [](Node* x, Node* y) {
+              return x->Local() == y->Local() && x->Value() == y->Value();
+            })) model.diagram_paragraphs.emplace(paragraphs[i], std::pair{std::move(*visual), std::move(*semantic)});
+          }
+        }
+      }
+    }
     auto* xfrm = shape->First(P, "txXfrm");
     if (body && xfrm && Coordinates(xfrm, "off", "ext")) {
       text_shape = shape->Clone(false);
@@ -1256,7 +1917,7 @@ bool ReadDiagramShapes(Model& model, Node* tree, const std::string& presentation
 }
 
 bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLayout& inherited,
-                SlideContent& content, gfx::Transform parent, bool editable, GroupPaint group) {
+                SlideContent& content, gfx::Transform parent, bool editable, GroupPaint group, Node* date_owner) {
   if (IsAlternate(*node)) {
     if (auto* branch = SelectBranch(*node)) {
       for (const auto& child : branch->children)
@@ -1270,7 +1931,36 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
           Flag(First(child.get(), P, "cNvPr"), "hidden")) return true;
     }
   }
-  if (content.fixed_objects && Placeholder(node)) return true;
+  Node* date_paragraph = nullptr;
+  if (Namespace(node->uri) == P) {
+    auto* ph = Placeholder(node);
+    if (ph && content.fixed_objects) return true;
+    if (ph && node->Is(P, "sp")) {
+      auto found = inherited.placeholders.find(Key(ph, false));
+      auto* layout_shape = found == inherited.placeholders.end() ? nullptr : found->second;
+      auto type = ph->Attr("type");
+      if (type.empty()) type = Attr(Placeholder(layout_shape), "type");
+      if (type == "dt") {
+        if (!inherited.date_placeholder_enabled) return true;
+        // Only a date placeholder instantiated on this slide inherits a date.
+        // An explicit fixed string or field on the slide always takes precedence.
+        auto* body = node->First(P, "txBody");
+        if (!body || std::ranges::none_of(body->All(A, "p"), [](Node* para) {
+              return para->First(A, "r") || para->First(A, "fld") || para->First(A, "br");
+            })) {
+          auto master = inherited.master_placeholders.find("dt");
+          for (auto* source : {layout_shape, master == inherited.master_placeholders.end() ? nullptr : master->second}) {
+            auto* para = First(First(source, P, "txBody"), A, "p");
+            auto* field = First(para, A, "fld");
+            if (field && base::ToLowerASCII(field->Attr("type")).starts_with("datetime")) {
+              date_paragraph = para;
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
   if (node->Is(P, "graphicFrame")) {
     auto* data = First(First(node, A, "graphic"), A, "graphicData");
     auto type = Attr(data, "uri");
@@ -1280,10 +1970,12 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
       if (!placement) return true;
       for (const auto& ids : data->children) {
         if (ids->uri != type || ids->Local() != "relIds") continue;
-        auto* tree = DiagramTree(model, content.links, ids.get());
+        DiagramText text;
+        auto* writable = editable && !content.fixed_objects && !model.package->signed_package ? &text : nullptr;
+        auto* tree = DiagramTree(model, content.links, ids.get(), placement->size, writable);
         if (!tree) continue;
         auto matrix = parent * placement->matrix;
-        if (!ReadDiagramShapes(model, tree, node->uri, path, inherited, content, matrix, group)) return false;
+        if (!ReadDiagramShapes(model, tree, node->uri, path, inherited, content, matrix, group, writable)) return false;
       }
       return true;
     }
@@ -1338,19 +2030,9 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
     }
     if (preset.empty() && node->Is(P, "cxnSp")) preset = "line";
     using Kind = SlideGeometry::Kind;
-    static constexpr std::pair<std::string_view, Kind> presets[] = {
-        {"actionButtonForwardNext", Kind::kActionNext}, {"actionButtonBackPrevious", Kind::kActionPrevious},
-        {"actionButtonHome", Kind::kActionHome}, {"sun", Kind::kSun}, {"hexagon", Kind::kHexagon}, {"rect", Kind::kRectangle}, {"roundRect", Kind::kRoundedRectangle}, {"ellipse", Kind::kEllipse},
-        {"line", Kind::kLine}, {"straightConnector1", Kind::kLine}, {"bentConnector3", Kind::kLine}, {"triangle", Kind::kTriangle},
-        {"diamond", Kind::kDiamond}, {"rightArrow", Kind::kRightArrow}, {"chevron", Kind::kChevron},
-        {"leftArrow", Kind::kLeftArrow}, {"upArrow", Kind::kUpArrow}, {"downArrow", Kind::kDownArrow},
-        {"leftRightArrow", Kind::kLeftRightArrow}, {"parallelogram", Kind::kParallelogram},
-        {"trapezoid", Kind::kTrapezoid}, {"flowChartProcess", Kind::kRectangle}, {"flowChartDecision", Kind::kDiamond},
-        {"flowChartExtract", Kind::kTriangle}, {"flowChartDelay", Kind::kDelay},
-        {"wedgeRoundRectCallout", Kind::kCallout}, {"pie", Kind::kPie}};
-    auto match = std::ranges::find_if(presets, [&](const auto& entry) { return entry.first == preset; });
+    auto match = PresetShape(preset);
     auto* custom = First(props, A, "custGeom");
-    if (custom || match != std::end(presets)) {
+    if (custom || match) {
       auto* style = node->First(P, "style");
       auto* reference = First(style, A, "fillRef");
       auto placeholder = content.colors.Resolve(reference, true);
@@ -1385,6 +2067,12 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
       auto line_color = Attr(line_ref, "idx") == "0" ? std::nullopt : content.colors.Resolve(line_ref, true);
       auto stroke = LineColor(line, content.colors, line_color,
                               LineColor(theme_line, content.colors, line_color, line_color));
+      auto* stroke_fill = First(line, A, "gradFill");
+      auto* theme_gradient = First(theme_line, A, "gradFill");
+      const bool explicit_fill = stroke_fill || First(line, A, "solidFill") || First(line, A, "noFill") || First(line, A, "pattFill");
+      auto stroke_gradient = ReadGradient(explicit_fill ? stroke_fill : theme_gradient, content.colors, line_color,
+                                          stroke_fill ? theme_gradient : nullptr);
+      if (!stroke_gradient.stops.empty()) stroke = SK_ColorWHITE;
       auto rect = ShapePlacement(node, inherited);
       SlidePictureFill image;
       if (picture && rect) {
@@ -1392,7 +2080,8 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
         image = ReadSlidePictureFill(picture, *model.package, picture == theme ? inherited.theme_links : content.links,
                                      content.colors, placeholder, size);
       }
-      auto paths = custom && rect ? ReadCustomPaths(custom, rect->size) : std::vector<SlideGeometry::Path>{};
+      auto custom_guides = custom && rect ? ReadGuides(custom, rect->size) : std::nullopt;
+      auto paths = custom_guides ? ReadCustomPaths(custom, rect->size, *custom_guides) : std::vector<SlideGeometry::Path>{};
       auto* surface = First(props, A, "sp3d");
       auto* camera = First(First(props, A, "scene3d"), A, "camera");
       auto* rotation = First(camera, A, "rot");
@@ -1408,7 +2097,7 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
         Block box;
         Place(model, content, node, *rect, parent, box);
         if (box.shape >= 0) {
-          Kind kind = custom ? Kind::kRectangle : match->second;
+          Kind kind = custom ? Kind::kRectangle : *match;
           auto& geometry = model.doc->slide_geometry[model.doc->sections.size() - 1];
           auto end = [&](const char* tag) {
             using End = SlideGeometry::LineEnd;
@@ -1441,12 +2130,24 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
           if (width.empty()) width = Attr(theme_line, "w");
           int64_t emu;
           const double pixels = base::StringToInt64(width, &emu) ? std::clamp(emu / 9525., .1, 512.) : 1.;
-          float adjustment = .5f;
-          if (kind == Kind::kRoundedRectangle) adjustment = 16667.f / 100000;
-          if (kind == Kind::kTrapezoid || kind == Kind::kParallelogram || kind == Kind::kHexagon || kind == Kind::kSun) adjustment = .25f;
           geometry.push_back({kind, size, box.shape, fill, stroke, pixels, end("headEnd"), end("tailEnd"),
-                              std::move(pattern), adjustment, .5f, rect->size, std::move(shading)});
+                              std::move(pattern), .5f, .5f, rect->size, std::move(shading)});
+          geometry.back().stroke_gradient = std::move(stroke_gradient);
           geometry.back().bent_connector = preset == "bentConnector3";
+          if ((geometry.back().bent_connector || custom_guides) && editable && !content.fixed_objects &&
+              !model.package->signed_package && !model.doc->opening_viewport) {
+            const bool connector = node->Is(P, "cxnSp");
+            auto* nv = node->First(P, connector ? "nvCxnSpPr" : "nvSpPr");
+            auto* locks = First(First(nv, P, connector ? "cNvCxnSpPr" : "cNvSpPr"), A, connector ? "cxnSpLocks" : "spLocks");
+            if (!Flag(locks, "noAdjustHandles") && !Flag(locks, "noSelect") &&
+                !First(First(nv, P, "cNvPr"), A, "hlinkClick") && GroupAllowsMovement(node->parent)) {
+              if (custom_guides) geometry.back().handle = ReadSingleAxisHandle(custom, rect->size, *custom_guides);
+              if (geometry.back().handle || geometry.back().bent_connector) {
+                model.doc->connector_bends.try_emplace(box.shape);
+                if (model.saving) model.bend_bindings.emplace(box.shape, Binding{path, custom ? custom : props->First(A, "prstGeom")});
+              }
+            }
+          }
           if (kind == Kind::kLine && node->Is(P, "cxnSp") && !content.fixed_objects && rect->transform) {
             auto* connections = First(First(node, P, "nvCxnSpPr"), P, "cNvCxnSpPr");
             auto target = [&](const char* key, unsigned& site) {
@@ -1458,17 +2159,28 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
             if (!start.empty() || !finish.empty()) {
               auto matrix = parent * rect->matrix;
               gfx::PointF last(rect->zero_width ? 0 : rect->size.width(), rect->zero_height ? 0 : rect->size.height());
-              content.connectors.push_back({box.shape, start, finish, start_site, end_site, matrix.MapPoint(gfx::PointF()), matrix.MapPoint(last)});
+              content.connectors.push_back({box.shape, start, finish, start_site, end_site, matrix.MapPoint(gfx::PointF()), matrix.MapPoint(last), parent});
               if (model.saving) model.move_bindings.emplace(box.shape, Model::SlidePlacementBinding{{path, props}, parent});
             }
           }
-          if (surface && !custom && kind == Kind::kRectangle) {
+          if (surface && kind != Kind::kLine) {
             SlideGeometry::Surface face;
             auto length = [](Node* pr, const char* key, double fallback) {
               double emu;
               return base::StringToDouble(Attr(pr, key), &emu) && std::isfinite(emu) ?
                   std::clamp(emu / 9525., 0., 512.) : fallback;
             };
+            const auto material = surface->Attr("prstMaterial");
+            auto* lights = First(First(props, A, "scene3d"), A, "lightRig");
+            const auto rig = Attr(lights, "rig");
+            if (material == "flat" || material == "legacyFlat") face.diffuse = 0;
+            else if (material == "metal" || material == "legacyMetal" || material == "dkEdge")
+              face.specular = .85f;
+            else if (material == "plastic" || material == "legacyPlastic" || material == "warmMatte")
+              face.specular = material == "warmMatte" ? .1f : .45f;
+            if (rig == "glow" || rig == "flat") face.contrast = .15f;
+            else if (rig == "soft" || rig == "balanced" || rig == "twoPt") face.contrast = .6f;
+            else if (rig == "harsh" || rig == "contrasting") face.contrast = 1.3f;
             if (auto* bevel = First(surface, A, "bevelT")) {
               face.bevel_width = length(bevel, "w", 8);
               face.bevel_height = length(bevel, "h", 8);
@@ -1485,13 +2197,17 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
             if (view.find("Top") != view.npos) face.depth_y = depth * .5;
             if (view.find("Bottom") != view.npos) face.depth_y = -depth * .5;
             face.side_color = content.colors.Resolve(First(surface, A, "extrusionClr"), true);
-            const auto lighting = Attr(First(First(props, A, "scene3d"), A, "lightRig"), "dir");
+            const auto lighting = Attr(lights, "dir");
             if (!lighting.empty()) {
               face.light_x = lighting.find('l') != lighting.npos ? -1 : lighting.find('r') != lighting.npos ? 1 : 0;
               face.light_y = lighting.find('t') != lighting.npos ? -1 : lighting.find('b') != lighting.npos ? 1 : 0;
             }
-            if ((face.bevel_width && face.bevel_height) || face.depth_x || face.depth_y)
-              geometry.back().surface = face;
+            // Rectangular strips model a box bevel. Other paths retain their
+            // own outline and receive frontal lighting only.
+            if (custom || kind != Kind::kRectangle) {
+              face.bevel_width = face.bevel_height = face.depth_x = face.depth_y = 0;
+            }
+            geometry.back().surface = face;
           }
           auto* nv = node->First(P, "nvSpPr");
           auto* locks = First(First(nv, P, "cNvSpPr"), A, "spLocks");
@@ -1512,15 +2228,12 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
               effect_index && effect_index <= inherited.effect_styles.size())
             effects = First(inherited.effect_styles[effect_index - 1], A, "effectLst");
           const auto effect_color = content.colors.Resolve(effect_ref, true);
+          geometry.back().soft_edge = ReadSoftEdge(effects);
           geometry.back().shadow = ReadShadow(effects, "outerShdw", content.colors, effect_color);
           geometry.back().inner_shadow = ReadShadow(effects, "innerShdw", content.colors, effect_color);
           if (contour_emu > 0) {
             geometry.back().contour_width = std::min(512., contour_emu / 9525.);
             geometry.back().contour_color = content.colors.Resolve(First(surface, A, "contourClr"), true).value_or(0xff000000);
-          }
-          if (kind == Kind::kPie || kind == Kind::kCallout) {
-            geometry.back().adjustment = kind == Kind::kPie ? 0.f : -.20833f;
-            geometry.back().head_adjustment = kind == Kind::kPie ? 270.f : .625f;
           }
           if (image.picture) geometry.back().picture_fill = std::make_shared<SlidePictureFill>(std::move(image));
           geometry.back().paths = std::move(paths);
@@ -1534,41 +2247,15 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
               shape.group_to_local = inverse * group.to_slide;
             }
           }
-          if (auto* guides = First(First(props, A, "prstGeom"), A, "avLst")) {
-            for (auto* guide : guides->All(A, "gd")) {
-              auto formula = guide->Attr("fmla");
-              int value;
-              if (!formula.starts_with("val ") || !base::StringToInt(std::string_view(formula).substr(4), &value)) continue;
-              auto name = guide->Attr("name");
-              const float guide_value = kind == Kind::kPie ? std::clamp(value, 0, 21599999) / 60000.f : value / 100000.f;
-              if (name == "adj" || name == "adj1") geometry.back().adjustment = guide_value;
-              if (name == "adj2") geometry.back().head_adjustment = guide_value;
-              if (name == "adj3" && kind == Kind::kCallout) geometry.back().corner = guide_value;
-            }
-          }
+          ApplyPresetAdjustments(First(props, A, "prstGeom"), geometry.back());
         }
       }
     }
   }
   if (node->Is(P, "pic")) {
     auto* fill = node->First(P, "blipFill");
-    auto* blip = First(fill, A, "blip");
-    auto target = EmbeddedImage(*model.package, content.links, blip, false);
-    auto svg = EmbeddedImage(*model.package, content.links, blip, true);
-    if (auto* extensions = First(blip, A, "extLst")) {
-      for (auto* ext : extensions->All(A, "ext")) {
-        for (const auto& item : ext->children) {
-          if (item->Local() == "svgBlip" && item->uri == "http://schemas.microsoft.com/office/drawing/2016/SVG/main") {
-            if (auto part = EmbeddedImage(*model.package, content.links, item.get(), true); !part.empty()) svg = std::move(part);
-          }
-        }
-      }
-    }
-    if (target.empty() && svg.empty()) return true;
     auto placement = ShapePlacement(node, inherited);
     if (!placement) return true;
-    const auto source = PictureSource(fill);
-    if (source.IsEmpty()) return true;
     if (model.doc->slide_transforms.size() >= kMaxDocumentBlocks) return false;
     Block box;
     Place(model, content, node, *placement, parent, box);
@@ -1576,10 +2263,29 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
     auto* props = First(node->First(P, "nvPicPr"), P, "cNvPr");
     auto description = Attr(props, "descr");
     if (description.empty()) description = Attr(props, "name");
-    InlinePicture image{target, box.bounds.size(), base::UTF8ToUTF16(description), 0, source};
-    ReadPictureEffects(image, blip, content.colors);
+    auto paint = ReadSlidePictureFill(fill, *model.package, content.links, content.colors, {}, box.bounds.size());
+    if (!paint.picture) return true;
+    auto& image = *paint.picture;
+    image.description = base::UTF8ToUTF16(description);
+    const bool gif = model.package->Type(image.part) == "image/gif";
+    auto* shape_properties = node->First(P, "spPr");
+    auto* preset = First(shape_properties, A, "prstGeom");
+    auto* custom = First(shape_properties, A, "custGeom");
+    auto kind = PresetShape(Attr(preset, "prst"));
+    std::shared_ptr<SlideGeometry> mask;
+    if (custom || (kind && *kind != SlideGeometry::Kind::kRectangle)) {
+      mask = std::make_shared<SlideGeometry>();
+      mask->kind = kind.value_or(SlideGeometry::Kind::kRectangle);
+      mask->local_size = placement->size;
+      if (custom) {
+        auto guides = ReadGuides(custom, placement->size);
+        if (guides) mask->paths = ReadCustomPaths(custom, placement->size, *guides);
+        if (mask->paths.empty()) mask.reset();
+      } else ApplyPresetAdjustments(preset, *mask);
+    }
     model.doc->slide_pictures[model.doc->sections.size() - 1].push_back({
-        std::move(image), box.shape, std::move(svg)});
+        std::move(image), box.shape, gif, std::move(mask), box.bounds.size(), paint.picture_origin, paint.tile,
+        ReadSoftEdge(First(shape_properties, A, "effectLst"))});
     return true;
   }
   if (node->Is(A, "tbl")) {
@@ -1698,7 +2404,16 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
                 auto line_style = [&](size_t side, Node* line, std::optional<uint32_t> placeholder = {}) {
                   if (!line) return;
                   auto& edge = style.edges[side];
-                  edge.color = LineColor(line, content.colors, placeholder, edge.color);
+                  if (auto* gradient = line->First(A, "gradFill")) {
+                    auto paint = ReadGradient(gradient, content.colors, placeholder);
+                    if (!paint.stops.empty()) {
+                      edge.color = SK_ColorWHITE;
+                      edge.gradient = std::make_shared<SlideGradient>(std::move(paint));
+                    }
+                  } else if (line->First(A, "solidFill") || line->First(A, "noFill")) {
+                    edge.gradient = {};
+                    edge.color = LineColor(line, content.colors, placeholder, edge.color);
+                  }
                   int64_t width;
                   if (base::StringToInt64(Attr(line, "w"), &width))
                     edge.width = std::clamp(width * (side < 2 ? sx : side < 4 ? sy : std::sqrt(sx * sy)), 0., 512.);
@@ -1743,10 +2458,11 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
   }
   if (node->Is(A, "p")) {
     Block block;
-    block.editable = editable;
+    auto diagram = model.diagram_paragraphs.find(node);
+    block.editable = editable || diagram != model.diagram_paragraphs.end();
     block.slide_fixed = content.fixed_objects;
     Binding binding{path, node, {}};
-    Node* shape = node->parent ? node->parent->parent.get() : nullptr;
+    Node* shape = date_owner ? date_owner : node->parent ? node->parent->parent.get() : nullptr;
     TextLanguage language;
     SlideParagraphStyle(inherited, content, node, shape, block, language);
     if (shape && shape->Is(P, "sp")) {
@@ -1768,8 +2484,9 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
       block.fit_shape_to_text = false;
     }
     if (content.fixed_objects && block.shape < 0 && !(shape && shape->Is(A, "tc"))) return true;
-    if (content.text_body != node->parent) {
-      content.text_body = node->parent;
+    auto* text_body = date_owner ? date_owner : node->parent.get();
+    if (content.text_body != text_body) {
+      content.text_body = text_body;
       content.body_id = model.doc->blocks.size();
     }
     block.slide_body = content.body_id;
@@ -1785,7 +2502,8 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
       if (child->Is(A, "br")) leaf = child.get();
       else if (child->Is(A, "r") || child->Is(A, "fld")) {
         leaf = child->First(A, "t");
-        if (!leaf && slide_number) leaf = child.get();
+        if (!leaf && (slide_number || (child->Is(A, "fld") &&
+            base::ToLowerASCII(child->Attr("type")).starts_with("datetime")))) leaf = child.get();
         if (!leaf || child->Is(A, "fld")) block.editable = false;
       } else if (!child->name.empty() && child->name[0] != '#' && child->name[0] != '?' &&
                  !child->Is(A, "pPr") && !child->Is(A, "endParaRPr")) block.editable = false;
@@ -1796,6 +2514,7 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
       else run.text = child->Is(A, "br") ? u"\n" : base::UTF8ToUTF16(leaf->Value());
       auto run_language = language;
       TextProperties(props, content.colors, run, run_language);
+      if (auto date = SlideDate(child.get(), run_language.primary, content.field_time)) run.text = std::move(*date);
       if (run.shadow && !run.shadow->rotate && block.shape >= 0) {
         gfx::Transform inverse;
         if (model.doc->slide_transforms.at(block.shape).GetInverse(&inverse)) {
@@ -1822,13 +2541,29 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
     ResolveThemeFonts(inherited.fonts, language, block.mark);
     ResolveThemeFonts(inherited.fonts, language, block.list_marker);
     if (block.runs.empty()) block.runs.push_back(block.mark);
+    if (diagram != model.diagram_paragraphs.end()) {
+      block.fit_shape_to_text = false;
+      if (model.saving) {
+        binding = std::move(diagram->second.first);
+        model.diagram_data_bindings.emplace(model.doc->blocks.size(), std::move(diagram->second.second));
+      }
+      model.diagram_paragraphs.erase(diagram);
+    }
     return model.Add(std::move(block), std::move(binding));
   }
   const int first_member = model.doc->slide_transforms.size();
   const auto group_parent = parent;
   if (node->Is(P, "grpSp") || node->Is(P, "spTree")) {
     auto* props = node->First(P, "grpSpPr");
-    parent = GroupTransform(First(props, A, "xfrm"), parent);
+    auto* transform = First(props, A, "xfrm");
+    if (node->Is(P, "grpSp")) {
+      if (auto outer = Coordinates(transform, "off", "ext")) {
+        int angle = 0;
+        base::StringToInt(transform->Attr("rot"), &angle);
+        content.rotation_origins.emplace(node, std::pair(parent.MapPoint(outer->CenterPoint()), angle / 60000.));
+      }
+    }
+    parent = GroupTransform(transform, parent);
     if (auto* fill = First(props, A, "solidFill")) {
       group = {};
       group.color = content.colors.Resolve(fill, true);
@@ -1854,8 +2589,12 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
   // Only descend the presentation and drawing vocabularies. In particular
   // inactive AlternateContent branches and vendor extension payloads stay opaque.
   if ((Namespace(node->uri) == P || Namespace(node->uri) == A) && node->Local() != "extLst")
-    for (const auto& child : node->children)
+    for (const auto& child : node->children) {
+      if (date_paragraph && child->Is(P, "txBody")) continue;
       if (!Paragraphs(model, child.get(), path, inherited, content, parent, editable, group)) return false;
+    }
+  if (date_paragraph && !Paragraphs(model, date_paragraph, path, inherited, content, parent, false, group, node))
+    return false;
   if (node->Is(P, "grpSp") && editable && !content.fixed_objects && !model.package->signed_package &&
       !model.doc->opening_viewport && GroupAllowsMovement(node) && group_parent.IsInvertible() && std::cmp_less(first_member, model.doc->slide_transforms.size())) {
     if (model.doc->slide_transforms.size() >= kMaxDocumentBlocks) return false;
@@ -1896,7 +2635,7 @@ bool RelatedRoot(Package& package, const std::string& source, std::string_view r
 }  // namespace
 
 std::shared_ptr<const OfficeDocument> Model::ReadWordDiagram(Node* ids, Node* theme_root, gfx::Size size) {
-  auto* tree = DiagramTree(*this, links, ids);
+  auto* tree = DiagramTree(*this, links, ids, gfx::SizeF(size));
   if (!tree) return {};
   auto diagram = std::make_shared<OfficeDocument>();
   diagram->sections.emplace_back();
@@ -1922,7 +2661,74 @@ std::shared_ptr<const OfficeDocument> Model::ReadWordDiagram(Node* ids, Node* th
   return diagram;
 }
 
+bool Model::WriteSlideAction(Node* root, const DocumentEdits::SlideAction& action) {
+  using Kind = DocumentEdits::SlideAction::Kind;
+  Node* list = root->First(P, "sldIdLst");
+  if (!list || !doc->can_manage_slides) return false;
+  auto slides = list->All(P, "sldId");
+  if (action.slide >= slides.size()) return false;
+  auto* source = slides[action.slide];
+  if (action.kind == Kind::kMove) {
+    if (action.destination >= slides.size()) return false;
+    if (action.slide == action.destination) return true;
+    auto* target = slides[action.destination];
+    const bool after = action.slide < action.destination;
+    // Sections refer to presentation slide IDs, independently of relationship IDs.
+    // Move the section entry beside the same neighbour when section data exists.
+    constexpr std::string_view section_ns = "http://schemas.microsoft.com/office/powerpoint/2010/main";
+    if (auto* extensions = root->First(P, "extLst")) {
+      for (auto* extension : extensions->All(P, "ext")) {
+        for (const auto& sections : extension->children) {
+          if (sections->uri != section_ns || sections->Local() != "sectionLst") continue;
+          Node* member = nullptr;
+          Node* neighbour = nullptr;
+          const auto from_id = source->Attr("id"), to_id = target->Attr("id");
+          for (const auto& section : sections->children) {
+            for (const auto& ids : section->children) {
+              if (ids->uri != section_ns || ids->Local() != "sldIdLst") continue;
+              for (const auto& id : ids->children) {
+                if (id->uri != section_ns || id->Local() != "sldId") continue;
+                if (id->Attr("id") == from_id) member = id.get();
+                if (id->Attr("id") == to_id) neighbour = id.get();
+              }
+            }
+          }
+          if (!member || !neighbour || member == neighbour) return false;
+          auto item = member->parent->Take(member);
+          neighbour->parent->Insert(std::move(item), after ? neighbour->Next() : neighbour);
+        }
+      }
+    }
+    auto item = list->Take(source);
+    list->Insert(std::move(item), after ? target->Next() : target);
+    modified.insert(package->main);
+    return true;
+  }
+  auto rel = links.find(source->Attr("id", Ns::kOfficeRel));
+  if (rel == links.end() || !rel->second.Is("slide")) return false;
+  auto* part = package->Part(rel->second.target);
+  if (!part || !part->Is(P, "sld")) return false;
+  if (action.kind == Kind::kRename) {
+    auto* common = part->First(P, "cSld");
+    std::string name;
+    if (!common || action.name.empty() ||
+        !base::UTF16ToUTF8(action.name.data(), action.name.size(), &name) ||
+        std::ranges::any_of(action.name, [](char16_t c) { return c < 32 || c == 0xfffe || c == 0xffff; }))
+      return false;
+    if (common->Attr("name") == name) return true;
+    common->SetAttr("name", name);
+  } else {
+    const bool hide = action.kind == Kind::kHide;
+    if (doc->hidden_slides.contains(action.slide) == hide) return true;
+    part->SetAttr("show", hide ? "0" : "1");
+  }
+  modified.insert(rel->second.target);
+  return true;
+}
+
 bool Model::Slides(Node* root) {
+  doc->can_manage_slides = !package->signed_package && !doc->opening_viewport;
+  const auto field_time = base::Time::Now();
   auto* size = root->First(P, "sldSz");
   doc->paper_width = Units(Attr(size, "cx"), 9525, doc->paper_width, 128, 3200);
   doc->paper_height = Units(Attr(size, "cy"), 9525, doc->paper_height, 128, 4800);
@@ -1996,6 +2802,24 @@ bool Model::Slides(Node* root) {
     first_slide = 1;
   std::map<std::string, SlideLayout> layouts;
   const auto slides = list->All(P, "sldId");
+  if (auto* shows = root->First(P, "custShowLst")) {
+    std::map<std::string, size_t> sections;
+    for (size_t i = 0; i < slides.size(); ++i) {
+      auto rel = links.find(slides[i]->Attr("id", Ns::kOfficeRel));
+      if (rel != links.end() && rel->second.Is("slide")) sections.emplace(rel->second.target, i);
+    }
+    for (auto* custom : shows->All(P, "custShow")) {
+      auto* members = custom->First(P, "sldLst");
+      if (!members) continue;
+      auto& order = doc->custom_shows[custom->Attr("id")];
+      for (auto* member : members->All(P, "sld")) {
+        auto rel = links.find(member->Attr("id", Ns::kOfficeRel));
+        if (rel == links.end() || !rel->second.Is("slide")) continue;
+        auto it = sections.find(rel->second.target);
+        if (it != sections.end()) order.push_back(it->second);
+      }
+    }
+  }
   if (auto* range = First(show, P, "sldRg")) {
     auto& order = doc->slide_show_order.emplace();
     size_t first, last;
@@ -2004,19 +2828,8 @@ bool Model::Slides(Node* root) {
       for (size_t n = first - 1; n < std::min(last, slides.size()); ++n) order.push_back(n);
   } else if (auto* selected = First(show, P, "custShow")) {
     auto& order = doc->slide_show_order.emplace();
-    auto* shows = root->First(P, "custShowLst");
-    if (shows) for (auto* custom : shows->All(P, "custShow")) {
-      if (custom->Attr("id") != selected->Attr("id")) continue;
-      auto* members = custom->First(P, "sldLst");
-      if (!members) break;
-      std::map<std::string, size_t> sections;
-      for (size_t i = 0; i < slides.size(); ++i) sections.emplace(slides[i]->Attr("id", Ns::kOfficeRel), i);
-      for (auto* member : members->All(P, "sld")) {
-        auto it = sections.find(member->Attr("id", Ns::kOfficeRel));
-        if (it != sections.end()) order.push_back(it->second);
-      }
-      break;
-    }
+    auto it = doc->custom_shows.find(selected->Attr("id"));
+    if (it != doc->custom_shows.end()) order = it->second;
   }
   auto& preview = doc->opening_viewport;
   if (preview && !preview->section) {
@@ -2044,7 +2857,10 @@ bool Model::Slides(Node* root) {
     }
     Node* part = package->Part(path);
     if (!part || !part->Is(P, "sld")) return false;
-    auto* tree = First(part->First(P, "cSld"), P, "spTree");
+    auto* common_slide = part->First(P, "cSld");
+    const auto name = Attr(common_slide, "name");
+    if (!name.empty()) doc->slide_names.emplace(section, base::UTF8ToUTF16(name));
+    auto* tree = First(common_slide, P, "spTree");
     if (!tree) return false;
     Node* layout = nullptr;
     std::string layout_path;
@@ -2089,6 +2905,9 @@ bool Model::Slides(Node* root) {
           style.color_scheme = First(theme, A, "clrScheme");
         }
       }
+      auto* hf = layout->First(P, "hf");
+      if (!hf) hf = First(master, P, "hf");
+      style.date_placeholder_enabled = Attr(hf, "dt").empty() || Flag(hf, "dt");
       style.background = First(First(layout, P, "cSld"), P, "bg");
       if (!style.background) {
         style.background = First(First(master, P, "cSld"), P, "bg");
@@ -2097,9 +2916,11 @@ bool Model::Slides(Node* root) {
       Placeholders(layout, false, master_bounds, style.bounds, style.placeholders);
     }
     if (!part->Attr("show").empty() && !Flag(part, "show")) doc->hidden_slides.insert(section);
+    const size_t block_start = doc->blocks.size();
     SlideContent content;
     content.kinsoku_language = Attr(kinsoku, "lang");
     content.kinsoku = custom_breaks;
+    content.field_time = field_time;
     content.slide_number = first_slide + static_cast<int64_t>(doc->sections.size()) - 1;
     const auto& style = entry->second;
     content.colors.scheme = style.color_scheme;
@@ -2147,6 +2968,7 @@ bool Model::Slides(Node* root) {
       fixed.kinsoku = content.kinsoku;
       fixed.kinsoku_language = content.kinsoku_language;
       fixed.slide_number = content.slide_number;
+      fixed.field_time = field_time;
       fixed.colors = content.colors;
       return package->ReadLinks(owner, fixed.links) && Paragraphs(*this, fixed_tree, owner, style, fixed, {}, false);
     };
@@ -2188,7 +3010,7 @@ bool Model::Slides(Node* root) {
             if (auto resolve = SlideSites(geometry->second)) doc->slide_sites.emplace(id, std::move(resolve));
         }
         if (start != connector.shape || end != connector.shape)
-          doc->slide_connections.emplace(connector.shape, OfficeDocument::SlideConnection{start, end, connector.first, connector.last, connector.start_site, connector.end_site});
+          doc->slide_connections.emplace(connector.shape, OfficeDocument::SlideConnection{start, end, connector.first, connector.last, connector.start_site, connector.end_site, connector.parent});
       }
     }
     auto* transition = part->First(P, "transition");
@@ -2203,7 +3025,15 @@ bool Model::Slides(Node* root) {
       doc->slides_without_click_advance.insert(section);
     if (base::StringToUint(Attr(transition, "advTm"), &advance))
       doc->slide_advance_ms.emplace(section, advance);
-    if (auto* fade = First(transition, P, "fade")) {
+    auto* visual = First(transition, P, "fade");
+    if (!visual) visual = First(transition, P, "push");
+    if (!visual) visual = First(transition, P, "wipe");
+    if (!visual) visual = First(transition, P, "split");
+    if (!visual) {
+      auto* cut = First(transition, P, "cut");
+      if (cut && Flag(cut, "thruBlk")) visual = cut;
+    }
+    if (visual) {
       auto speed = transition->Attr("spd");
       int duration = speed == "slow" ? 1000 : speed == "med" ? 750 : 500;
       for (const auto& attr : transition->attrs) {
@@ -2211,13 +3041,29 @@ bool Model::Slides(Node* root) {
         int ms;
         if (base::StringToInt(attr.value, &ms) && ms >= 0) duration = ms;
       }
-      const auto black = fade->Attr("thruBlk");
-      if (duration) doc->slide_fades.emplace(section, OfficeDocument::SlideFade{duration, black == "true" || black == "1"});
+      if (duration) {
+        auto& effect = doc->slide_transitions[section];
+        effect.duration_ms = duration;
+        if (visual->Is(P, "cut")) effect.kind = OfficeDocument::SlideTransition::kCut;
+        effect.through_black = visual->Is(P, "fade") && Flag(visual, "thruBlk");
+        if (visual->Is(P, "split")) {
+          effect.kind = OfficeDocument::SlideTransition::kSplit;
+          effect.split_vertical = visual->Attr("orient") == "vert";
+          effect.split_out = visual->Attr("dir") != "in";
+        }
+        if (visual->Is(P, "push")) effect.kind = OfficeDocument::SlideTransition::kPush;
+        if (visual->Is(P, "wipe")) effect.kind = OfficeDocument::SlideTransition::kWipe;
+        const auto dir = visual->Attr("dir");
+        if (dir == "r") effect.direction = {1, 0};
+        else if (dir == "u") effect.direction = {0, -1};
+        else if (dir == "d") effect.direction = {0, 1};
+      }
     }
     if (auto* timing = part->First(P, "timing")) {
       OfficeDocument::SlideBuild build;
-      ReadSlideBuild(timing, content, build);
-      if (!build.entrances.empty()) doc->slide_builds.emplace(section, std::move(build));
+      ReadSlideBuild(timing, content, {doc->paper_width, doc->paper_height}, build,
+                     base::span(doc->blocks).subspan(block_start), block_start);
+      if (!build.animations.empty()) doc->slide_builds.emplace(section, std::move(build));
     }
   }
   doc->NumberSlideParagraphs();
@@ -2265,6 +3111,30 @@ bool Model::WriteSlideConnections(const std::map<int, gfx::Vector2d>& offsets) {
     transform->SetAttr("flipV", first.y() > last.y() ? "1" : "0");
     modified.insert(binding->second.properties.part);
   }
+  return true;
+}
+
+bool Model::WriteConnectorBend(int shape, int adjustment) {
+  auto it = bend_bindings.find(shape);
+  if (it == bend_bindings.end()) return false;
+  auto* preset = it->second.container.get();
+  auto* guides = preset->First(A, "avLst");
+  if (!guides) guides = preset->Add("avLst");
+  std::string name = "adj1";
+  if (preset->Is(A, "custGeom")) {
+    auto* handle = First(First(preset, A, "ahLst"), A, "ahXY");
+    name = Attr(handle, "gdRefX");
+    if (name.empty()) name = Attr(handle, "gdRefY");
+  }
+  Node* bend = nullptr;
+  for (auto* guide : guides->All(A, "gd")) if (guide->Attr("name") == name) bend = guide;
+  if (!bend) {
+    if (preset->Is(A, "custGeom")) return false;
+    bend = guides->Add("gd");
+    bend->SetAttr("name", "adj1");
+  }
+  bend->SetAttr("fmla", "val " + base::NumberToString(adjustment));
+  modified.insert(it->second.part);
   return true;
 }
 

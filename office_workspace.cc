@@ -23,10 +23,10 @@
 #include "ui/base/menu_source_utils.h"
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/events/event.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
 #include "ui/gfx/text_utils.h"
 #include "ui/strings/grit/ui_strings.h"
 #include "ui/views/accessibility/view_accessibility.h"
-#include "ui/views/background.h"
 #include "ui/views/border.h"
 #include "ui/views/controls/button/image_button.h"
 #include "ui/views/controls/button/image_button_factory.h"
@@ -73,7 +73,7 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
     auto* menubar = content->AddChildView(std::make_unique<views::View>());
     menubar->SetLayoutManager(std::make_unique<views::BoxLayout>(
         views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(0, 7), 1));
-    menubar->SetBackground(views::CreateSolidBackground(ui::kColorSysSurface2));
+    SetOfficeToolbarBackground(menubar);
     menubar->GetViewAccessibility().SetRole(ax::mojom::Role::kMenuBar);
     AddMenu(menubar, IDS_CROFFICE_FILE, file_menu_);
     AddMenu(menubar, IDS_CROFFICE_EDIT, edit_menu_);
@@ -88,6 +88,8 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
     }
     edit_menu_.AddSeparator(ui::NORMAL_SEPARATOR);
     edit_menu_.AddCheckItemWithStringId(IDS_CROFFICE_FILL_FORMS, IDS_CROFFICE_FILL_FORMS);
+    for (int id : {IDS_CROFFICE_ACCEPT_ONE, IDS_CROFFICE_REJECT_ONE, IDS_CROFFICE_CHART_DATA})
+      edit_menu_.AddItemWithStringId(id, id);
     edit_menu_.AddItemWithStringId(IDS_CROFFICE_ACCEPT_FORMATTING, IDS_CROFFICE_ACCEPT_FORMATTING);
     edit_menu_.AddItemWithStringId(IDS_CROFFICE_REJECT_FORMATTING, IDS_CROFFICE_REJECT_FORMATTING);
     for (int id : {IDS_CROFFICE_ACCEPT_PARAGRAPH_FORMAT, IDS_CROFFICE_REJECT_PARAGRAPH_FORMAT,
@@ -96,7 +98,11 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
       edit_menu_.AddItemWithStringId(id, id);
     edit_menu_.AddItemWithStringId(IDS_CROFFICE_UPDATE_TOC_PAGES, IDS_CROFFICE_UPDATE_TOC_PAGES);
     edit_menu_.AddItemWithStringId(IDS_CROFFICE_UPDATE_TOC, IDS_CROFFICE_UPDATE_TOC);
-    edit_menu_.AddItemWithStringId(IDS_CROFFICE_RECALCULATE, IDS_CROFFICE_RECALCULATE);
+    for (int id : {IDS_CROFFICE_RECALCULATE, IDS_CROFFICE_REAPPLY_SORT, IDS_CROFFICE_REFRESH_PIVOT, IDS_CROFFICE_REFRESH_PIVOTS,
+                   IDS_CROFFICE_UPDATE_INDEX})
+      edit_menu_.AddItemWithStringId(id, id);
+    for (int id : {IDS_CROFFICE_ORIGINAL_PREVIEW, IDS_CROFFICE_MARKUP_PREVIEW})
+      view_menu_.AddItemWithStringId(id, id);
     for (int id : {IDS_CROFFICE_TOOLBARS, IDS_CROFFICE_NAVIGATION, IDS_CROFFICE_SHOW_CROP_MARKS, IDS_CROFFICE_FIT_WIDTH})
       view_menu_.AddCheckItemWithStringId(id, id);
     view_menu_.AddItemWithStringId(IDS_CROFFICE_ACTUAL_SIZE, IDS_CROFFICE_ACTUAL_SIZE);
@@ -108,23 +114,14 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
     toolbar_ = content->AddChildView(std::make_unique<views::View>());
     toolbar_->SetLayoutManager(std::make_unique<views::BoxLayout>(
         views::BoxLayout::Orientation::kHorizontal, gfx::Insets::VH(2, 8), 2));
-    toolbar_->SetBackground(views::CreateSolidBackground(ui::kColorSysSurface));
+    SetOfficeToolbarBackground(toolbar_);
     toolbar_->GetViewAccessibility().SetRole(ax::mojom::Role::kToolbar);
     Tool(IDS_CROFFICE_NEW);
     Tool(IDS_CROFFICE_OPEN);
     Tool(IDS_CROFFICE_SAVE);
     save_menu_.AddItemWithStringId(IDS_CROFFICE_SAVE, IDS_CROFFICE_SAVE);
     save_menu_.AddItemWithStringId(IDS_CROFFICE_SAVE_AS, IDS_CROFFICE_SAVE_AS);
-    auto* save_options = toolbar_->AddChildView(std::make_unique<views::MenuButton>(
-        base::BindRepeating(&OfficeWindow::ShowMenu, weak_.GetWeakPtr(), IDS_CROFFICE_SAVE_AS, base::Unretained(&save_menu_))));
-    save_options->SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel::FromVectorIcon(
-        vector_icons::kCaretDownOldIcon, ui::kColorIcon, 12));
-    save_options->SetPreferredSize(gfx::Size(16, kToolbarButtonSize));
-    save_options->SetRequestFocusOnPress(false);
-    const auto save_as = l10n_util::GetStringUTF16(IDS_CROFFICE_SAVE_AS);
-    save_options->GetViewAccessibility().SetName(save_as);
-    save_options->SetTooltipText(save_as);
-    menu_buttons_[IDS_CROFFICE_SAVE_AS] = save_options;
+    ToolMenu(IDS_CROFFICE_SAVE_AS, save_menu_);
     AddToolbarDivider(toolbar_);
     Tool(IDS_APP_CUT);
     Tool(IDS_APP_COPY);
@@ -134,6 +131,10 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
     Tool(IDS_CROFFICE_REDO);
     table_divider_ = AddToolbarDivider(toolbar_);
     Tool(IDS_CROFFICE_INSERT_TABLE);
+    Tool(IDS_CROFFICE_PAGE_SETUP);
+    Tool(IDS_CROFFICE_PLAY_FROM_SLIDE);
+    slide_menu_.AddItemWithStringId(IDS_CROFFICE_SLIDE_SHOW, IDS_CROFFICE_FROM_BEGINNING);
+    ToolMenu(IDS_CROFFICE_SLIDE_SHOW, slide_menu_);
     deck_ = content->AddChildView(std::make_unique<views::View>());
     deck_->SetUseDefaultFillLayout(true);
     layout->SetFlexForView(deck_, 1);
@@ -203,7 +204,12 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
       auto title = editor->TabTitle();
       if (title != u"crOffice") title += u" — crOffice";
       if (GetWindowTitle() != title) SetTitle(title);
-      table_divider_->SetVisible(editor->IsWordDocument());
+      table_divider_->SetVisible(editor->IsWordDocument() || editor->IsSlideDocument());
+      tools_.at(IDS_CROFFICE_PAGE_SETUP)->SetVisible(editor->IsWordDocument());
+      tools_.at(IDS_CROFFICE_PLAY_FROM_SLIDE)->SetVisible(editor->IsSlideDocument());
+      auto* slide_menu = menu_buttons_.at(IDS_CROFFICE_SLIDE_SHOW).get();
+      slide_menu->SetVisible(editor->IsSlideDocument());
+      slide_menu->SetEnabled(IsCommandIdEnabled(IDS_CROFFICE_SLIDE_SHOW));
       tools_.at(IDS_CROFFICE_INSERT_TABLE)->SetVisible(editor->IsWordDocument());
       for (const auto& [id, tool] : tools_) tool->SetEnabled(IsCommandIdEnabled(id));
       menu_buttons_.at(IDS_CROFFICE_SAVE_AS)->SetEnabled(IsCommandIdEnabled(IDS_CROFFICE_SAVE_AS));
@@ -277,6 +283,10 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
 
   std::unique_ptr<views::FrameView> CreateFrameView(views::Widget* widget) override {
     return CreateOfficeFrame(widget, this, refresh_frame_);
+  }
+  void ToolMenu(int id, ui::SimpleMenuModel& model) {
+    menu_buttons_[id] = AddToolbarMenuArrow(toolbar_, id, base::BindRepeating(
+        &OfficeWindow::ShowMenu, weak_.GetWeakPtr(), id, base::Unretained(&model)));
   }
   void Tool(int id) {
     auto* button = AddOfficeAction(toolbar_, id,
@@ -356,6 +366,7 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
         base::BindRepeating(&OfficeWindow::ShowMenu, weak_.GetWeakPtr(), id, base::Unretained(&model)),
         l10n_util::GetStringUTF16(id)));
     button->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(4, 8)));
+    ConfigureOfficeToolbarButton(button, /*circular=*/false);
     menu_buttons_[id] = button;
   }
   void ShowMenu(int id, ui::SimpleMenuModel* model, const ui::Event& event) {
@@ -371,7 +382,7 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
   raw_ptr<views::View> table_divider_, toolbar_, deck_ = nullptr;
   std::map<int, raw_ptr<views::MenuButton>> menu_buttons_;
   std::map<int, raw_ptr<views::ImageButton>> tools_;
-  ui::SimpleMenuModel file_menu_{this}, edit_menu_{this}, view_menu_{this}, save_menu_{this};
+  ui::SimpleMenuModel file_menu_{this}, edit_menu_{this}, view_menu_{this}, save_menu_{this}, slide_menu_{this};
   std::unique_ptr<views::MenuRunner> runner_;
   size_t active_ = 0;
   bool tools_visible_ = true;
@@ -405,7 +416,9 @@ void RunOfficeWindow() {
                                    views::Widget::InitParams::TYPE_WINDOW);
   params.delegate = &delegate;
   params.remove_standard_frame = true;
-  params.opacity = views::Widget::InitParams::WindowOpacity::kOpaque;
+  params.opacity = views::Widget::InitParams::WindowOpacity::kTranslucent;
+  params.rounded_corners = gfx::RoundedCornersF(kOfficeWindowCornerRadius, kOfficeWindowCornerRadius, 0, 0);
+  params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
   params.name = "crOffice";
   params.wm_class_name = "crOffice";
   params.wm_class_class = "crOffice";

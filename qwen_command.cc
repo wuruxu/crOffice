@@ -14,6 +14,7 @@
 #include "base/process/launch.h"
 #include "base/task/single_thread_task_runner.h"
 #include "crOffice/qwen_edit_check.h"
+#include "crOffice/qwen_page_setup.h"
 #include "crOffice/qwen_service.h"
 #include "crOffice/qwen_service.mojom.h"
 #include "mojo/public/cpp/bindings/remote.h"
@@ -32,17 +33,26 @@
 namespace croffice {
 namespace {
 
+bool ValidLiteral(std::string_view text) {
+  return text.size() <= 4096 &&
+         std::ranges::none_of(text, [](unsigned char c) { return c < 0x20; }) &&
+         !text.contains("\xEF\xBF\xBE") && !text.contains("\xEF\xBF\xBF");
+}
+
 bool ValidLiteral(const std::string* text) {
-  return text && text->size() <= 4096 &&
-         std::ranges::none_of(*text, [](unsigned char c) { return c < 0x20; }) &&
-         text->find("\xEF\xBF\xBE") == std::string::npos &&
-         text->find("\xEF\xBF\xBF") == std::string::npos;
+  return text && ValidLiteral(*text);
 }
 
 QwenResult ParseEdit(bool worksheet, std::string_view instruction, const base::DictValue& envelope) {
+  const auto invalid = base::unexpected(IDS_CROFFICE_AI_UNSUPPORTED);
+  if (!worksheet) {
+    if (auto verified = ReadQwenPageSetup(instruction)) {
+      if (*verified != envelope) return invalid;
+      return QwenPageEdit{std::move(*verified->FindDict("fields")), *verified->FindBool("entireDocument")};
+    }
+  }
   const auto area = worksheet ? std::nullopt : FindQwenArea(instruction);
   const auto* payload = &envelope;
-  const auto invalid = base::unexpected(IDS_CROFFICE_AI_UNSUPPORTED);
   if (area) {
     const auto* part = envelope.FindString("target");
     payload = envelope.FindDict("edit");
@@ -115,24 +125,29 @@ QwenResult ParseEdit(bool worksheet, std::string_view instruction, const base::D
 
   if (*op == "append" && edit.size() == 3) {
     const auto* text = edit.FindString("text");
-    if (!ValidLiteral(text) || text->empty() ||
-        !MatchesQwenWordInstruction(instruction, {.operation = *op, .scope = *scope_name, .text = *text}))
-      return invalid;
+    if (!ValidLiteral(text) || text->empty()) return invalid;
     return QwenWordEdit{scope, {}, base::UTF8ToUTF16(*text), true};
   }
   const auto* match = edit.FindString("match");
-  if (!ValidLiteral(match)) return invalid;
   if (*op == "replace" && edit.size() == 4) {
     const auto* text = edit.FindString("text");
-    if (!ValidLiteral(text) || !MatchesQwenWordInstruction(instruction, {
-            .operation = *op, .scope = *scope_name, .match = *match, .text = *text})) return invalid;
+    if (!ValidLiteral(match) || !ValidLiteral(text)) return invalid;
     return QwenWordEdit{scope, base::UTF8ToUTF16(*match), base::UTF8ToUTF16(*text)};
   }
   const auto* style = edit.FindString("style");
   const auto enabled = edit.FindBool("enabled");
   if (*op != "format" || edit.size() != 5 || !style || !enabled) return invalid;
-  if (!MatchesQwenWordInstruction(instruction, {.operation = *op, .scope = *scope_name, .match = *match,
-                                                .style = *style, .enabled = *enabled})) return invalid;
+  std::string_view target;
+  if (match) {
+    if (match->empty() || !ValidLiteral(match)) return invalid;
+    target = *match;
+  } else {
+    const auto* style_text = edit.FindString("styleText");
+    if (!ValidLiteral(style_text) || style_text->empty()) return invalid;
+    const auto resolved = QwenFormatTarget(instruction, *style_text);
+    if (!resolved || !ValidLiteral(*resolved)) return invalid;
+    target = *resolved;
+  }
   CharacterFormat format;
   if (*style == "bold") format.bold = *enabled;
   else if (*style == "italic") format.italic = *enabled;
@@ -140,7 +155,7 @@ QwenResult ParseEdit(bool worksheet, std::string_view instruction, const base::D
   else if (*style == "underline") format.underline = *enabled ? Run::Underline::kSingle : Run::Underline::kNone;
   else if (*style == "yellowHighlight") format.highlight.emplace(*enabled ? std::optional<uint32_t>(0xffff00) : std::nullopt);
   else return invalid;
-  return QwenWordEdit{scope, base::UTF8ToUTF16(*match), format};
+  return QwenWordEdit{scope, base::UTF8ToUTF16(target), format};
 }
 
 class QwenConnection {
@@ -227,6 +242,41 @@ class QwenConnection {
   std::map<uint64_t, QwenCallback> callbacks_;
 };
 }  // namespace
+
+bool QwenPageEdit::NeedsUnit() const {
+  for (const auto [key, field] : fields) {
+    if (field.is_dict() && field.GetDict().FindString("unit")->empty()) return true;
+  }
+  return false;
+}
+
+std::optional<PageSetup> QwenPageEdit::Resolve(std::string_view missing_unit) const {
+  PageSetup setup;
+  setup.entire_document = entire_document;
+  if (const auto* paper = fields.FindString("paper"))
+    setup.paper = *paper == "A4" ? PageSetup::Paper::kA4 : PageSetup::Paper::kLetter;
+  setup.landscape = fields.FindBool("landscape");
+  for (const auto& [name, member] : {
+           std::pair{"left", &PageSetup::left}, {"right", &PageSetup::right},
+           {"top", &PageSetup::top}, {"bottom", &PageSetup::bottom},
+           {"header", &PageSetup::header}, {"footer", &PageSetup::footer}}) {
+    const auto* field = fields.FindDict(name);
+    if (!field) continue;
+    std::string_view unit = *field->FindString("unit");
+    if (unit.empty()) unit = missing_unit;
+    double scale;
+    if (unit == "pt") scale = 20;
+    else if (unit == "cm") scale = 1440 / 2.54;
+    else if (unit == "mm") scale = 1440 / 25.4;
+    else if (unit == "in") scale = 1440;
+    else return {};
+    const double twips = *field->FindDouble("value") * scale;
+    const bool signed_margin = member == &PageSetup::top || member == &PageSetup::bottom;
+    if (!std::isfinite(twips) || twips > 31680 || twips < (signed_margin ? -31680 : 0)) return {};
+    setup.*member = static_cast<int>(std::round(twips));
+  }
+  return setup;
+}
 
 void WarmUpQwenCommand(bool sheet) { QwenConnection::Get().WarmUp(sheet); }
 

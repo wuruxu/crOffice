@@ -24,15 +24,17 @@ namespace croffice {
 
 SheetToolbar::SheetToolbar(base::RepeatingCallback<void(std::u16string_view)> edit,
                            base::RepeatingCallback<void(bool)> finish, base::RepeatingClosure recalculate,
+                           base::RepeatingCallback<void(std::string_view)> aggregate,
                            base::RepeatingCallback<void(SheetTrack, double)> resize, base::RepeatingCallback<void(CellFormatCommand, const CharacterFormat&)> format)
-    : edit_(std::move(edit)), finish_(std::move(finish)), resize_(std::move(resize)), format_(std::move(format)) {
+    : edit_(std::move(edit)), finish_(std::move(finish)), resize_(std::move(resize)), format_(std::move(format)),
+      aggregate_(std::move(aggregate)) {
   SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical, gfx::Insets(), 2));
   auto* strip = AddChildView(std::make_unique<views::ScrollView>(views::ScrollView::ScrollWithLayers::kEnabled));
   strip->SetHorizontalScrollBarMode(views::ScrollView::ScrollBarMode::kHiddenButEnabled);
   strip->SetTreatAllScrollEventsAsHorizontal(true);
   strip->SetUseContentsPreferredSize(true);
   strip->ClipHeightTo(28, 28);
-  strip->SetBackgroundColor(ui::kColorSysSurface);
+  strip->SetBackgroundColor(std::nullopt);
   auto* formatting = strip->SetContents(std::make_unique<views::View>());
   formatting->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal, gfx::Insets(), 1));
   using C = CellFormatCommand;
@@ -65,11 +67,18 @@ SheetToolbar::SheetToolbar(base::RepeatingCallback<void(std::u16string_view)> ed
   add(C::kBottom, IDS_CROFFICE_ALIGN_BOTTOM);
   add(C::kWrap, IDS_CROFFICE_WRAP_TEXT);
   AddToolbarDivider(formatting);
+  auto number_action = [&](C command, int label) {
+    return AddOfficeAction(formatting, label, base::BindRepeating(format_, command, CharacterFormat{}));
+  };
+  currency_ = number_action(C::kCurrency, IDS_CROFFICE_CURRENCY);
   add(C::kPercent, IDS_CROFFICE_PERCENT_FORMAT);
   add(C::kDecimal, IDS_CROFFICE_DECIMAL_FORMAT);
   add(C::kDate, IDS_CROFFICE_DATE_FORMAT);
+  increase_decimals_ = number_action(C::kIncreaseDecimals, IDS_CROFFICE_INCREASE_DECIMALS);
+  decrease_decimals_ = number_action(C::kDecreaseDecimals, IDS_CROFFICE_DECREASE_DECIMALS);
   auto menu_button = [&](int label, views::Button::PressedCallback callback) {
     auto* button = formatting->AddChildView(std::make_unique<views::MenuButton>(std::move(callback)));
+    ConfigureOfficeToolbarButton(button);
     button->SetRequestFocusOnPress(false);
     button->SetHorizontalAlignment(gfx::ALIGN_CENTER);
     button->SetBorder(views::CreateEmptyBorder(gfx::Insets()));
@@ -94,6 +103,9 @@ SheetToolbar::SheetToolbar(base::RepeatingCallback<void(std::u16string_view)> ed
   address_->SetPreferredSize(gfx::Size(76, kToolbarButtonSize));
   cancel_ = AddOfficeAction(formula, IDS_CROFFICE_CANCEL, base::BindRepeating(finish_, false));
   accept_ = AddOfficeAction(formula, IDS_CROFFICE_APPLY_INPUT, base::BindRepeating(finish_, true));
+  sum_ = AddOfficeAction(formula, IDS_CROFFICE_AUTOSUM, base::BindRepeating(aggregate_, std::string_view("SUM")));
+  aggregates_ = AddToolbarMenuArrow(formula, IDS_CROFFICE_AGGREGATES,
+      base::BindRepeating(&SheetToolbar::OpenAggregates, base::Unretained(this)));
   input_ = formula->AddChildView(std::make_unique<views::Textfield>());
   input_->SetDefaultWidthInChars(16);
   input_->set_controller(this);
@@ -111,7 +123,7 @@ bool SheetToolbar::IsFormulaAction(const views::View* view) const {
 
 void SheetToolbar::Update(size_t sheet, std::optional<CellAddress> address, std::u16string_view input, bool editable,
                          bool recalculate, std::optional<SheetTrack> row, std::optional<SheetTrack> column,
-                         const CellStyle* style, bool editing, std::string_view normal_font, double normal_points) {
+                         const CellStyle* style, std::string_view decimal_format, bool editing, std::string_view normal_font, double normal_points) {
   address_->SetText(address ? base::ASCIIToUTF16(address->Name()) : std::u16string());
   const auto location = address ? std::optional(std::pair(sheet, *address)) : std::nullopt;
   if (!input_->IsIMEComposing() && (location_ != location || input_->GetText() != input)) {
@@ -120,6 +132,8 @@ void SheetToolbar::Update(size_t sheet, std::optional<CellAddress> address, std:
   }
   location_ = location;
   input_->SetReadOnly(!editable);
+  sum_->SetEnabled(editable && !editing);
+  aggregates_->SetEnabled(editable && !editing);
   recalculate_->SetEnabled(recalculate);
   accept_->SetEnabled(editable && editing);
   cancel_->SetEnabled(editable && editing);
@@ -135,12 +149,12 @@ void SheetToolbar::Update(size_t sheet, std::optional<CellAddress> address, std:
     auto* button = formats_.at(command).get();
     button->SetEnabled(style != nullptr);
     if (checked != (button->background() != nullptr))
-      button->SetBackground(checked ? views::CreateRoundedRectBackground(ui::kColorSysSecondaryContainer, 3) : nullptr);
+      button->SetBackground(checked ? views::CreatePillBackground(ui::kColorSysSecondaryContainer) : nullptr);
     button->GetViewAccessibility().SetCheckedState(checked ? ax::mojom::CheckedState::kTrue : ax::mojom::CheckedState::kFalse);
   };
   update(C::kBold, style && style->appearance.bold.value_or(false));
   update(C::kItalic, style && style->appearance.italic.value_or(false));
-  update(C::kUnderline, style && style->underline);
+  update(C::kUnderline, style && style->underline != SheetUnderline::kNone);
   update(C::kLeft, style && style->horizontal == "left");
   update(C::kCenter, style && style->horizontal == "center");
   update(C::kRight, style && style->horizontal == "right");
@@ -148,7 +162,10 @@ void SheetToolbar::Update(size_t sheet, std::optional<CellAddress> address, std:
   update(C::kMiddle, style && style->vertical == "center");
   update(C::kBottom, style && (style->vertical.empty() || style->vertical == "bottom"));
   update(C::kWrap, style && style->wrap_text);
-  update(C::kPercent, number_format_ == 9);
+  currency_->SetEnabled(style != nullptr);
+  increase_decimals_->SetEnabled(OfficeDocument::AdjustDecimalPlaces(decimal_format, true).has_value());
+  decrease_decimals_->SetEnabled(OfficeDocument::AdjustDecimalPlaces(decimal_format, false).has_value());
+  update(C::kPercent, number_format_ == 9 || number_format_ == 10 || decimal_format.ends_with('%'));
   update(C::kDecimal, number_format_ == 2);
   update(C::kDate, number_format_ == 14);
   row_ = row;
@@ -186,6 +203,20 @@ void SheetToolbar::OpenSizes(bool rows, const ui::Event& event) {
 
 namespace {
 constexpr int kFormatMenuBase = 100;
+constexpr int kAggregateMenuBase = 200;
+constexpr std::array<std::string_view, 5> kAggregates = {"SUM", "AVERAGE", "COUNT", "MIN", "MAX"};
+}
+
+void SheetToolbar::OpenAggregates(const ui::Event& event) {
+  if (runner_ && runner_->IsRunning()) return;
+  runner_.reset();
+  sizes_.Clear();
+  menu_track_.reset();
+  for (size_t i = 0; i < kAggregates.size(); ++i)
+    sizes_.AddItem(kAggregateMenuBase + i, base::ASCIIToUTF16(kAggregates[i]));
+  runner_ = std::make_unique<views::MenuRunner>(&sizes_, views::MenuRunner::COMBOBOX);
+  runner_->RunMenuAt(GetWidget(), aggregates_->button_controller(), aggregates_->GetBoundsInScreen(),
+                     views::MenuAnchorPosition::kTopLeft, ui::GetMenuSourceTypeForEvent(event));
 }
 
 void SheetToolbar::OpenFormats(const ui::Event& event) {
@@ -207,7 +238,9 @@ bool SheetToolbar::IsCommandIdChecked(int id) const {
 }
 
 void SheetToolbar::ExecuteCommand(int id, int) {
-  if (id >= kFormatMenuBase && number_format_) {
+  if (id >= kAggregateMenuBase && static_cast<size_t>(id - kAggregateMenuBase) < kAggregates.size()) {
+    if (aggregates_->GetEnabled()) aggregate_.Run(kAggregates[id - kAggregateMenuBase]);
+  } else if (id >= kFormatMenuBase && number_format_) {
     switch (id - kFormatMenuBase) {
       case 0: format_.Run(CellFormatCommand::kGeneral, {}); break;
       case 2: format_.Run(CellFormatCommand::kDecimal, {}); break;

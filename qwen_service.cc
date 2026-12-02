@@ -7,6 +7,7 @@
 #include "base/command_line.h"
 #include "base/feature_list.h"
 #include "base/functional/bind.h"
+#include "base/json/json_writer.h"
 #include "base/memory/weak_ptr.h"
 #include "base/memory_coordinator/dummy_memory_consumer_registry.h"
 #include "base/memory_coordinator/memory_consumer_registry.h"
@@ -17,6 +18,7 @@
 #include "base/threading/sequence_bound.h"
 #include "base/threading/thread.h"
 #include "crOffice/qwen_inference.h"
+#include "crOffice/qwen_page_setup.h"
 #include "mojo/core/embedder/embedder.h"
 #include "mojo/core/embedder/scoped_ipc_support.h"
 #include "mojo/public/cpp/bindings/receiver.h"
@@ -44,6 +46,14 @@ class QwenServiceImpl : public mojom::QwenService {
     if (!id || instruction.empty() || instruction.size() > 8192 || pending_.size() >= 8 || pending_.contains(id)) {
       std::move(reply).Run(mojom::InferenceStatus::kFailed, {});
       return;
+    }
+    if (kind == mojom::DocumentKind::kWord) {
+      if (auto setup = ReadQwenPageSetup(instruction)) {
+        auto json = base::WriteJson(*setup);
+        std::move(reply).Run(json ? mojom::InferenceStatus::kOk : mojom::InferenceStatus::kFailed,
+                             json.value_or(""));
+        return;
+      }
     }
     auto cancel = std::make_shared<std::atomic_bool>(false);
     pending_.emplace(id, cancel);

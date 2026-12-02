@@ -44,6 +44,11 @@ void PictureLoader::Request(const std::string& part, gfx::Size size, bool svg, R
   }
 }
 
+base::SequenceBound<GifPlayback> PictureLoader::OpenGif(const std::string& part) const {
+  return base::SequenceBound<GifPlayback>(
+      base::ThreadPool::CreateSequencedTaskRunner({base::TaskPriority::USER_VISIBLE}), snapshot_, part);
+}
+
 void PictureLoader::ClearPrefetch() {
   for (const auto& key : prefetch_) {
     auto it = entries_.find(key);

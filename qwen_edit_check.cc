@@ -1,6 +1,7 @@
 #include "crOffice/qwen_edit_check.h"
 
 #include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <optional>
 #include <string>
@@ -47,6 +48,37 @@ struct Instruction {
   std::vector<std::string_view> literals;
 };
 
+struct QuotedLiteral {
+  size_t consumed;
+  std::string_view text;
+};
+
+// A zero length signals an opening delimiter without a closing delimiter.
+std::optional<QuotedLiteral> QuoteAt(std::string_view input, bool after_word) {
+  constexpr std::array<std::string_view, 3> single = {"'", "‘", "’"};
+  constexpr std::array<std::string_view, 3> dual = {"\"", "“", "”"};
+  struct Pair {
+    std::string_view open;
+    std::array<std::string_view, 3> closers;
+  };
+  constexpr Pair pairs[] = {{"'", single}, {"‘", single}, {"’", single},
+                            {"\"", dual}, {"“", dual}, {"”", dual}, {"「", {"」"}}, {"『", {"』"}}};
+  for (const auto& [open, closers] : pairs) {
+    if (!input.starts_with(open) || (after_word && (open == "'" || open == "’"))) continue;
+    for (size_t pos = open.size(); pos < input.size(); ++pos) {
+      for (auto close : closers) {
+        if (close.empty() || !input.substr(pos).starts_with(close)) continue;
+        const size_t end = pos + close.size();
+        if ((close == "'" || close == "’") && pos > open.size() && end < input.size() &&
+            IsWordByte(input[pos - 1]) && IsWordByte(input[end])) continue;
+        return QuotedLiteral{end, input.substr(open.size(), pos - open.size())};
+      }
+    }
+    return QuotedLiteral{};
+  }
+  return std::nullopt;
+}
+
 // Recognize a preservation clause only if its entire subject is the rest of the
 // content. A clause containing another target or verb must still be checked.
 bool PreservesRemainder(std::string_view clause) {
@@ -86,30 +118,16 @@ std::optional<Instruction> ReadInstruction(std::string_view input) {
     }
     clause.clear();
   };
-  constexpr std::pair<std::string_view, std::string_view> quotes[] = {
-      {"“","”"}, {"‘","’"}, {"「","」"}, {"『","』"}, {"\"","\""}, {"'","'"}};
   while (!input.empty()) {
-    bool consumed = false;
-    for (const auto& [open, close] : quotes) {
-      if (!input.starts_with(open)) continue;
-      // An apostrophe in an English contraction or possessive is part of a word.
-      if (open == "'" && !clause.empty() && IsWordByte(clause.back())) break;
-      input.remove_prefix(open.size());
-      auto closing = close;
-      if (input.find(close) == input.npos && open == "‘") closing = "'";
-      if (input.find(close) == input.npos && open == "“") closing = "\"";
-      size_t end = input.find(closing);
-      while ((closing == "'" || closing == "’") && end != input.npos && end && end + closing.size() < input.size() &&
-             IsWordByte(input[end - 1]) && IsWordByte(input[end + closing.size()])) end = input.find(closing, end + closing.size());
-      if (end == input.npos) return std::nullopt;
-      result.literals.push_back(input.substr(0, end));
-      input.remove_prefix(end + closing.size());
+    if (auto quote = QuoteAt(input, !clause.empty() && IsWordByte(clause.back()))) {
+      if (!quote->consumed) return std::nullopt;
+      result.literals.push_back(quote->text);
+      input.remove_prefix(quote->consumed);
       if (clause.empty() || clause.back() != ' ') clause += ' ';
       clause += "# ";
-      consumed = true;
-      break;
+      continue;
     }
-    if (consumed) continue;
+    bool consumed = false;
     for (std::string_view separator : {"，", "。", "；", ",", ";", ".", "\n"}) {
       if (!input.starts_with(separator)) continue;
       if (separator == "." && !clause.empty() && clause.back() >= '0' && clause.back() <= '9' &&
@@ -143,37 +161,6 @@ std::optional<Instruction> ReadInstruction(std::string_view input) {
                    "保持原樣", "保持不變", "do not", "don't", "don’t", "never", "leave unchanged", "no changes"}))
     return std::nullopt;
   return result;
-}
-
-bool ScopeMatches(std::string_view action, std::string_view scope) {
-  if (Has(action, {"页", "頁", "全文", "全篇", "整篇", "整份", "整个文档", "整個文件", "所有段", "所有行",
-                   "上一", "下一", "前一", "后一", "後一", "上段", "下段", "上行", "下行", "首段", "首行",
-                   "本章", "本节", "整章", "本句", "当前句", "这一句", "最后一段", "最後一段", "page", "pages",
-                   "whole document", "entire document", "throughout the document", "document-wide",
-                   "header", "footer", "chapter", "sentence", "last paragraph", "last line", "every paragraph",
-                   "every line", "all paragraphs", "all lines"}))
-    return false;
-  if (Has(action, {"paragraph", "line"})) {
-    if (Has(action, {"previous", "next", "first", "second", "third", "last", "following", "preceding"}))
-      return false;
-    // Numbered English scopes can contain a determiner ("the line 12").
-    for (std::string_view unit : {"line", "paragraph"}) {
-      size_t pos = TermPosition(action, unit);
-      if (pos == action.npos) continue;
-      auto after = Trim(action.substr(pos + unit.size()));
-      if (!after.empty() && (after.front() == '#' || (after.front() >= '0' && after.front() <= '9')))
-        return false;
-    }
-  }
-  if (action.find("第") != action.npos && Has(action, {"段", "行", "章", "节", "節"})) return false;
-  bool line = Has(action, {"当前行", "本行", "这行", "这一行", "行末", "行尾", "行首", "當前行", "這行", "這一行",
-                           "current line", "this line", "the line"});
-  bool paragraph = Has(action, {"当前段", "本段", "这段", "这一段", "段末", "段尾", "段首", "當前段", "這段",
-                                "這一段", "current paragraph", "this paragraph", "the paragraph"});
-  bool selection = Has(action, {"选中", "选区", "所选", "選取", "選中", "選區", "selection", "selected"});
-  if ((line && paragraph) || ((line || paragraph) && selection)) return false;
-  if ((!line && Has(action, {"line", "lines"})) || (!paragraph && Has(action, {"paragraph", "paragraphs"}))) return false;
-  return scope == (line ? "line" : paragraph ? "paragraph" : "selection");
 }
 
 std::string LowerCell(std::string_view name) {
@@ -247,6 +234,22 @@ std::optional<AreaInstruction> ReadArea(std::string_view instruction) {
 }
 
 }  // namespace
+
+std::optional<std::string_view> QwenFormatTarget(std::string_view instruction,
+                                                 std::string_view style_text) {
+  std::string_view target;
+  for (size_t pos = 0; pos < instruction.size();) {
+    auto quote = QuoteAt(instruction.substr(pos), pos && IsWordByte(instruction[pos - 1]));
+    if (!quote) { ++pos; continue; }
+    if (!quote->consumed || quote->text.empty()) return std::nullopt;
+    pos += quote->consumed;
+    // A quoted style name is also legal, e.g. set the selection to "bold".
+    if (quote->text == style_text) continue;
+    if (!target.empty() && target != quote->text) return std::nullopt;
+    target = quote->text;
+  }
+  return target;
+}
 
 const char* QwenArea::PartName() const {
   return part == Part::kPage ? "page" : part == Part::kHeader ? "header" : "footer";
@@ -331,59 +334,6 @@ bool MatchesQwenAreaInstruction(std::string_view instruction, std::string_view o
   }
   static const LazyRE2 font = {R"(\s*(?:(?:把|将|將)?\s*@\s*(?:的)?\s*(?:字体|字體|字号|字號)?\s*(?:改成|改为|设为|设置为|改為|設為|用|使用)?\s*(?:~\s*)?(?:(?:字号|字號)?\s*%\s*(?:磅|点|點|pt)?)?|(?:set|change) (?:the )?@ (?:font|font size|size) to (?:~\s*)?(?:%\s*(?:pt|points?)?)?)\s*)"};
   return RE2::FullMatch(action, *font);
-}
-
-bool MatchesQwenWordInstruction(std::string_view instruction, const QwenWordIntent& edit) {
-  auto parsed = ReadInstruction(instruction);
-  if (!parsed || !ScopeMatches(parsed->action, edit.scope)) return false;
-  const auto& s = parsed->action;
-  const auto& literals = parsed->literals;
-  bool style_seen = false;
-  auto style_matches = [&](std::string_view name, Terms terms) {
-    if (!Has(s, terms)) return true;
-    style_seen = true;
-    return edit.operation == "format" && edit.style == name;
-  };
-  if (!style_matches("bold", {"粗体", "加粗", "粗體", "bold", "boldface", "unbold"}) ||
-      !style_matches("italic", {"斜体", "倾斜", "斜體", "italic", "italics", "italicize", "italicise"}) ||
-      !style_matches("underline", {"下划线", "下劃線", "underline", "underlined", "underlining"}) ||
-      !style_matches("strike", {"删除线", "刪除線", "strikethrough", "strikeout"}) ||
-      !style_matches("yellowHighlight", {"黄色高亮", "黄色突出", "黃底", "黄底", "高亮", "醒目提示", "highlight", "highlighting"}))
-    return false;
-  if (edit.operation == "format") {
-    if (!style_seen) return false;
-    // 删除线 is a style name; only a separate removal verb turns it off.
-    std::string verbs = s;
-    for (std::string_view name : {"删除线", "刪除線"}) {
-      for (size_t pos = verbs.find(name); pos != verbs.npos; pos = verbs.find(name, pos)) verbs.erase(pos, name.size());
-    }
-    bool off = Has(s, {"无删除线", "無刪除線"}) || Has(verbs, {"取消", "去掉", "去除", "移除", "删除", "刪除", "清除", "关闭", "撤掉", "非粗体",
-                           "非斜体", "不加粗", "不倾斜", "无下划线", "无删除线", "不使用", "不再使用", "remove",
-                           "turn off", "disable", "clear", "unbold", "not bold", "not italic", "without"});
-    if (edit.enabled == off) return false;
-  }
-  if (edit.operation == "replace" && edit.text.empty() &&
-      !Has(s, {"删除", "刪除", "删掉", "删去", "去掉", "移除", "清除", "去除", "delete", "remove", "erase"}) &&
-      !(literals.size() == 2 && literals.back().empty())) return false;
-
-  if (literals.empty()) {
-    if (edit.operation != "append" && edit.match.empty() &&
-        Has(s, {"段中的", "段落中的", "行中的", "内容中的", "选区中的", "文本中的", "文字中的",
-                "段里的", "行里的", "选区里的", "the word", "the phrase", "occurrences of"})) return false;
-    return (edit.match.empty() || instruction.find(edit.match) != instruction.npos) &&
-           (edit.text.empty() || instruction.find(edit.text) != instruction.npos);
-  }
-  if (edit.operation == "append") return literals.size() == 1 && literals.front() == edit.text;
-  if (edit.operation == "format") return literals.size() == 1 && literals.front() == edit.match;
-  if (literals.size() == 1) {
-    if (Has(s, {"替换为 #", "替换成 #", "改为 #", "换成 #", "改成 #", "with #", "by #"}))
-      return edit.text == literals.front() &&
-             (edit.match.empty() || instruction.find(edit.match) != instruction.npos);
-    return edit.match == literals.front() && (edit.text.empty() || instruction.find(edit.text) != instruction.npos);
-  }
-  if (literals.size() != 2) return false;
-  bool reverse = Has(s, {"用 # 替换", "用 # 代替", "用 # 取代", "以 # 替换", "以 # 代替", "substitute # for"});
-  return literals[reverse ? 1 : 0] == edit.match && literals[reverse ? 0 : 1] == edit.text;
 }
 
 bool MatchesQwenSheetInstruction(std::string_view instruction, std::string_view function,

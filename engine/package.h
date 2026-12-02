@@ -11,6 +11,8 @@
 #include "crOffice/engine/xml.h"
 #include "crOffice/office_document.h"
 
+class SkCodec;
+
 namespace croffice {
 class PresentationArchive;
 struct PackageData {
@@ -21,6 +23,25 @@ struct PackageData {
   std::string original;
   std::map<std::string, std::string> parts;
   std::unique_ptr<PresentationArchive> archive;
+  // Edited presentations share the original archive and store only changed parts.
+  std::shared_ptr<const PackageData> archive_source;
+  std::set<std::string> replaced_parts;
+};
+
+// Used on a worker sequence. The codec's stream borrows the retained bytes.
+class GifPlayback {
+ public:
+  struct Frame { SkBitmap bitmap; int duration_ms = 0; };
+  GifPlayback(std::shared_ptr<const PackageData> data, const std::string& path);
+  ~GifPlayback();
+  Frame Next();
+
+ private:
+  std::shared_ptr<const PackageData> data_;
+  std::string storage_;
+  std::unique_ptr<SkCodec> codec_;
+  SkBitmap prior_;
+  int frame_ = 0, count_ = 0, repetitions_ = 0;
 };
 
 struct DecodedPicture {
@@ -66,6 +87,9 @@ class Package {
   size_t xml_nodes_ = 0;
 };
 
+std::string ChartWorkbookPart(Package& package, const std::string& chart, Node* root);
+bool WriteChartWorkbook(Package& package, const DocumentEdits::ChartWorkbook& edit,
+                        std::map<std::string, std::string>& replacements);
 bool ReadModel(Package& package, OfficeDocument& document, DocumentEdits edits,
                std::map<std::string, std::string>& replacements, const WordFieldValues& fields = {});
 }  // namespace ooxml

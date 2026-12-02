@@ -2,11 +2,14 @@
 #define CROFFICE_QWEN_COMMAND_H_
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <variant>
 
 #include "base/functional/callback.h"
 #include "base/types/expected.h"
+#include "base/values.h"
 #include "crOffice/office_document.h"
 #include "crOffice/qwen_edit_check.h"
 
@@ -27,7 +30,14 @@ struct QwenAreaEdit {
   std::variant<CharacterFormat, std::u16string> change;
 };
 
-using QwenCommand = std::variant<QwenWordEdit, QwenAreaEdit, SheetCommand>;
+struct QwenPageEdit {
+  base::DictValue fields;
+  bool entire_document;
+  bool NeedsUnit() const;
+  std::optional<PageSetup> Resolve(std::string_view missing_unit) const;
+};
+
+using QwenCommand = std::variant<QwenWordEdit, QwenAreaEdit, QwenPageEdit, SheetCommand>;
 // Errors are localized crOffice message IDs. The client lives on the UI sequence.
 using QwenResult = base::expected<QwenCommand, int>;
 using QwenCallback = base::OnceCallback<void(QwenResult)>;

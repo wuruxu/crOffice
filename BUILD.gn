@@ -196,6 +196,8 @@ source_set("qwen_service") {
   sources = [
     "qwen_edit_check.cc",
     "qwen_edit_check.h",
+    "qwen_page_setup.cc",
+    "qwen_page_setup.h",
     "qwen_inference.cc",
     "qwen_inference.h",
     "qwen_service.cc",

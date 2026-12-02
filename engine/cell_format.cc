@@ -7,6 +7,9 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
+#include "third_party/icu/source/common/unicode/locid.h"
+#include "third_party/icu/source/common/unicode/unistr.h"
+#include "third_party/icu/source/common/unicode/stringoptions.h"
 #include "third_party/icu/source/common/unicode/uloc.h"
 #include "third_party/icu/source/i18n/unicode/udat.h"
 #include "third_party/icu/source/i18n/unicode/unum.h"
@@ -20,6 +23,10 @@ std::string_view Builtin(int id) {
     case 2: return "0.00";
     case 3: return "#,##0";
     case 4: return "#,##0.00";
+    case 5: return R"fmt("$"#,##0;("$"#,##0))fmt";
+    case 6: return R"fmt("$"#,##0;[Red]("$"#,##0))fmt";
+    case 7: return R"fmt("$"#,##0.00;("$"#,##0.00))fmt";
+    case 8: return R"fmt("$"#,##0.00;[Red]("$"#,##0.00))fmt";
     case 9: return "0%";
     case 10: return "0.00%";
     case 11: return "0.00E+00";
@@ -108,6 +115,41 @@ std::string DatePattern(std::string_view code, bool leap_day, int& fractional_di
     previous = c;
   }
   return has_field ? pattern : std::string();
+}
+
+// Word distinguishes month (M) from minute (m), and 12-hour from 24-hour time.
+std::u16string WordDatePattern(std::string_view code) {
+  std::string pattern;
+  bool has_field = false;
+  for (size_t i = 0; i < code.size();) {
+    if (base::StartsWith(code.substr(i), "AM/PM", base::CompareCase::INSENSITIVE_ASCII)) {
+      pattern += 'a';
+      i += 5;
+      has_field = true;
+      continue;
+    }
+    const char field = code[i++];
+    if (field == '\'') {
+      const auto end = code.find('\'', i);
+      if (end == code.npos) pattern += "''";
+      else {
+        pattern.append(code.substr(i - 1, end - i + 2));
+        i = end + 1;
+      }
+    } else if (std::string_view("yYdDMmHhs").contains(field)) {
+      const auto start = i - 1;
+      while (i < code.size() && code[i] == field) ++i;
+      const auto count = i - start;
+      if (count > 4) return {};
+      const bool day = field == 'd' || field == 'D';
+      pattern.append(count, day ? (count >= 3 ? 'E' : 'd') : field == 'Y' ? 'y' : field);
+      has_field = true;
+    } else {
+      if (base::IsAsciiAlpha(field) || field == '`') return {};
+      pattern += field;
+    }
+  }
+  return has_field ? base::UTF8ToUTF16(pattern) : std::u16string();
 }
 
 // A semicolon inside a quoted or escaped literal belongs to its section.
@@ -208,6 +250,26 @@ std::optional<std::u16string> DecimalPattern(std::string_view code) {
         pattern += '\'';
       }
       if (c == '"') ++i;
+    } else if (c == '_' || c == '*') {
+      // Accounting layout reserves the width of a character or uses it to fill the cell.
+      if (i == code.size()) return {};
+      ++i;
+      while (i < code.size() && (static_cast<unsigned char>(code[i]) & 0xc0) == 0x80) ++i;
+      if (c == '_') pattern += ' ';
+    } else if (c == '[' && i < code.size() && code[i] == '$') {
+      const size_t end = code.find(']', ++i);
+      if (end == code.npos) return {};
+      auto symbol = code.substr(i, end - i);
+      symbol = symbol.substr(0, symbol.find('-'));
+      if (!symbol.empty()) {
+        pattern += '\'';
+        for (char unit : symbol) {
+          if (unit == '\'') pattern += '\'';
+          pattern += unit;
+        }
+        pattern += '\'';
+      }
+      i = end + 1;
     } else {
       if (std::string_view("#0,.% +-()$Ee").find(c) == code.npos &&
           static_cast<unsigned char>(c) < 128) return {};
@@ -391,7 +453,7 @@ std::optional<std::u16string> Fraction(double number, std::string_view code, dou
 std::optional<std::u16string> FormatCell(double number, std::string_view code, bool date1904, double* rounded, const char* locale) {
   if (code.empty()) return std::u16string();
   if (base::EqualsCaseInsensitiveASCII(code, "General")) return base::NumberToString16(number);
-  if (code.starts_with('[')) return Elapsed(number, code, rounded, locale);
+  if (code.starts_with('[') && !code.starts_with("[$")) return Elapsed(number, code, rounded, locale);
   if (code.contains('/'))
     if (auto fraction = Fraction(number, code, rounded)) return fraction;
   if (code.find_first_of("#0") == code.npos) {
@@ -460,6 +522,80 @@ std::optional<std::u16string> FormatCell(double number, std::string_view code, b
 }
 
 }  // namespace
+
+std::optional<std::u16string> WordFormChoices::FormatInput(std::u16string_view value) const {
+  if (input == Input::kText || value.empty()) return std::u16string(value);
+  if (input == Input::kUpper || input == Input::kLower || input == Input::kTitle || input == Input::kFirstCapital) {
+    if (value.size() > 32767) return {};
+    const icu::Locale locale(language.empty() ? nullptr : language.c_str());
+    icu::UnicodeString text(value.data(), static_cast<int32_t>(value.size()));
+    if (input == Input::kUpper) text.toUpper(locale);
+    else if (input == Input::kLower) text.toLower(locale);
+    else if (input == Input::kFirstCapital) text.toTitle(nullptr, locale, U_TITLECASE_WHOLE_STRING);
+    else text.toTitle(nullptr, locale);
+    if (text.isBogus() || text.length() > 32767) return {};
+    return std::u16string(text.getBuffer(), text.length());
+  }
+  value = base::TrimWhitespace(value, base::TRIM_ALL);
+  if (value.empty()) return std::u16string();
+  if (value.size() > 32767 || format.size() > 256) return {};
+  const char* locale = language.empty() ? nullptr : language.c_str();
+  UErrorCode status = U_ZERO_ERROR;
+  std::array<char16_t, 1024> buffer;
+  int32_t count = 0;
+  if (input == Input::kNumber) {
+    const auto picture = base::UTF8ToUTF16(format);
+    auto make = [&](bool use_picture) {
+      return std::unique_ptr<UNumberFormat, decltype(&unum_close)>(unum_open(
+          use_picture ? UNUM_PATTERN_DECIMAL : UNUM_DECIMAL, use_picture ? picture.data() : nullptr,
+          use_picture ? picture.size() : 0, locale, nullptr, &status), unum_close);
+    };
+    auto target = make(!format.empty());
+    if (U_FAILURE(status)) return {};
+    int32_t pos = 0;
+    double number = unum_parseDouble(target.get(), value.data(), value.size(), &pos, &status);
+    if ((U_FAILURE(status) || pos != int32_t(value.size())) && !format.empty()) {
+      status = U_ZERO_ERROR;
+      pos = 0;
+      auto plain = make(false);
+      if (U_FAILURE(status)) return {};
+      number = unum_parseDouble(plain.get(), value.data(), value.size(), &pos, &status);
+    }
+    if (U_FAILURE(status) || pos != int32_t(value.size()) || !std::isfinite(number)) return {};
+    if (format.empty()) return std::u16string(value);
+    unum_setAttribute(target.get(), UNUM_ROUNDING_MODE, UNUM_ROUND_HALFUP);
+    count = unum_formatDouble(target.get(), number, buffer.data(), buffer.size(), nullptr, &status);
+  } else {
+    const auto picture = WordDatePattern(format);
+    if (!format.empty() && picture.empty()) return {};
+    auto make = [&](std::u16string_view pattern) {
+      return std::unique_ptr<UDateFormat, decltype(&udat_close)>(udat_open(
+          pattern.empty() ? UDAT_NONE : UDAT_PATTERN, pattern.empty() ? UDAT_SHORT : UDAT_PATTERN,
+          locale, u"GMT", 3, pattern.data(), pattern.size(), &status), udat_close);
+    };
+    auto target = make(picture);
+    if (U_FAILURE(status)) return {};
+    auto parse = [&](UDateFormat* parser) -> std::optional<UDate> {
+      udat_setLenient(parser, false);
+      int32_t pos = 0;
+      const auto parsed = udat_parse(parser, value.data(), value.size(), &pos, &status);
+      if (U_FAILURE(status) || pos != int32_t(value.size())) return {};
+      return parsed;
+    };
+    auto date = parse(target.get());
+    // Accept the field's displayed date, the user's short date and ISO input.
+    for (auto pattern : {std::u16string_view(), std::u16string_view(u"yyyy-MM-dd")}) {
+      if (date) break;
+      status = U_ZERO_ERROR;
+      auto fallback = make(pattern);
+      if (U_SUCCESS(status)) date = parse(fallback.get());
+    }
+    if (!date) return {};
+    count = udat_format(target.get(), *date, buffer.data(), buffer.size(), nullptr, &status);
+  }
+  if (U_FAILURE(status) || count <= 0 || size_t(count) >= buffer.size()) return {};
+  return std::u16string(buffer.data(), count);
+}
 
 bool OfficeDocument::MayEnterPercentage(size_t style) const {
   if (style >= cell_styles.size()) return false;
@@ -541,6 +677,139 @@ std::string_view OfficeDocument::CellFormatCode(size_t style) const {
   auto it = number_formats.find(id);
   if (!id && it == number_formats.end()) return "General";
   return it == number_formats.end() ? Builtin(id) : std::string_view(it->second);
+}
+
+std::string OfficeDocument::DecimalFormatForCell(const Block& cell) const {
+  std::string current(CellFormatCode(cell.cell_style));
+  if (!cell_styles[cell.cell_style].explicit_number_format) {
+    const auto table = worksheet_styles[cell.section].TableStyleAt({cell.row, cell.column});
+    if (table.number_format) {
+      const int id = table.number_format->id;
+      if (!table.number_format->code.empty()) current = table.number_format->code;
+      else if (auto it = number_formats.find(id); it != number_formats.end()) current = it->second;
+      else current = id ? Builtin(id) : std::string_view("General");
+    }
+  }
+  if (base::EqualsCaseInsensitiveASCII(current, "General")) {
+    const auto calculated = (cell.HasStoredFormula() || EnteredFormula(cell)) ? CalculatedValue(cell) : Calculation{};
+    const auto number = calculated ? calculated->Number() : CellNumber(cell);
+    const auto value = base::NumberToString(number.value_or(0));
+    const size_t dot = value.find('.');
+    const size_t exp = value.find_first_of("eE");
+    const size_t end = exp == value.npos ? value.size() : exp;
+    current = "0";
+    if (dot < end) current += "." + std::string(std::min<size_t>(30, end - dot - 1), '0');
+    if (exp != value.npos) current += "E+00";
+  }
+  return current;
+}
+
+std::optional<std::string> OfficeDocument::AdjustDecimalPlaces(std::string_view code, bool increase) {
+  if (code.empty() || code.size() > 256) return {};
+  std::string result;
+  bool changed = false;
+  const auto sections = Sections(code);
+  for (size_t index = 0; index < sections.size(); ++index) {
+    if (index) result += ';';
+    const auto section = sections[index];
+    const auto pattern = ReadSection(section).pattern;
+    if (index == 3 || pattern.empty() || TextSection(pattern, {}).has_value()) {
+      result += section;
+      continue;
+    }
+    if (!DecimalPattern(pattern)) return {};
+    // Ignore placeholders inside quoted literals, spacing directives and currency tags.
+    auto next_digit = [&](size_t pos) {
+      while (pos < pattern.size()) {
+        const char c = pattern[pos];
+        if (c == '#' || c == '0' || c == '.') break;
+        if (c == '"' || c == '[') pos = pattern.find(c == '[' ? ']' : '"', pos + 1);
+        else if (c == '\\' || c == '_' || c == '*') ++pos;
+        ++pos;
+      }
+      return pos;
+    };
+    const size_t first = next_digit(0);
+    if (first == pattern.size()) return {};
+    size_t decimal = first;
+    while (decimal < pattern.size()) {
+      const char c = pattern[decimal];
+      if (c != '#' && c != '0' && !(c == ',' && decimal + 1 < pattern.size() &&
+          (pattern[decimal + 1] == '#' || pattern[decimal + 1] == '0'))) break;
+      ++decimal;
+    }
+    const bool point = decimal < pattern.size() && pattern[decimal] == '.';
+    const size_t fraction = decimal + (point ? 1 : 0);
+    size_t end = fraction;
+    if (point) while (end < pattern.size() && (pattern[end] == '#' || pattern[end] == '0')) ++end;
+    // A scientific exponent is a separate integer field. Other split digit
+    // patterns (such as phone numbers) have no single decimal precision.
+    size_t suffix = end;
+    if (suffix < pattern.size() && (pattern[suffix] == 'E' || pattern[suffix] == 'e')) {
+      ++suffix;
+      if (suffix < pattern.size() && (pattern[suffix] == '+' || pattern[suffix] == '-')) ++suffix;
+      const size_t exponent = suffix;
+      while (suffix < pattern.size() && pattern[suffix] == '0') ++suffix;
+      if (suffix == exponent) return {};
+    }
+    if (next_digit(suffix) != pattern.size()) return {};
+    result += section.substr(0, section.size() - pattern.size() + decimal);
+    if (increase && end - fraction < 30) {
+      result += ".0";
+      result += pattern.substr(fraction, end - fraction);
+      changed = true;
+    } else if (!increase && end > fraction) {
+      if (end > fraction + 1) result += pattern.substr(decimal, end - decimal - 1);
+      else if (first == decimal) result += '0';
+      changed = true;
+    } else {
+      result += pattern.substr(decimal, end - decimal);
+    }
+    result += pattern.substr(end);
+  }
+  if (!changed || result.size() > 256) return {};
+  return result;
+}
+
+namespace {
+std::optional<std::string> DefaultCurrencyCode() {
+  UErrorCode status = U_ZERO_ERROR;
+  char locale[ULOC_FULLNAME_CAPACITY];
+  uloc_addLikelySubtags(uloc_getDefault(), locale, sizeof(locale), &status);
+  if (U_FAILURE(status)) return {};
+  auto* currency = unum_open(UNUM_CURRENCY, nullptr, 0, locale, nullptr, &status);
+  if (U_FAILURE(status)) return {};
+  std::array<UChar, 32> symbol;
+  std::array<UChar, 128> pattern;
+  const int length = unum_getSymbol(currency, UNUM_CURRENCY_SYMBOL, symbol.data(), symbol.size(), &status);
+  const int count = unum_toPattern(currency, false, pattern.data(), pattern.size(), &status);
+  unum_close(currency);
+  if (U_FAILURE(status) || length <= 0 || count <= 0) return {};
+  std::string code = base::UTF16ToUTF8(std::u16string_view(pattern.data(), count));
+  if (!code.contains("¤")) return {};
+  const auto name = base::UTF16ToUTF8(std::u16string_view(symbol.data(), length));
+  base::ReplaceSubstringsAfterOffset(&code, 0, "¤", "\"" + name + "\"");
+  return code;
+}
+}  // namespace
+
+std::optional<int> OfficeDocument::ToolbarNumberFormat(const Block& cell, CellFormatCommand command) {
+  std::optional<std::string> next;
+  if (command == CellFormatCommand::kCurrency) {
+    next = DefaultCurrencyCode();
+  } else {
+    next = AdjustDecimalPlaces(DecimalFormatForCell(cell), command == CellFormatCommand::kIncreaseDecimals);
+  }
+  if (!next) return {};
+  for (int id = 1; id <= 49; ++id)
+    if (!number_formats.contains(id) && Builtin(id) == *next) return id;
+  for (const auto& [id, code] : number_formats)
+    if (code == *next) return id;
+  int id = 164;
+  while (id <= 65535 && number_formats.contains(id)) ++id;
+  if (id > 65535) return {};
+  number_formats.emplace(id, std::move(*next));
+  return id;
 }
 
 std::optional<std::u16string> OfficeDocument::FormatChartTick(double value, std::string_view code, bool date1904) {

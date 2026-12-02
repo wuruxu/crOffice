@@ -1,6 +1,7 @@
 #ifndef CROFFICE_ENGINE_SHEET_COMMANDS_H_
 #define CROFFICE_ENGINE_SHEET_COMMANDS_H_
 
+#include <chrono>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -11,18 +12,31 @@
 #include <variant>
 #include <vector>
 
+#include "base/functional/callback_helpers.h"
+
 namespace croffice {
+
+[[nodiscard]] base::ScopedClosureRunner ProfileSheetFormulas(const char* phase);
 
 struct CellAddress {
   int row = 1;     // Excel row numbers start at 1.
   int column = 0;  // A is column 0.
   auto operator<=>(const CellAddress&) const = default;
+  CellAddress OffsetAlong(bool vertical, int offset) const {
+    return {row + (vertical ? offset : 0), column + (vertical ? 0 : offset)};
+  }
   std::string Name() const;
   static std::optional<CellAddress> Parse(std::string_view text, bool allow_lowercase = true);
 };
 
 struct CellRange {
   CellAddress first, last;
+  int Width() const { return last.column - first.column + 1; }
+  int Height() const { return last.row - first.row + 1; }
+  int64_t CellCount() const { return int64_t(Width()) * Height(); }
+  CellAddress AddressAt(int index) const {
+    return {first.row + index / Width(), first.column + index % Width()};
+  }
   bool IsValid() const;
   bool Contains(CellAddress cell) const;
   bool operator==(const CellRange&) const = default;
@@ -30,15 +44,25 @@ struct CellRange {
 };
 
 inline constexpr bool FitsExcelCell(std::u16string_view text) { return text.size() <= 32767; }
+inline constexpr bool FitsExcelEntry(std::u16string_view text) {
+  if (text.starts_with(u'\'')) text.remove_prefix(1);
+  return FitsExcelCell(text);
+}
 
 std::string CopyColumnFormula(std::string_view expression, CellAddress origin, CellAddress target);
 
+std::u16string DisplayCellFormula(std::string_view expression);
+
 std::optional<double> ParseSheetNumber(std::string_view text);
 
+std::chrono::year_month_day ExcelCalendarDate(double serial, bool date1904);
+std::optional<std::string> ExcelTimestamp(double serial, bool date1904);
 std::optional<double> ExcelDateSerial(std::string_view iso, bool date1904);
 
-enum class Aggregate { kSum, kAverage, kMin, kMax, kCount, kCountA, kCountIf, kSumIf, kCountIfs, kRound, kMod, kLen, kTrim, kFind, kSearch, kLeft, kRight, kVLookup, kRow, kIndirect, kToday, kMonth, kYear, kMid, kReplace, kCountBlank, kAverageIf, kAverageIfs, kSumIfs, kSubtotal, kAnd, kOr, kNot, kIsBlank, kIsNumber, kIsText, kIsError, kIsNa, kIf, kIfError, kIfNa, kArithmetic, kUnevaluated };
+enum class Aggregate { kSum, kAverage, kMin, kMax, kCount, kCountA, kCountIf, kSumIf, kCountIfs, kRound, kMod, kLen, kTrim, kHyperlink, kFind, kSearch, kLeft, kRight, kVLookup, kHLookup, kXLookup, kIndex, kMatch, kXMatch, kFilter, kRow, kColumn, kIndirect, kToday, kDate, kDay, kMonth, kYear, kMid, kReplace, kCountBlank, kAverageIf, kAverageIfs, kSumIfs, kSubtotal, kAnd, kOr, kNot, kIsBlank, kIsNumber, kIsText, kIsError, kIsNa, kIf, kIfError, kIfNa, kArithmetic, kUnevaluated };
 enum class SheetValue { kBlank, kNumber, kText, kDate, kOther, kError, kFormula };
+
+struct FormulaResult;
 
 struct SheetCommand {
   Aggregate operation;
@@ -50,13 +74,29 @@ struct SheetCommand {
     size_t sheet;
     CellRange cells;
     int implicit_row = 0;  // Calculated-column intersection before argument context is resolved.
+    bool spill_anchor = false;
+    bool current_table_row = false;
+    // A1 components that move when a conditional formatting rule is copied.
+    enum Axis { kFirstRow = 1, kFirstColumn = 2, kLastRow = 4, kLastColumn = 8 };
+    unsigned char relative_axes = 0;
   };
   enum class Operator { kAdd, kSubtract, kMultiply, kDivide, kNegate, kPercent, kPower, kConcat, kEqual,
                         kNotEqual, kLess, kGreater, kLessEqual, kGreaterEqual };
   using Subexpression = std::shared_ptr<const SheetCommand>;
-  using Argument = std::variant<double, bool, std::string, RangeArgument, ErrorLiteral, Operator, Subexpression>;
+  struct ArrayConstant {
+    int columns = 0;
+    std::vector<FormulaResult> cells;
+  };
+  using ArrayArgument = std::shared_ptr<const ArrayConstant>;
+  using Argument = std::variant<double, bool, std::string, RangeArgument, ErrorLiteral, Operator, Subexpression, ArrayArgument>;
   std::vector<Argument> arguments;
   CellAddress reference_origin{0, 0};
+  bool omitted_lookup_value = false;
+  bool omitted_lookup_fallback = false;
+  // Numeric arguments produced by ROW() or ROW(table[@column]).
+  std::vector<size_t> current_row_arguments;
+  bool needs_reference_origin = false;
+  bool MaySpill() const;
   std::string Formula() const;
   std::string StorageFormula() const;
 };
