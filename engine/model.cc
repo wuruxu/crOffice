@@ -42,21 +42,80 @@ bool Understands(Node* choice, std::string_view prefix) {
     for (const auto& a : element->attrs) {
       if (a.name != declaration) continue;
       if (a.value == kSvg) return true;
+      if (a.value == "http://schemas.microsoft.com/office/word/2012/wordml") {
+        bool repeating = false;
+        auto supported = [&](auto& self, const Node& node) -> bool {
+          if (node.uri == a.value) {
+            const auto tag = node.Local();
+            if (tag == "repeatingSection" || tag == "repeatingSectionItem") repeating = true;
+            else if (tag != "dataBinding" && tag != "doNotAllowInsertDeleteSection" && tag != "sectionTitle" &&
+                     tag != "appearance" && tag != "color") return false;
+          }
+          return std::ranges::all_of(node.children, [&](const auto& child) { return self(self, *child); });
+        };
+        return supported(supported, *choice) && repeating;
+      }
       if (a.value == "http://schemas.microsoft.com/office/word/2010/wordprocessingShape" ||
           a.value == "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup")
         return SupportsWordShapeChoice(*choice);
       if (a.value == "http://schemas.microsoft.com/office/powerpoint/2010/main") {
-        auto* transition = choice->First(P, "transition");
-        return First(transition, P, "fade") || First(transition, P, "push") ||
-               First(transition, P, "wipe") || First(transition, P, "split");
+        return SupportedSlideTransition(choice->First(P, "transition")) != nullptr;
       }
       Ns ns = Namespace(a.value);
+      if (ns == Ns::kChart2010) {
+        auto* style = choice->First(ns, "style");
+        int id;
+        return style && choice->parent && choice->parent->parent &&
+               choice->parent->parent->Is(Ns::kChart, "chartSpace") &&
+               base::StringToInt(style->Attr("val"), &id) && id >= 101 && id <= 148;
+      }
       return ns == W || ns == S || ns == P || ns == A;
     }
   }
   return false;
 }
 }  // namespace
+
+Node* SupportedSlideTransition(Node* transition) {
+  if (!transition) return nullptr;
+  for (const auto& child : transition->children) {
+    for (auto name : {"fade", "push", "wipe", "split", "cover", "pull", "wheel", "blinds", "checker", "dissolve", "cut"})
+      if (child->Is(P, name)) return child.get();
+  }
+  return nullptr;
+}
+
+void Orient(gfx::Transform& matrix, Node* transform) {
+  int angle = 0;
+  base::StringToInt(Attr(transform, "rot"), &angle);
+  matrix.Rotate(angle / 60000.0);
+  auto sign = [&](const char* key) { auto value = Attr(transform, key); return value == "true" || value == "1" ? -1 : 1; };
+  matrix.Scale(sign("flipH"), sign("flipV"));
+}
+
+std::optional<gfx::RectF> Coordinates(Node* transform, std::string_view offset,
+                                      std::string_view extent, bool line) {
+  auto* off = First(transform, A, offset);
+  auto* ext = First(transform, A, extent);
+  int64_t x, y, w, h;
+  if (!base::StringToInt64(Attr(off, "x"), &x) || !base::StringToInt64(Attr(off, "y"), &y) ||
+      !base::StringToInt64(Attr(ext, "cx"), &w) || !base::StringToInt64(Attr(ext, "cy"), &h) ||
+      w < 0 || h < 0 || ((!w || !h) && !line)) return {};
+  return gfx::RectF(x / 9525.0, y / 9525.0, w / 9525.0, h / 9525.0);
+}
+
+gfx::Transform GroupTransform(Node* xfrm, gfx::Transform parent) {
+  auto outer = Coordinates(xfrm, "off", "ext");
+  auto inner = Coordinates(xfrm, "chOff", "chExt");
+  if (outer && inner) {
+    parent.Translate(outer->CenterPoint().x(), outer->CenterPoint().y());
+    Orient(parent, xfrm);
+    parent.Scale(outer->width() / inner->width(), outer->height() / inner->height());
+    parent.Translate(-inner->CenterPoint().x(), -inner->CenterPoint().y());
+  }
+  return parent;
+}
+
 
 std::string ThemeTypeface(Node* group, std::string_view slot, const std::string& language,
                           const std::string& alternate) {
@@ -150,6 +209,44 @@ std::string EmbeddedSvg(const Package& package, const Relationships& links, Node
   return svg;
 }
 
+void ReadPictureEffects(InlinePicture& picture, Node* blip,
+                        base::FunctionRef<std::optional<uint32_t>(Node*)> resolve) {
+  if (!blip) return;
+  for (const auto& effect : blip->children) {
+    if (effect->Is(A, "alphaModFix")) {
+      picture.color_effects.emplace_back(InlinePicture::AlphaMod{static_cast<float>(DrawingPercent(effect->Attr("amt"), 1, 0, 1))});
+    } else if (effect->Is(A, "clrChange")) {
+      auto endpoint = [&](const char* tag) -> std::optional<uint32_t> {
+        if (auto* parent = effect->First(A, tag)) for (const auto& child : parent->children)
+          if (Namespace(child->uri) == A) return resolve(child.get());
+        return {};
+      };
+      auto from = endpoint("clrFrom"), to = endpoint("clrTo");
+      const auto use = effect->Attr("useA");
+      if (from && to) picture.color_effects.emplace_back(InlinePicture::ColorChange{*from, *to, use != "0" && use != "false"});
+    } else if (effect->Is(A, "lum")) {
+      const double bright = DrawingPercent(effect->Attr("bright"), 0, -1, 1);
+      const double contrast = DrawingPercent(effect->Attr("contrast"), 0, -1, 1);
+      if (bright || contrast) picture.color_effects.emplace_back(InlinePicture::Luminance{bright, contrast});
+    } else if (effect->Is(A, "biLevel") && !effect->Attr("thresh").empty()) {
+      picture.color_effects.emplace_back(InlinePicture::BiLevel{DrawingPercent(effect->Attr("thresh"), .5, 0, 1)});
+    } else if (effect->Is(A, "grayscl")) {
+      // A black-to-white duotone maps source luminance to equal RGB channels.
+      picture.color_effects.emplace_back(InlinePicture::Duotone{0x000000, 0xffffff});
+    } else if (effect->Is(A, "duotone")) {
+      std::array<uint32_t, 2> endpoints;
+      size_t count = 0;
+      for (const auto& node : effect->children) {
+        if (Namespace(node->uri) != A) continue;
+        auto color = resolve(node.get());
+        if (!color || count == endpoints.size()) { count = 0; break; }
+        endpoints[count++] = *color;
+      }
+      if (count == endpoints.size()) picture.color_effects.emplace_back(endpoints);
+    }
+  }
+}
+
 gfx::RectF PictureSource(Node* fill) {
   auto* crop = First(fill, A, "srcRect");
   auto edge = [&](const char* key) { return DrawingPercent(Attr(crop, key), 0, -100, 100); };
@@ -167,7 +264,8 @@ std::optional<SlideGeometry::Kind> PresetShape(std::string_view preset) {
       {"leftArrow", Kind::kLeftArrow}, {"upArrow", Kind::kUpArrow}, {"downArrow", Kind::kDownArrow},
       {"leftRightArrow", Kind::kLeftRightArrow}, {"parallelogram", Kind::kParallelogram},
       {"trapezoid", Kind::kTrapezoid}, {"flowChartProcess", Kind::kRectangle}, {"flowChartDecision", Kind::kDiamond},
-      {"flowChartExtract", Kind::kTriangle}, {"flowChartDelay", Kind::kDelay},
+      {"flowChartTerminator", Kind::kTerminator}, {"flowChartDocument", Kind::kFlowDocument},
+      {"flowChartInputOutput", Kind::kInputOutput}, {"flowChartExtract", Kind::kTriangle}, {"flowChartDelay", Kind::kDelay},
       {"wedgeRoundRectCallout", Kind::kCallout}, {"pie", Kind::kPie}};
   auto match = std::ranges::find_if(presets, [&](const auto& entry) { return entry.first == preset; });
   if (match == std::end(presets)) return {};
@@ -204,6 +302,24 @@ float ReadSoftEdge(Node* effects) {
   return std::clamp(radius / 9525., 0., 32000.);
 }
 
+std::optional<uint32_t> DrawingComponentColor(Node* source) {
+  if (source->Is(A, "hslClr")) {
+    int hue;
+    if (!base::StringToInt(source->Attr("hue"), &hue)) return {};
+    color_utils::HSL hsl{std::clamp(hue / 21600000., 0., 1.),
+        DrawingPercent(source->Attr("sat"), 0, 0, 1), DrawingPercent(source->Attr("lum"), 0, 0, 1)};
+    return color_utils::HSLToSkColor(hsl, 255);
+  }
+  if (source->Is(A, "scrgbClr")) {
+    auto channel = [&](const char* key) {
+      double linear = DrawingPercent(source->Attr(key), 0, 0, 1);
+      return static_cast<float>(linear <= .0031308 ? 12.92 * linear : 1.055 * std::pow(linear, 1. / 2.4) - .055);
+    };
+    return SkColor4f{channel("r"), channel("g"), channel("b"), 1}.toSkColor();
+  }
+  return {};
+}
+
 std::optional<SkColor> PresetColor(std::string name) {
   if (name.starts_with("dk")) name.replace(0, 2, "dark");
   else if (name.starts_with("lt")) name.replace(0, 2, "light");
@@ -214,6 +330,15 @@ std::optional<SkColor> PresetColor(std::string name) {
   if (name == "lightgray") name = "lightgrey";  // Spelling in Skia's named-color table.
   SkColor color;
   return SkParse::FindNamedColor(name.c_str(), name.size(), &color) ? std::optional(color) : std::nullopt;
+}
+
+SkColor MixDrawingColor(SkColor color, bool tint, float retained) {
+  const auto srgb = SkColor4f::FromColor(color);
+  auto [x, y, z] = gfx::SRGBToXYZD50(srgb.fR, srgb.fG, srgb.fB);
+  const float base = tint ? 1.f : 0.f;
+  auto [bx, by, bz] = gfx::SRGBToXYZD50(base, base, base);
+  auto [r, g, b] = gfx::XYZD50ToSRGB(std::lerp(bx, x, retained), std::lerp(by, y, retained), std::lerp(bz, z, retained));
+  return SkColor4f{r, g, b, srgb.fA}.toSkColor();
 }
 
 uint32_t ApplyDrawingColorTransforms(Node* source, uint32_t color) {
@@ -234,14 +359,9 @@ uint32_t ApplyDrawingColorTransforms(Node* source, uint32_t color) {
     } else if (child->Is(A, "satOff")) hsl.s += DrawingPercent(child->Attr("val"), 0, -1, 1);
     else if (child->Is(A, "satMod")) hsl.s *= DrawingPercent(child->Attr("val"), 1, 0, 1000);
     else if (child->Is(A, "tint") || child->Is(A, "shade")) {
-      // XYZ is linear in the light components, as required for a DrawingML mix.
-      auto srgb = SkColor4f::FromColor(color_utils::HSLToSkColor(hsl, 255));
-      auto [x, y, z] = gfx::SRGBToXYZD50(srgb.fR, srgb.fG, srgb.fB);
-      float base = child->Is(A, "tint") ? 1.f : 0.f;
-      auto [bx, by, bz] = gfx::SRGBToXYZD50(base, base, base);
-      float amount = DrawingPercent(child->Attr("val"), 1, 0, 1);
-      auto [r, g, b] = gfx::XYZD50ToSRGB(std::lerp(bx, x, amount), std::lerp(by, y, amount), std::lerp(bz, z, amount));
-      color_utils::SkColorToHSL(SkColor4f{r, g, b, 1}.toSkColor(), &hsl);
+      const auto mixed = MixDrawingColor(color_utils::HSLToSkColor(hsl, 255), child->Is(A, "tint"),
+                                        DrawingPercent(child->Attr("val"), 1, 0, 1));
+      color_utils::SkColorToHSL(mixed, &hsl);
     } else if (child->Is(A, "alpha")) alpha = DrawingPercent(child->Attr("val"), 1, 0, 1);
     else if (child->Is(A, "alphaMod")) alpha *= DrawingPercent(child->Attr("val"), 1, 0, 1000);
     else if (child->Is(A, "alphaOff")) alpha += DrawingPercent(child->Attr("val"), 0, -1, 1);
@@ -307,6 +427,13 @@ double ShapeUnit(std::string_view value, double fallback) {
 }
 
 void ReadLineDash(Node* line, DrawingLinePattern& pattern) {
+  using Compound = DrawingLinePattern::Compound;
+  const auto compound = Attr(line, "cmpd");
+  if (compound == "sng") pattern.compound = Compound::kSingle;
+  else if (compound == "dbl") pattern.compound = Compound::kDouble;
+  else if (compound == "thickThin") pattern.compound = Compound::kThickThin;
+  else if (compound == "thinThick") pattern.compound = Compound::kThinThick;
+  else if (compound == "tri") pattern.compound = Compound::kTriple;
   using Join = DrawingLinePattern::Join;
   if (First(line, A, "round")) pattern.join = Join::kRound;
   else if (First(line, A, "bevel")) pattern.join = Join::kBevel;
@@ -409,7 +536,8 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
     if (doc.format != "docx" || doc.track_revisions || block >= doc.blocks.size() ||
         run >= doc.blocks[block].original.size()) return false;
     const auto& cached_run = doc.blocks[block].original[run];
-    if (cached_run.field_code.empty() || (!doc.reliable_page_fields && !cached_run.sequence_result && !cached_run.text_reference && !cached_run.toc_page))
+    if (cached_run.field_code.empty() || (!doc.reliable_page_fields && !cached_run.sequence_result && !cached_run.text_reference &&
+        !cached_run.toc_page && cached_run.section_field != Run::SectionField::kNumber))
       return false;
     auto& binding = model.bindings[block];
     if (run >= binding.leaves.size() || !model.WriteWordField(binding.leaves[run], cached_run, value)) return false;
@@ -485,13 +613,17 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
     }
     model.modified.insert(binding.part);
   }
+  if (model.saving && !model.rich_controls.empty() && !model.WriteRichBindings()) return false;
   if (edits.sheet_action && (doc.format != "xlsx" || !model.WriteSheetAction(root, *edits.sheet_action))) return false;
   if (edits.slide_action && (doc.format != "pptx" || !model.WriteSlideAction(root, *edits.slide_action))) return false;
   for (const auto& [shape, offset] : edits.shape_offsets)
     if (doc.format != "pptx" || !model.WriteShapeOffset(shape, offset)) return false;
-  if ((!edits.shape_offsets.empty() || !doc.fitted_slide_sizes.empty()) && !model.WriteSlideConnections(edits.shape_offsets)) return false;
-  for (const auto& [shape, bend] : edits.connector_bends)
+  for (const auto& [shape, bend] : edits.connector_bends) {
     if (doc.format != "pptx" || !model.WriteConnectorBend(shape, bend)) return false;
+    doc.connector_bends.at(shape) = bend;
+  }
+  if ((!edits.shape_offsets.empty() || !doc.fitted_slide_sizes.empty() || !edits.connector_bends.empty()) &&
+      !model.WriteSlideConnections(edits.shape_offsets)) return false;
   for (const auto& [shape, rgb] : edits.shape_fills)
     if (doc.format != "pptx" || !model.WriteShapeFill(shape, rgb)) return false;
   if (!edits.cell_formats.empty() && (doc.format != "xlsx" || !model.WriteCellFormats(edits))) return false;
@@ -499,13 +631,19 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
   for (const auto& [sheet, selection] : edits.sheet_selections)
     if (doc.format != "xlsx" || !model.WriteSheetSelection(sheet, selection)) return false;
   for (const auto& [track, size] : edits.track_sizes)
-    if (doc.format != "xlsx" || !model.WriteTrackSize(track, size, edits.automatic_column_sizes.contains(track))) return false;
+    if (doc.format != "xlsx" || !model.WriteTrackSize(track, size, edits.automatic_track_sizes.contains(track))) return false;
   if (!edits.lookup_arrays.empty() && (doc.format != "xlsx" || !model.WriteLookupArrays(edits))) return false;
   if (edits.extend_table && (doc.format != "xlsx" || !model.ExtendTable(edits.extend_table->first, edits.extend_table->second))) return false;
   if (edits.filter && (doc.format != "xlsx" || !model.WriteValueFilter(*edits.filter))) return false;
   if (edits.refresh_pivots && (doc.format != "xlsx" || !model.RefreshPivotTables(root, edits))) return false;
   const bool filter_changed = edits.filter && (!edits.filter->reapply_sort || !model.modified.empty());
-  if ((!edits.blocks.empty() || !edits.lookup_arrays.empty() || filter_changed || edits.extend_table || (edits.refresh_pivots && !model.modified.empty())) && doc.format == "xlsx" && !model.FinishWorkbook()) return false;
+  const bool reordered = edits.sheet_action && (edits.sheet_action->kind == DocumentEdits::SheetAction::Kind::kMove ||
+      edits.sheet_action->kind == DocumentEdits::SheetAction::Kind::kRename);
+  const bool package_recalculation = filter_changed || edits.extend_table || reordered ||
+      (edits.refresh_pivots && !model.modified.empty());
+  if (doc.format == "xlsx" && (edits.save_completed_calculation || !edits.blocks.empty() ||
+      !edits.lookup_arrays.empty() || package_recalculation) &&
+      !model.FinishWorkbook(edits.save_completed_calculation && !package_recalculation)) return false;
   if (doc.format == "xlsx" && !model.WriteChartCaches(edits)) return false;
   if (edits.chart_workbook && (doc.format != "pptx" || !WriteChartWorkbook(package, *edits.chart_workbook, replacements))) return false;
   for (const auto& path : model.modified)

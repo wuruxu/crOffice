@@ -11,6 +11,13 @@ inline constexpr Ns S = Ns::kSheet;
 inline constexpr Ns P = Ns::kPresentation;
 inline constexpr Ns A = Ns::kDrawing;
 
+Node* SupportedSlideTransition(Node* transition);
+void Orient(gfx::Transform& matrix, Node* transform);
+std::optional<gfx::RectF> Coordinates(Node* transform, std::string_view offset, std::string_view extent, bool line = false);
+gfx::Transform GroupTransform(Node* transform, gfx::Transform parent);
+
+void ReadPictureEffects(InlinePicture& picture, Node* blip,
+                        base::FunctionRef<std::optional<uint32_t>(Node*)> resolve);
 std::optional<DrawingShadow> ReadDrawingShadow(Node* node, std::optional<uint32_t> color);
 std::map<std::string, std::string> ShapeStyle(Node* shape);
 double ShapeUnit(std::string_view value, double fallback = 0);
@@ -45,6 +52,8 @@ class Model {
     raw_ptr<Node> separate, end;
     std::string instruction;
   };
+  std::vector<std::unique_ptr<Node>> imported_word_content;
+  size_t imported_word_bytes = 0, imported_word_nodes = 0;
   std::vector<std::unique_ptr<Node>> removed_toc_nodes;
   // Keep projected SmartArt shapes alive for the existing paragraph bindings.
   std::vector<std::unique_ptr<Node>> diagram_shapes;
@@ -52,17 +61,48 @@ class Model {
   std::map<size_t, Binding> diagram_data_bindings;
   size_t diagram_nodes = 0;
   std::vector<ContentsField> contents, indexes;
+  std::vector<Node*> index_entry_fields;
+  struct ContentsEntry {
+    raw_ptr<Node> field;
+    Bookmark position;
+    std::string title, type;
+    int level = 1;
+    bool omit_page = false;
+  };
+  std::map<Node*, std::vector<ContentsEntry>> contents_entries;
   bool unsupported_index = false;
+  struct FormXmlTarget {
+    raw_ptr<Node> element;
+    std::string part, attribute, uri;
+    std::string Value() const;
+  };
+  struct RichBinding {
+    FormXmlTarget target;
+    std::unique_ptr<XmlPart> payload;
+    raw_ptr<Node> body;
+    bool changed = false;
+  };
+  std::map<Node*, RichBinding> rich_controls;
+  bool WriteRichBindings();
+  std::optional<std::map<std::string, std::string>> custom_xml_parts;
+  std::optional<std::map<std::string, std::u16string>> glossary_placeholders;
+  std::set<Node*> bound_repeating_sections;
+  std::set<size_t> stale_repeat_fields;
+  using XmlChildNames = std::pair<std::string_view, std::string_view>;
+  std::map<Node*, std::map<XmlChildNames, std::vector<Node*>>> indexed_xml_children;
+  std::map<std::pair<Node*, std::string>, size_t> form_xml_groups;
   struct FormBinding {
     raw_ptr<Node> properties;
     std::vector<Node*> text;
     raw_ptr<Node> end = nullptr;
     bool missing_separator = false;
+    std::optional<FormXmlTarget> mapped;
   };
+  std::vector<std::unique_ptr<Node>> removed_form_controls;
   std::vector<FormBinding> form_bindings;
   bool bind_form_fields = false;
   bool page_story = false;
-  size_t word_section = 0;
+  size_t word_section = 0, word_table_serial = 0;
   bool has_footnotes = false;
   std::set<Node*> section_ends;
   std::set<std::pair<bool, std::string>> move_ranges;
@@ -88,7 +128,7 @@ class Model {
   std::map<int, SlidePlacementBinding> move_bindings;
   bool WriteSlideConnections(const std::map<int, gfx::Vector2d>& offsets);
   std::map<int, Binding> fill_bindings, bend_bindings;
-  bool WriteConnectorBend(int shape, int adjustment);
+  bool WriteConnectorBend(int shape, const SlideAdjustments& adjustment);
   bool ReadPivotTables(const std::string& path, WorksheetStyles& styles);
   bool RefreshPivotTables(Node* workbook, const DocumentEdits& edits);
   struct PivotTrack {
@@ -99,11 +139,12 @@ class Model {
     std::optional<int> group;
     std::optional<SheetOperand> parent_label;
     std::string parent_error;
+    std::map<int, std::pair<SheetOperand, std::string>> row_labels;
   };
   bool ResizePivot(size_t sheet, CellRange old, CellRange result, int data_row, int data_column,
                    const std::vector<PivotTrack>& rows, const std::vector<PivotTrack>& columns);
   bool WritePivotValue(size_t sheet, CellAddress address, std::optional<double> value, const std::string& error);
-  bool FinishWorkbook();
+  bool FinishWorkbook(bool completed);
   struct ChartSource { std::string part; raw_ptr<Node> reference; SheetCommand::RangeArgument range; };
   std::map<Node*, ChartSource> chart_sources;
   bool WriteChartCaches(const DocumentEdits& edits, bool all_sources = false);
@@ -143,6 +184,9 @@ class Model {
   size_t run_count_ = 0;
 };
 
+bool WriteCategoryLevels(Node* ref, const SheetCommand::RangeArgument& source, const OfficeDocument& workbook,
+                         const std::map<CellAddress, std::u16string>& current, bool& changed,
+                         const std::map<CellAddress, std::u16string>* prior = nullptr);
 OfficeChart::Reference ChartSourceRange(Node* ref, const OfficeDocument& doc, size_t sheet);
 bool ResolveCellLink(std::string_view ref, const OfficeDocument& doc, size_t section, WorksheetStyles::Hyperlink& link);
 bool ResolveSheetQualifier(std::string_view& ref, const OfficeDocument& doc, size_t& sheet);
@@ -159,7 +203,11 @@ Node* First(Node* node, Ns ns, std::string_view local);
 std::optional<TextOverflow> ReadTextOverflow(Node* body);
 std::string Attr(Node* node, std::string_view key, Ns ns = Ns::kOther);
 std::string Value(Node* node);
+std::optional<uint32_t> DrawingComponentColor(Node* source);
 std::optional<SkColor> PresetColor(std::string name);
+// Mix with white (tint) or black (shade) in linear light, retaining the given
+// fraction of the original color.
+SkColor MixDrawingColor(SkColor color, bool tint, float retained);
 uint32_t ApplyDrawingColorTransforms(Node* source, uint32_t color);
 double DrawingPercent(std::string_view value, double fallback, double low, double high);
 std::string EmbeddedImage(const Package& package, const Relationships& links, Node* blip, bool svg);

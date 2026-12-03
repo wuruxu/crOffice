@@ -1,5 +1,7 @@
 #include "crOffice/script/word_script.h"
 
+#include "crOffice/script/excel_range.h"
+
 #include "ui/views/controls/textfield/textfield.h"
 
 #include <algorithm>
@@ -12,6 +14,7 @@
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/memory/raw_ref.h"
+#include "base/i18n/break_iterator.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/strings/string_number_conversions.h"
@@ -21,9 +24,9 @@
 #include "base/threading/watchdog.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/task/thread_pool.h"
+#include "third_party/abseil-cpp/absl/cleanup/cleanup.h"
 #include "base/time/time.h"
 #include "crOffice/grit/croffice_strings.h"
-#include "crOffice/qwen_command.h"
 #include "crOffice/word_layout.h"
 #include "gin/array_buffer.h"
 #include "gin/converter.h"
@@ -65,6 +68,38 @@ std::u16string SheetDisplayText(const OfficeDocument& document, const Block& cel
 }
 
 namespace {
+
+const std::string* Literal(const base::DictValue& item, std::string_view key) {
+  const auto* text = item.FindString(key);
+  if (!text || text->size() > 65536 || !base::IsStringUTF8(*text) ||
+      std::ranges::any_of(*text, [](unsigned char c) { return c < 32 && c != '\t'; }) ||
+      text->contains("\xef\xbf\xbe") || text->contains("\xef\xbf\xbf")) return nullptr;
+  return text;
+}
+
+std::optional<WordDraft> ReadDraftParagraphs(const base::ListValue& paragraphs) {
+  if (paragraphs.empty() || paragraphs.size() > 256) return {};
+  WordDraft draft;
+  for (const auto& value : paragraphs) {
+    const auto* item = value.GetIfDict();
+    if (!item) return {};
+    const auto* text = Literal(*item, "text");
+    const auto* role = item->FindString("role");
+    if (!text || !role) return {};
+    DraftRole style;
+    if (*role == "title") style = DraftRole::kTitle;
+    else if (*role == "heading") style = DraftRole::kHeading;
+    else if (*role == "body") style = DraftRole::kBody;
+    else if (*role == "signature") style = DraftRole::kSignature;
+    else return {};
+    if (!draft.roles.empty()) draft.text.push_back(u'\n');
+    draft.roles.push_back(style);
+    draft.text.append(base::UTF8ToUTF16(*text));
+    if (draft.text.size() > 65536) return {};
+  }
+  if (draft.text.find_first_not_of(u" \n\t") == draft.text.npos) return {};
+  return draft;
+}
 
 bool PlainText(std::u16string_view text) {
   return std::ranges::none_of(text, [](char16_t c) {
@@ -243,129 +278,21 @@ class Session {
       : blocks_(std::move(blocks)), model_(std::move(model)), page_(std::move(page)), default_font_(std::move(default_font)),
         next_id_(blocks_.empty() ? 0 : blocks_.rbegin()->first + 1), cursor_(cursor), typing_(std::move(typing)) {}
 
-  // All mutations here are on a private snapshot. The caller checks the document
-  // revision again after any confirmation and commits the entire result once.
-  void ApplyArea(const QwenAreaEdit& edit) {
-    const auto* replacement = std::get_if<std::u16string>(&edit.change);
-    if (edit.target.part == QwenArea::Part::kPage) {
-      size_t count = 0;
-      base::DictValue req;
-      req.Set("scope", "page");
-      req.Set("needle", base::UTF16ToUTF8(edit.match));
-      req.Set("replacement", base::UTF16ToUTF8(*replacement));
-      if (Search(req, true, &count) && !count)
-        Fail("No matching text.", IDS_CROFFICE_AI_NO_MATCH);
-      return;
-    }
-    const bool header = edit.target.part == QwenArea::Part::kHeader;
-    const auto& sections = model_->word_sections;
-    if (edit.target.pages == QwenArea::Pages::kEven && !model_->even_headers) {
-      // The switch affects both sides in every section. Start every even slot
-      // with what was visible, including dormant slots pointing elsewhere.
-      for (size_t i = 0; i < sections.size(); ++i) {
-        for (bool side : {false, true}) {
-          const auto& refs = side ? sections[i].headers : sections[i].footers;
-          auto visible = Reference(refs, "default");
-          if (visible != Reference(refs, "even") &&
-              !ResolveStory(i, side, "even", true, visible)) return;
-        }
-      }
-      model_->even_headers = true;
-      result_.word_edits.stories.enable_even_headers = true;
-    }
-
-    auto plan = SelectStories(edit.target, header);
-    std::set<std::string> done;
-    bool any = false;
-    for (const auto& [i, kind] : plan.slots) {
-      const auto& section = sections[i];
-      const auto& refs = header ? section.headers : section.footers;
-      const auto part = Reference(refs, kind);
-      const bool first_copy = kind == "first" && !section.title_page;
-      if (!first_copy && done.contains(part)) {
-        if (!section.setup_editable) {
-          Fail("Read-only section.", IDS_CROFFICE_SCRIPT_READ_ONLY);
-          return;
-        }
-        continue;
-      }
-      const bool share = !part.empty() && !first_copy && plan.targeted[part] == plan.uses[part];
-      auto visible = part;
-      if (first_copy) {
-        if (model_->even_headers && !page_.first_even.contains(i)) {
-          Fail("Pagination is incomplete.", IDS_CROFFICE_AI_STALE);
-          return;
-        }
-        visible = Reference(refs, model_->even_headers && page_.first_even.at(i) ? "even" : "default");
-      }
-      if (!visible.empty() && !model_->word_stories.contains(visible)) {
-        Fail("Unavailable header or footer.", IDS_CROFFICE_SCRIPT_READ_ONLY);
-        return;
-      }
-      auto paragraphs = visible.empty() ? std::vector<Block>{model_->EmptyStoryParagraph()}
-                                        : model_->word_stories.at(visible);
-      const bool set = replacement && edit.match.empty();
-      const bool reset = set && (paragraphs.size() != 1 ||
-          std::ranges::any_of(paragraphs, [](const Block& b) {
-            return b.replaceable_story_drawing || !b.pictures.empty() || !b.floating_pictures.empty() || !b.position_tabs.empty() ||
-                   b.table_id >= 0 || std::ranges::any_of(b.runs, [](const Run& run) {
-                     return run.field_content || run.source_break;
-                   });
-          }));
-      if (reset) {
-        if (std::ranges::any_of(paragraphs, [](const Block& b) { return !b.editable && !b.replaceable_story_drawing; })) {
-          Fail("Read-only header or footer.", IDS_CROFFICE_SCRIPT_READ_ONLY);
-          return;
-        }
-        result_.replaces_rich_story = true;
-        paragraphs = {model_->EmptyStoryParagraph()};
-      }
-      bool matched = false;
-      for (auto& block : paragraphs) {
-        const auto text = block.Text();
-        std::vector<gfx::Range> matches;
-        if (edit.match.empty()) {
-          if (set || !text.empty()) matches.emplace_back(0, text.size());
-        } else {
-          for (const auto& span : StoryText(block)) {
-            auto segment = std::u16string_view(text).substr(span.start(), span.length());
-            for (size_t pos = segment.find(edit.match); pos != segment.npos;
-                 pos = segment.find(edit.match, pos + edit.match.size()))
-              matches.emplace_back(span.start() + pos, span.start() + pos + edit.match.size());
-          }
-        }
-        if (matches.empty()) continue;
-        if (!block.editable || !section.setup_editable) {
-          Fail("Read-only header or footer.", IDS_CROFFICE_SCRIPT_READ_ONLY);
-          return;
-        }
-        if (replacement && !replacement->empty()) {
-          if (matches.size() > remaining_growth_ / replacement->size()) {
-            Fail("Replacement is too long.", IDS_CROFFICE_AI_TOO_LONG);
-            return;
-          }
-          remaining_growth_ -= matches.size() * replacement->size();
-        }
-        matched = true;
-        OfficeDocument::RewriteRanges(block, matches, replacement ? *replacement : std::u16string_view(),
-                                      std::get_if<CharacterFormat>(&edit.change));
-      }
-      if (!matched) continue;
-      any = true;
-      auto dest = share && !reset ? std::optional(part) :
-          ResolveStory(i, header, kind, true, reset ? std::string() : visible);
-      if (!dest) return;
-      model_->word_stories[*dest] = std::move(paragraphs);
-      changed_stories_.insert(*dest);
-      if (share && !reset) done.insert(part);
-    }
-    if (!any) Fail("No matching text.", IDS_CROFFICE_AI_NO_MATCH);
-  }
-
-  std::string Invoke(std::string input) {
+  std::string Invoke(std::string input, bool write) {
     auto req = base::JSONReader::ReadDict(input, base::JSON_PARSE_RFC);
     if (!req) return R"({"error":"Invalid request."})";
+    const auto previous_count = result_.page_replacements;
+    if (write) {
+      result_.page_replacements.reset();
+      result_.sheet_summary.clear();
+    }
     auto value = result_.error.empty() ? Dispatch(*req) : std::nullopt;
+    if (write) {
+      // Report a page total only if every queued write was a replacement there.
+      if (has_writes_ && !previous_count) result_.page_replacements.reset();
+      if (result_.page_replacements) *result_.page_replacements += previous_count.value_or(0);
+      has_writes_ = true;
+    }
     if (!value) {
       if (result_.error.empty()) Fail("Invalid arguments for this operation.");
       base::DictValue error;
@@ -391,6 +318,15 @@ class Session {
       sheets.Append(std::move(sheet));
     }
     out.Set("sheets", std::move(sheets));
+    out.Set("hasSelection", blocks_.contains(cursor_.block));
+    if (blocks_.contains(cursor_.block) && page_.line.IsValid() &&
+        page_.line.GetMax() <= blocks_.at(cursor_.block).Text().size()) {
+      out.Set("line", base::DictValue().Set("id", static_cast<int>(cursor_.block))
+          .Set("start", static_cast<int>(page_.line.start())).Set("end", static_cast<int>(page_.line.end()))
+          .Set("version", 0));
+    }
+    if (page_.title) out.Set("title", static_cast<int>(*page_.title));
+    if (page_.sheet_selection) out.Set("selectionAddress", page_.sheet_selection->first.Name() + ":" + page_.sheet_selection->last.Name());
     out.Set("body", std::move(ids));
     out.Set("sections", static_cast<int>(model_->word_sections.size()));
     out.Set("section", static_cast<int>(page_.section));
@@ -413,6 +349,13 @@ class Session {
         if (id < original_count_) result_.paragraphs.emplace(id, std::move(blocks_.at(id)));
       for (const auto& key : sheet_writes_) {
         auto index = model_->CellPosition(key.first, key.second);
+        const auto style = model_->blocks.at(index).cell_style;
+        if (style >= initial_styles_) {
+          const auto& format = model_->cell_styles.at(style);
+          result_.cell_styles.try_emplace(style, format);
+          if (auto it = model_->number_formats.find(format.number_format); it != model_->number_formats.end())
+            result_.number_formats.insert(*it);
+        }
         result_.cells[key].emplace(std::move(model_->blocks.at(index)));
       }
     }
@@ -421,37 +364,6 @@ class Session {
 
  private:
   using Ranges = std::map<size_t, std::vector<gfx::Range>>;
-
-  struct StoryTargets {
-    std::vector<std::pair<size_t, std::string>> slots;
-    std::map<std::string, size_t> uses;
-    std::map<std::string, size_t> targeted;
-  };
-
-  StoryTargets SelectStories(const QwenArea& target, bool header) const {
-    StoryTargets plan;
-    const auto& sections = model_->word_sections;
-    for (size_t i = 0; i < sections.size(); ++i) {
-      const auto& section = sections[i];
-      const auto& refs = header ? section.headers : section.footers;
-      for (const auto& [kind, part] : refs) ++plan.uses[part];
-      if ((target.sections == QwenArea::Sections::kCurrent && i != blocks_.at(cursor_.block).section) ||
-          (target.sections == QwenArea::Sections::kFirst && i != 0)) continue;
-      const auto pages = target.pages;
-      for (const std::string kind : {"default", "first", "even"}) {
-        const bool enabled = kind == "default" || (kind == "first" ? section.title_page : model_->even_headers);
-        if (!(pages == QwenArea::Pages::kAll && enabled) &&
-            !(pages == QwenArea::Pages::kDefault && kind == "default") &&
-            !(pages == QwenArea::Pages::kFirst && kind == "first") &&
-            !(pages == QwenArea::Pages::kEven && kind == "even")) continue;
-        plan.slots.emplace_back(i, kind);
-        ++plan.targeted[Reference(refs, kind)];
-      }
-    }
-
-    return plan;
-  }
-
 
   std::optional<base::Value> Fail(std::string reason, int message = IDS_CROFFICE_SCRIPT_ARGUMENT) {
     result_.error_message = message;
@@ -491,6 +403,11 @@ class Session {
     return ResolveStory(*index, *header, *kind, independent);
   }
 
+  std::string FirstPageStoryKind(size_t index) const {
+    const auto parity = page_.first_even.find(index);
+    return model_->even_headers && parity != page_.first_even.end() && parity->second ? "even" : "default";
+  }
+
   std::optional<std::string> ResolveStory(size_t index, bool header, const std::string& kind,
                                           bool independent, std::optional<std::string> copy_from = {}) {
     auto& section = model_->word_sections[index];
@@ -510,8 +427,7 @@ class Session {
       Fail("Wait for pagination to finish before separating the first-page story.");
       return {};
     }
-    const std::string first_kind = model_->even_headers && page_.first_even.contains(index) &&
-        page_.first_even.at(index) ? "even" : "default";
+    const auto first_kind = FirstPageStoryKind(index);
     const auto source = copy_from.value_or(enable ? Reference(refs, first_kind) : part);
     auto& companion = header ? section.footers : section.headers;
     StorySetup setup{static_cast<size_t>(index), header, kind, source, part, enable,
@@ -617,26 +533,45 @@ class Session {
     MarkChanged(id);
   }
 
-  std::optional<base::Value> Search(const base::DictValue& req, bool replace, size_t* count = nullptr) {
+  std::optional<base::Value> Search(const base::DictValue& req, const std::string* replacement_arg) {
     const auto* scope = req.Find("scope");
     const auto* needle_arg = req.FindString("needle");
-    const auto* replacement_arg = req.FindString("replacement");
     if (!scope || !needle_arg || needle_arg->empty()) return Fail("A nonempty literal search string is required.");
     const auto needle = base::UTF8ToUTF16(*needle_arg);
     const auto replacement = replacement_arg ? base::UTF8ToUTF16(*replacement_arg) : std::u16string();
-    if (!PlainText(needle) || (replace && (!replacement_arg || !PlainText(replacement))))
+    if (!PlainText(needle) || (replacement_arg && !PlainText(replacement)))
       return Fail("Search and replacement must be single-line text.");
+    const auto* options = req.FindDict("options");
+    std::string occurrence = "all";
+    bool whole_word = false;
+    if (options) {
+      for (const auto [key, value] : *options) {
+        if (key == "wholeWord" && value.is_bool()) whole_word = value.GetBool();
+        else if (key == "occurrence" && value.is_string()) occurrence = value.GetString();
+        else return Fail("Unknown replacement option.");
+      }
+      if (occurrence != "all" && occurrence != "first" && occurrence != "even" && occurrence != "odd")
+        return Fail("Unknown occurrence filter.");
+    }
+    size_t matched = 0, replaced = 0;
     Ranges targets;
     auto whole = [&](size_t id) {
       size_t length = 0;
       for (const auto& run : Get(id).runs) length += run.text.size();
       targets[id].emplace_back(0, length);
     };
-    if (scope->is_string() && scope->GetString() == "body") {
+    if (model_->format == "pptx") {
+      if (!replacement_arg) return {};
+      const auto shape = scope->is_dict() ? scope->GetDict().FindInt("shape") : std::nullopt;
+      if (!shape && !(scope->is_string() && scope->GetString() == "slide")) return {};
+      for (const auto& [id, block] : blocks_)
+        if (!shape || block.shape == *shape) whole(id);
+    } else if (scope->is_string() && scope->GetString() == "body") {
       for (const auto& [id, block] : blocks_) if (block.body_paragraph) whole(id);
     } else if (scope->is_string() && scope->GetString() == "page") {
       if (page_stale_) return Fail("An edit crossed the captured page boundary. Run the page operation in a new script.", IDS_CROFFICE_SCRIPT_RANGE);
       targets = page_.ranges;
+      if (replacement_arg) result_.page_replacements = 0;
     } else if (scope->is_dict() && scope->GetDict().contains("section")) {
       auto part = ResolveStory(scope->GetDict(), false);
       if (!part) return {};
@@ -655,10 +590,21 @@ class Session {
       auto& block = Get(id);
       const auto text = block.Text();
       std::vector<gfx::Range> matches;
+      std::optional<base::i18n::BreakIterator> boundaries;
+      if (whole_word) {
+        boundaries.emplace(text, base::i18n::BreakIterator::BREAK_WORD);
+        if (!boundaries->Init()) return Fail("Cannot determine word boundaries.");
+      }
       auto scan = [&](size_t begin, size_t end) {
         const auto segment = std::u16string_view(text).substr(begin, end - begin);
-        for (size_t pos = 0; (pos = segment.find(needle, pos)) != segment.npos; pos += needle.size())
-          matches.emplace_back(begin + pos, begin + pos + needle.size());
+        for (size_t pos = 0; (pos = segment.find(needle, pos)) != segment.npos; pos += needle.size()) {
+          const size_t start = begin + pos, stop = start + needle.size();
+          if (boundaries && !(boundaries->IsStartOfWord(start) && boundaries->IsEndOfWord(stop))) continue;
+          ++matched;
+          if ((occurrence == "first" && matched != 1) || (occurrence == "even" && matched % 2) ||
+              (occurrence == "odd" && !(matched % 2))) continue;
+          matches.emplace_back(start, stop);
+        }
       };
       if (story_by_id_.contains(id)) {
         const auto segments = StoryText(block);
@@ -669,8 +615,7 @@ class Session {
           }
       } else for (const auto& range : ranges) scan(range.start(), range.end());
       if (matches.empty()) continue;
-      if (count) *count += matches.size();
-      if (!replace) {
+      if (!replacement_arg) {
         for (const auto& match : matches) found.Append(Target(id, match));
       } else if (needle != replacement) {
         if (!block.editable) return Fail("A match is in a read-only paragraph.", IDS_CROFFICE_SCRIPT_READ_ONLY);
@@ -681,9 +626,16 @@ class Session {
         }
         OfficeDocument::RewriteRanges(block, matches, replacement, nullptr);
         TextChanged(id, matches, replacement.size());
+        replaced += matches.size();
+        if (result_.page_replacements) *result_.page_replacements += matches.size();
       }
     }
-    return replace ? base::Value(true) : base::Value(std::move(found));
+    if (!replacement_arg) return base::Value(std::move(found));
+    base::DictValue summary;
+    summary.Set("matched", static_cast<double>(matched));
+    summary.Set("replaced", static_cast<double>(replaced));
+    if (scope->is_string() && scope->GetString() == "page") summary.Set("pageNumber", static_cast<int>(page_.number));
+    return base::Value(std::move(summary));
   }
 
   std::optional<base::Value> ReadParagraphs(const base::DictValue& req) {
@@ -785,12 +737,66 @@ class Session {
     return base::Value(std::move(tables));
   }
 
+  std::optional<base::Value> SummarizeRange(size_t sheet, CellRange range, const base::ListValue* metrics) {
+    if (!metrics || metrics->empty() || metrics->size() > 6) return Fail("Specify summary metrics.");
+    bool numbers = false, rows = false;
+    for (const auto& item : *metrics) {
+      if (!item.is_string()) return {};
+      const auto& name = item.GetString();
+      if (name != "sum" && name != "count" && name != "average" && name != "min" && name != "max" && name != "rowCount")
+        return Fail("Unknown summary metric.");
+      numbers |= name != "rowCount";
+      rows |= name == "rowCount";
+    }
+    size_t count = 0;
+    int populated_rows = 0, previous_row = 0;
+    long double sum = 0;
+    double low = 0, high = 0;
+    if (!model_->VisitSheetCells(sheet, range, [&](const Block& cell) {
+          if (rows && cell.row != previous_row && HasExcelRowData(cell)) {
+            ++populated_rows;
+            previous_row = cell.row;
+          }
+          if (!numbers) return true;
+          const auto value = model_->CalculatedValue(cell);
+          if (!value && (model_->EnteredFormula(cell) || (cell.HasStoredFormula() &&
+              (!cell.formula_cache || !model_->CurrentFormulaCache(cell))))) return false;
+          auto n = value ? value->Number() : cell.IsBooleanValue() ? std::nullopt : model_->CellNumber(cell);
+          if (n) {
+            low = count ? std::min(low, *n) : *n;
+            high = count ? std::max(high, *n) : *n;
+            sum += *n;
+            ++count;
+          }
+          return true;
+        })) return Fail("Cannot summarize a range with unavailable formula results.");
+    base::DictValue out;
+    std::u16string summary;
+    for (const auto& item : *metrics) {
+      const auto& name = item.GetString();
+      if (out.contains(name)) continue;
+      std::optional<double> value;
+      if (name == "rowCount") value = populated_rows;
+      else if (name == "count") value = count;
+      else if (name == "sum") value = static_cast<double>(sum);
+      else if (count) value = name == "average" ? static_cast<double>(sum / count) : name == "min" ? low : high;
+      if (value && !std::isfinite(*value)) return Fail("Summary exceeds the numeric range.");
+      out.Set(name, value ? base::Value(*value) : base::Value());
+      if (!summary.empty()) summary += u"  ·  ";
+      summary += base::ASCIIToUTF16(base::ToUpperASCII(name) + "(" + range.first.Name() + ":" + range.last.Name() + ")") + u" = " +
+          (value ? base::NumberToString16(*value) : u"–");
+    }
+    result_.sheet_summary = std::move(summary);
+    return base::Value(std::move(out));
+  }
+
   std::optional<base::Value> SheetRange(const base::DictValue& req, const std::string& op) {
     const auto sheet = req.FindInt("sheet");
     const auto* address = req.FindString("address");
     const auto range = address ? CellRange::Parse(*address) : std::nullopt;
     if (!sheet || *sheet < 0 || !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet)) || !range)
       return Fail("Specify a visible worksheet and an A1 cell or rectangular range.");
+    if (op == "sheetSummary") return SummarizeRange(*sheet, *range, req.FindList("metrics"));
     const int height = range->last.row - range->first.row + 1, width = range->last.column - range->first.column + 1;
     if (height > 65536 / width) return Fail("Read or write at most 65536 cells per range.");
     if (op == "sheetRead") {
@@ -858,6 +864,58 @@ class Session {
       if (!complete) return Fail("Read this range in smaller chunks.");
       return base::Value(std::move(out));
     }
+    if (op == "sheetFormat") {
+      const auto* patch = req.FindDict("format");
+      if (!patch || patch->empty()) return {};
+      CharacterFormat font;
+      std::optional<uint32_t> fill;
+      CellStyleEdit layout{};
+      for (const auto [key, value] : *patch) {
+        if (key == "underline" && value.is_string()) {
+          const auto& mode = value.GetString();
+          if (mode == "none") layout.font.underline = SheetUnderline::kNone;
+          else if (mode == "single") layout.font.underline = SheetUnderline::kSingle;
+          else if (mode == "double") layout.font.underline = SheetUnderline::kDouble;
+          else if (mode == "singleAccounting") layout.font.underline = SheetUnderline::kSingleAccounting;
+          else if (mode == "doubleAccounting") layout.font.underline = SheetUnderline::kDoubleAccounting;
+          else return Fail("Invalid underline style.");
+        } else if (key == "verticalAlignment" && value.is_string()) {
+          layout.vertical = value.GetString();
+          if (layout.vertical != "top" && layout.vertical != "center" && layout.vertical != "bottom" &&
+              layout.vertical != "justify" && layout.vertical != "distributed") return Fail("Invalid vertical alignment.");
+        } else if (key == "size") {
+          const auto points = value.GetIfDouble();
+          if (!points || *points < 1 || *points > 409) return Fail("Font size must be between 1 and 409 points.");
+          layout.font.points = *points;
+        } else if (key == "bold" || key == "italic" || key == "color" || key == "name") {
+          if (!ParseFormat(base::DictValue().Set(key, value.Clone()), font)) return {};
+        } else if (key == "fill") {
+          CharacterFormat color;
+          if (!ParseFormat(base::DictValue().Set("color", value.Clone()), color)) return {};
+          fill = color.rgb;
+        } else if (key == "horizontalAlignment" && value.is_string()) {
+          layout.horizontal = value.GetString();
+          if (layout.horizontal != "general" && layout.horizontal != "left" &&
+              layout.horizontal != "center" && layout.horizontal != "right" && layout.horizontal != "fill" &&
+              layout.horizontal != "justify" && layout.horizontal != "distributed" &&
+              layout.horizontal != "centerContinuous") return Fail("Unsupported horizontal alignment.");
+        } else if (key == "wrapText" && value.is_bool()) {
+          layout.wrap = value.GetBool();
+        } else if (key == "numberFormat" && value.is_string()) {
+          const auto& code = value.GetString();
+          if (!PlainText(base::UTF8ToUTF16(code)) || !(layout.number = model_->InternNumberFormat(code)))
+            return Fail("Invalid number format.");
+        } else return {};
+      }
+      for (int i = 0; i < range->CellCount(); ++i) {
+        const auto at = range->AddressAt(i);
+        bool changed = false;
+        if (!model_->SetScriptCellFormat(*sheet, at, font, fill, changed, layout))
+          return Fail("Cannot format " + at.Name() + ". Check sheet protection, merged cells and cell limits.");
+        if (changed) sheet_writes_.emplace(*sheet, at);
+      }
+      return base::Value(true);
+    }
     const auto* matrix = req.FindList("matrix");
     if (!matrix || matrix->size() != size_t(height)) return Fail("The matrix height must match the range.");
     for (int r = 0; r < height; ++r) {
@@ -892,9 +950,63 @@ class Session {
     return base::Value(true);
   }
 
+  std::optional<base::Value> SetStoryText(const base::DictValue& req) {
+    auto part = ResolveStory(req, false);
+    const auto* text = req.FindString("text");
+    if (!part || !text) return {};
+    const auto replacement = base::UTF8ToUTF16(*text);
+    if (!PlainText(replacement) || replacement.size() > remaining_growth_) return Fail("Invalid story text.");
+    const size_t index = *req.FindInt("section");
+    const bool header = *req.FindBool("header");
+    const auto& kind = *req.FindString("kind");
+    auto& section = model_->word_sections[index];
+    if (!section.setup_editable) return Fail("Read-only section.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    if (kind == "even" && !model_->even_headers) {
+      for (size_t i = 0; i < model_->word_sections.size(); ++i) {
+        for (bool side : {false, true}) {
+          const auto& refs = side ? model_->word_sections[i].headers : model_->word_sections[i].footers;
+          const auto visible = Reference(refs, "default");
+          if (visible != Reference(refs, "even") && !ResolveStory(i, side, "even", true, visible)) return {};
+        }
+      }
+      model_->even_headers = true;
+      result_.word_edits.stories.enable_even_headers = true;
+    }
+    const auto& refs = header ? section.headers : section.footers;
+    const auto visible = Reference(refs, kind == "first" && !section.title_page ? FirstPageStoryKind(index) : kind);
+    bool rich = false;
+    if (!visible.empty()) {
+      const auto it = model_->word_stories.find(visible);
+      if (it == model_->word_stories.end()) return Fail("Unavailable header or footer.");
+      const auto& paragraphs = it->second;
+      if (std::ranges::any_of(paragraphs, [](const Block& b) { return !b.editable && !b.replaceable_story_drawing; }))
+        return Fail("Read-only header or footer.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+      rich = paragraphs.size() != 1 || std::ranges::any_of(paragraphs, [](const Block& b) {
+        return b.replaceable_story_drawing || !b.pictures.empty() || !b.floating_pictures.empty() ||
+            !b.position_tabs.empty() || b.table_id >= 0 || std::ranges::any_of(b.runs, [](const Run& run) {
+              return run.field_content || run.source_break;
+            });
+      });
+    }
+    part = ResolveStory(index, header, kind, true, rich ? std::optional(std::string()) : std::nullopt);
+    if (!part) return {};
+    result_.replaces_rich_story |= rich;
+    auto& block = model_->word_stories.at(*part).front();
+    const auto original = block.Text();
+    if (original != replacement) {
+      const gfx::Range entire(0, original.size());
+      OfficeDocument::RewriteRanges(block, base::span_from_ref(entire), replacement, nullptr);
+      remaining_growth_ -= replacement.size();
+      ++versions_[StoryIds(*part).front()];
+      changed_stories_.insert(*part);
+    }
+    return base::Value(true);
+  }
+
   std::optional<base::Value> Dispatch(const base::DictValue& req) {
     const auto* op = req.FindString("op");
     if (!op) return Fail("Missing operation name.");
+    if (result_.draft) return Fail("Insert paragraphs in a separate script operation.");
     if (*op == "history") {
       auto redo = req.FindBool("redo");
       if (!redo || (*redo ? !page_.can_redo : !page_.can_undo)) return Fail("History command is unavailable.");
@@ -902,13 +1014,66 @@ class Session {
       return base::Value(true);
     }
     if (model_->format == "xlsx") {
-      if (*op == "sheetRead" || *op == "sheetValues" || *op == "sheetFormulas") return SheetRange(req, *op);
+      if (op->starts_with("excel"))
+        return RunExcelRangeOperation(*model_, req, sheet_writes_, result_.sheet_summary, result_.error);
+      if (*op == "sheetUsedRange") {
+        auto sheet = req.FindInt("sheet");
+        if (!sheet || *sheet < 0 || !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet))) return {};
+        std::optional<CellRange> used;
+        if (!model_->VisitSheetCells(*sheet, {{1, 0}, {1048576, 16383}}, [&](const Block& block) {
+              if (!block.HasStoredFormula() && !block.original_cell_style && block.cell_style == 0 &&
+                  std::ranges::all_of(block.runs, [](const Run& run) { return run.text.empty(); })) return true;
+              const CellAddress at{block.row, block.column};
+              if (!used) used = CellRange{at, at};
+              used->first.row = std::min(used->first.row, at.row);
+              used->first.column = std::min(used->first.column, at.column);
+              used->last.row = std::max(used->last.row, at.row);
+              used->last.column = std::max(used->last.column, at.column);
+              return true;
+            })) return Fail("Cannot determine worksheet extent.");
+        return used ? base::Value(used->first.Name() + ":" + used->last.Name()) : base::Value();
+      }
+      if (*op == "sheetSummary" || *op == "sheetRead" || *op == "sheetValues" || *op == "sheetFormulas" || *op == "sheetFormat") return SheetRange(req, *op);
       return {};
     }
+    if (model_->format == "pptx") {
+      if (*op == "slideShapes") {
+        base::ListValue ids;
+        std::set<int> seen;
+        for (const auto& [id, block] : blocks_) if (seen.insert(block.shape).second) ids.Append(block.shape);
+        return base::Value(std::move(ids));
+      }
+      if (*op == "slideText") {
+        auto shape = req.FindInt("shape");
+        if (!shape) return {};
+        std::u16string text;
+        bool found = false;
+        for (const auto& [id, block] : blocks_) {
+          if (block.shape != *shape) continue;
+          if (found) text.push_back(u'\n');
+          text += block.Text();
+          found = true;
+        }
+        return found ? std::optional(base::Value(text)) : std::nullopt;
+      }
+      if (*op != "replaceAll") return {};
+    }
+    if (*op == "createDraft") {
+      const auto* items = req.FindList("paragraphs");
+      if (!items || !(result_.draft = ReadDraftParagraphs(*items))) return Fail("Invalid draft paragraphs.");
+      result_.new_document = true;
+      return base::Value(true);
+    }
+    if (*op == "setStoryText") return SetStoryText(req);
     if (*op == "readParagraphs") return ReadParagraphs(req);
     if (*op == "getPageSetup" || *op == "setPageSetup") return SectionPage(req, *op == "setPageSetup");
     if (*op == "tables") return Tables();
-    if (*op == "findAll" || *op == "replaceAll") return Search(req, *op == "replaceAll");
+    if (*op == "findAll") return Search(req, nullptr);
+    if (*op == "replaceAll") {
+      const auto* replacement = req.FindString("replacement");
+      if (!replacement) return Fail("Search and replacement must be single-line text.");
+      return Search(req, replacement);
+    }
     if (*op == "page") {
       base::ListValue ranges;
       if (page_stale_) return Fail("An edit crossed the captured page boundary. Run the page operation in a new script.", IDS_CROFFICE_SCRIPT_RANGE);
@@ -922,6 +1087,17 @@ class Session {
       if (!part) return {};
       base::ListValue ids;
       for (size_t id : StoryIds(*part)) ids.Append(static_cast<int>(id));
+      return base::Value(std::move(ids));
+    }
+    if ((*op == "formatState" || *op == "selection") && !blocks_.contains(cursor_.block))
+      return Fail("There is no active paragraph.");
+    if (*op == "headings") {
+      auto level = req.FindInt("level");
+      if (!level || *level < 0 || *level > 9) return {};
+      base::ListValue ids;
+      for (const auto& [i, block] : blocks_)
+        if (block.body_paragraph && block.outline < 9 && (!*level || block.outline + 1 == *level))
+          ids.Append(static_cast<int>(i));
       return base::Value(std::move(ids));
     }
     if (*op == "formatState") {
@@ -982,6 +1158,17 @@ class Session {
     gfx::Range range(*start, *end);
     const bool at_caret = static_cast<size_t>(*id) == cursor_.block && range.is_empty() &&
                           cursor_.selection == range;
+    if (*op == "insertParagraphs") {
+      if (*id >= static_cast<int>(original_count_) || !block.body_paragraph || !changed_.empty() ||
+          !inserted_.empty() || !changed_stories_.empty() || !result_.word_edits.pages.empty() ||
+          result_.history_redo || result_.draft) return Fail("Use insertParagraphs as the only edit.");
+      const auto* items = req.FindList("paragraphs");
+      if (!items) return {};
+      result_.draft = ReadDraftParagraphs(*items);
+      if (!result_.draft) return Fail("Invalid draft paragraphs.");
+      cursor_ = {static_cast<size_t>(*id), range};
+      return base::Value(true);
+    }
     if (*op == "insertTable") {
       const auto rows = req.FindInt("rows"), cols = req.FindInt("columns");
       if (!rows || !cols) return {};
@@ -1040,7 +1227,12 @@ class Session {
       if (!value) return {};
       const auto replacement = base::UTF8ToUTF16(*value);
       if (!PlainText(replacement)) return {};
-      if (std::u16string_view(text).substr(*start, range.length()) == replacement) return base::Value(true);
+      const bool changed = std::u16string_view(text).substr(*start, range.length()) != replacement;
+      const auto page = page_.ranges.find(*id);
+      if (!range.is_empty() && !page_stale_ && page != page_.ranges.end() &&
+          std::ranges::any_of(page->second, [&](gfx::Range span) { return range.IsBoundedBy(span); }))
+        result_.page_replacements = changed ? 1 : 0;
+      if (!changed) return base::Value(true);
       if (story_by_id_.contains(*id) && !range.is_empty()) {
         OfficeDocument::RewriteRanges(block, base::span_from_ref(range), replacement, nullptr);
       } else {
@@ -1055,8 +1247,10 @@ class Session {
 
   std::map<size_t, Block> blocks_;
   std::unique_ptr<OfficeDocument> model_;
+  const size_t initial_styles_ = model_->cell_styles.size();
   WordScriptPage page_;
   std::unique_ptr<gfx::FontList> default_font_;
+  bool has_writes_ = false;
   bool page_stale_ = false;
   size_t remaining_growth_ = 16u << 20;
   size_t next_id_;
@@ -1082,13 +1276,23 @@ class ScriptDeadline : public base::Watchdog::Delegate {
   const raw_ref<v8::Isolate> isolate_;
 };
 
-DocumentScriptResult Execute(base::FilePath path, std::string sdk, std::map<size_t, Block> blocks,
+DocumentScriptResult Execute(AiCommandTiming timing, DocumentScriptSource input, std::string sdk, std::map<size_t, Block> blocks,
                          std::unique_ptr<OfficeDocument> model, WordScriptPage page, Cursor cursor,
                          std::optional<CharacterFormat> typing, std::unique_ptr<gfx::FontList> default_font) {
+  const auto setup_start = timing.Mark("script_worker_started");
+  absl::Cleanup setup_failed = [&] { timing.Mark("js_setup", setup_start, "failed"); };
   Session session(std::move(blocks), std::move(model), std::move(page), cursor, std::move(typing), std::move(default_font));
   std::string source;
-  if (!base::ReadFileToStringWithMaxSize(path, &source, 4 * 1024 * 1024) || sdk.empty())
-    return session.Finish("Could not read the script or document SDK.");
+  std::string label = "Codex";
+  if (auto* path = std::get_if<base::FilePath>(&input)) {
+    label = path->BaseName().AsUTF8Unsafe();
+    if (!base::ReadFileToStringWithMaxSize(*path, &source, 4 * 1024 * 1024))
+      return session.Finish("Could not read the script.");
+  } else {
+    source = std::move(std::get<std::string>(input));
+    if (source.empty() || source.size() > 65536) return session.Finish("Invalid Codex script length.");
+  }
+  if (sdk.empty()) return session.Finish("Could not read the document SDK.");
   if (!base::IsStringUTF8(source)) return session.Finish("Script must be UTF-8.");
 
   static std::once_flag init;
@@ -1112,6 +1316,7 @@ DocumentScriptResult Execute(base::FilePath path, std::string sdk, std::map<size
   v8::HandleScope handles(isolate);
   isolate->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
   auto context = v8::Context::New(isolate);
+  if (std::holds_alternative<std::string>(input)) context->AllowCodeGenerationFromStrings(false);
   v8::Context::Scope context_scope(context);
   v8::TryCatch caught(isolate);
   auto error_text = [&](v8::Local<v8::Value> value) {
@@ -1130,7 +1335,7 @@ DocumentScriptResult Execute(base::FilePath path, std::string sdk, std::map<size
         text += "\n" + frames.substr(at, end - at);
       }
     }
-    base::ReplaceSubstringsAfterOffset(&text, 0, marker, path.BaseName().AsUTF8Unsafe() + ":");
+    base::ReplaceSubstringsAfterOffset(&text, 0, marker, label + ":");
     return text;
   };
   auto exception = [&] {
@@ -1138,7 +1343,7 @@ DocumentScriptResult Execute(base::FilePath path, std::string sdk, std::map<size
     auto detail = error_text(caught.Exception());
     auto message = caught.Message();
     if (!message.IsEmpty() && gin::V8ToString(isolate, message->GetScriptResourceName()) == "croffice-user-script") {
-      detail += "\n" + path.BaseName().AsUTF8Unsafe() + ":" +
+      detail += "\n" + label + ":" +
           base::NumberToString(message->GetLineNumber(context).FromMaybe(1)) + ":" +
           base::NumberToString(message->GetStartColumn(context).FromMaybe(0) + 1);
     }
@@ -1164,40 +1369,31 @@ DocumentScriptResult Execute(base::FilePath path, std::string sdk, std::map<size
   if (!factory.As<v8::Function>()->Call(context, v8::Undefined(isolate), 3, inputs).ToLocal(&invoke) ||
       !invoke->IsFunction()) return session.Finish(exception());
   v8::Local<v8::Value> value;
+  std::move(setup_failed).Cancel();
+  const auto js_start = timing.Mark("js_setup", setup_start);
+  auto finish_js = [&](std::string error) {
+    const auto end = timing.Mark("js_run", js_start, error.empty() ? "ok" : "failed");
+    auto result = session.Finish(std::move(error));
+    result.js_finished = end;
+    return result;
+  };
   if (!invoke.As<v8::Function>()->Call(context, v8::Undefined(isolate), 1, &user).ToLocal(&value) ||
-      !value->IsPromise()) return session.Finish(exception());
+      !value->IsPromise()) return finish_js(exception());
   isolate->PerformMicrotaskCheckpoint();
   auto promise = value.As<v8::Promise>();
-  if (isolate->IsExecutionTerminating() || caught.HasTerminated()) return session.Finish("Script timed out.");
+  if (isolate->IsExecutionTerminating() || caught.HasTerminated()) return finish_js("Script timed out.");
   if (promise->State() == v8::Promise::kRejected)
-    return session.Finish(error_text(promise->Result()));
-  if (promise->State() != v8::Promise::kFulfilled) return session.Finish("Script did not complete.");
-  return session.Finish({});
+    return finish_js(error_text(promise->Result()));
+  if (promise->State() != v8::Promise::kFulfilled) return finish_js("Script did not complete.");
+  return finish_js({});
 }
 
 }  // namespace
 
-DocumentScriptResult PrepareWordAreaEdit(const OfficeDocument& document, WordScriptPage page,
-                                         Cursor cursor, const QwenAreaEdit& edit) {
-  std::map<size_t, Block> blocks;
-  auto model = std::make_unique<OfficeDocument>();
-  model->format = document.format;
-  if (edit.target.part == QwenArea::Part::kPage) {
-    for (const auto& [id, spans] : page.ranges) blocks.emplace(id, document.blocks.at(id));
-  } else {
-    blocks.emplace(cursor.block, document.blocks.at(cursor.block));
-    model->word_sections = document.word_sections;
-    model->word_stories = document.word_stories;
-    model->even_headers = document.even_headers;
-    model->default_word_paragraph = document.default_word_paragraph;
-  }
-  Session session(std::move(blocks), std::move(model), std::move(page), cursor, {}, nullptr);
-  session.ApplyArea(edit);
-  return session.Finish({});
-}
-
-void RunDocumentScript(base::FilePath path, const OfficeDocument& document, WordScriptPage page, Cursor cursor,
-                   std::optional<CharacterFormat> typing, base::OnceCallback<void(DocumentScriptResult)> reply) {
+void RunDocumentScript(DocumentScriptSource input, const OfficeDocument& document, WordScriptPage page, Cursor cursor,
+                   std::optional<CharacterFormat> typing, base::OnceCallback<void(DocumentScriptResult)> reply,
+                   AiCommandTiming timing) {
+  const auto snapshot_start = timing.Mark("snapshot_started");
   // Copy paragraph state for the worker. The live document and its package stay on the UI sequence.
   std::map<size_t, Block> snapshot;
   std::unique_ptr<OfficeDocument> model;
@@ -1205,7 +1401,19 @@ void RunDocumentScript(base::FilePath path, const OfficeDocument& document, Word
   page.can_redo = document.can_redo();
   if (document.format == "xlsx") {
     model = document.SheetScriptSnapshot();
+  } else if (document.format == "pptx") {
+    model = std::make_unique<OfficeDocument>();
+    model->format = document.format;
+    for (size_t i = 0; i < document.blocks.size(); ++i) {
+      const auto& block = document.blocks[i];
+      if (block.section != page.section || block.slide_fixed || block.shape < 0) continue;
+      auto& copy = snapshot[i];
+      copy.shape = block.shape;
+      copy.editable = block.editable;
+      copy.runs = block.runs;
+    }
   } else {
+    page.title = document.TitleParagraph(cursor);
     for (size_t i = 0; i < document.blocks.size(); ++i) {
       const auto& source = document.blocks[i];
       auto& copy = snapshot[i];
@@ -1239,8 +1447,9 @@ void RunDocumentScript(base::FilePath path, const OfficeDocument& document, Word
   for (const auto& face : font.GetFonts()) families.push_back(face.GetFontName());
   auto default_font = std::make_unique<gfx::FontList>(families, font.GetFontStyle(), font.GetFontSize(), font.GetFontWeight());
   auto sdk = ui::ResourceBundle::GetSharedInstance().LoadDataResourceString(IDR_CROFFICE_WORD_SCRIPT);
+  timing.Mark("snapshot_ready", snapshot_start);
   base::ThreadPool::CreateSingleThreadTaskRunner({base::MayBlock(), base::TaskPriority::USER_VISIBLE})
-      ->PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce(&Execute, std::move(path), std::move(sdk),
+      ->PostTaskAndReplyWithResult(FROM_HERE, base::BindOnce(&Execute, timing, std::move(input), std::move(sdk),
           std::move(snapshot), std::move(model), std::move(page), cursor, std::move(typing), std::move(default_font)), std::move(reply));
 }
 

@@ -48,6 +48,9 @@ class WorkspaceRoot : public views::View {
       : dispatch_(std::move(dispatch)) {
     AddAccelerator(ui::Accelerator(ui::VKEY_J, ui::EF_CONTROL_DOWN | ui::EF_ALT_DOWN));
     AddAccelerator(ui::Accelerator(ui::VKEY_F9, ui::EF_NONE));
+    AddAccelerator(ui::Accelerator(ui::VKEY_F9, ui::EF_SHIFT_DOWN));
+    AddAccelerator(ui::Accelerator(ui::VKEY_F9, ui::EF_CONTROL_DOWN | ui::EF_ALT_DOWN));
+    AddAccelerator(ui::Accelerator(ui::VKEY_F9, ui::EF_CONTROL_DOWN | ui::EF_ALT_DOWN | ui::EF_SHIFT_DOWN));
     AddAccelerator(ui::Accelerator(ui::VKEY_F11, ui::EF_NONE));
     for (auto key : {ui::VKEY_F1, ui::VKEY_N, ui::VKEY_T, ui::VKEY_O, ui::VKEY_S,
                      ui::VKEY_W, ui::VKEY_Z, ui::VKEY_Y, ui::VKEY_TAB})
@@ -142,6 +145,12 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
     AddEditor();
   }
 
+  void RecalculateWorkbooks(CalculationScope scope) override {
+    if (!Active()->RecalculateSpreadsheet(scope)) return;
+    for (size_t i = 0; i < TabCount(); ++i)
+      if (i != active_) Editor(i)->RecalculateSpreadsheet(scope);
+  }
+
   void OpenTab(const base::FilePath& path) override {
     if (closing_tab_ || closing_window_) return;
     if (!path.empty()) {
@@ -154,6 +163,12 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
     }
     if (!Active()->IsStartPage()) AddEditor();
     Active()->Load(path);
+  }
+
+  void OpenDraftTab(WordDraft draft) override {
+    if (closing_tab_ || closing_window_) return;
+    AddEditor();
+    Active()->LoadDraft(std::move(draft));
   }
 
   bool ScrollWorksheet(const ui::ScrollEvent& event) {
@@ -344,6 +359,12 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
         ExecuteCommand(IDS_CROFFICE_RUN_SCRIPT, 0);
         break;
       case ui::VKEY_F9:
+        if (key.IsCtrlDown() && key.IsAltDown()) {
+          if (Active()->IsWordDocument() || !IsCommandIdEnabled(IDS_CROFFICE_RECALCULATE)) return false;
+          RecalculateWorkbooks(key.IsShiftDown() ? CalculationScope::kRebuildWorkbook : CalculationScope::kFullWorkbook);
+          return true;
+        }
+        if (key.IsShiftDown()) return Active()->RecalculateSpreadsheet(CalculationScope::kSheet);
         if (!IsCommandIdEnabled(IDS_CROFFICE_RECALCULATE)) return false;
         ExecuteCommand(IDS_CROFFICE_RECALCULATE, 0);
         break;

@@ -143,20 +143,13 @@
   <translation id="450673576153912322">开始幻灯片放映</translation>
   <translation id="5971815224632563749">整页适应窗口</translation>
   <translation id="2967118557478065671">从此页开始放映</translation>
-  <translation id="1592224721607328048">用 Qwen 编辑</translation>
   <translation id="2561655543545705486">描述要对 Word 文档进行的修改</translation>
   <translation id="5565473047047945316">启用奇偶页不同的页眉和页脚？其他偶数页内容将保留现有外观。</translation>
   <translation id="3491991594810624765">替换整个页眉或页脚，包括其中的域、图片和布局？</translation>
-  <translation id="4480195005068614767">指定计算方式、区域和目标单元格</translation>
   <translation id="5870201705678340695">正在理解指令…</translation>
-  <translation id="2322369713511691117">无法加载 Qwen3.5。请用 --qwen-model 指定本地文本模型 GGUF 文件。</translation>
-  <translation id="4018474976189833903">本地 AI 推理失败，请重新发送指令。</translation>
   <translation id="3846101586283180593">暂不支持此指令，或需要更详细的说明。</translation>
-  <translation id="327357872418464922">请先在一个可编辑段落中选择文字。</translation>
   <translation id="5586489359408111222">指令或要写入的内容太长。</translation>
   <translation id="659069523078486392">编辑目标已变化，请重新发送指令。</translation>
-  <translation id="81363816141765413">工作表不允许在目标单元格写入该公式。</translation>
-  <translation id="6617961245392790249">找不到匹配的文字。</translation>
   <translation id="1354613023442732390">当前内容已符合指令要求。</translation>
   <translation id="1564003829391041646">已应用修改。</translation>
   <translation id="7531318402113501865">拒绝正文中的所有删除</translation>
@@ -175,7 +168,6 @@
   <translation id="1101488862728763867">将表格向下扩展一行</translation>
   <translation id="898648024435045587">无法扩展表格。</translation>
   <translation id="2971217438178567590">演讲者备注</translation>
-  <translation id="6779078552986138602">未注明单位的数值使用哪种单位？</translation>
   <translation id="1636139128726822552">无法应用页面设置。请检查尺寸和节保护设置。</translation>
   <translation id="5782486835894976422">图表标题</translation>
   <translation id="3229390413124600770">页面设置</translation>
@@ -264,4 +256,34 @@
   <translation id="1119406941790230980">工作表名称</translation>
   <translation id="4680387555182330157">颜色（#RRGGBB）</translation>
   <translation id="5895706504818519720">无法更新工作表。请检查工作表名称和工作簿保护设置。</translation>
+  <translation id="6573936343716443609">行数：<ph name="ROWS"/> × 列数：<ph name="COLUMNS"/></translation>
+  <translation id="1581421975490744305">数值个数：<ph name="COUNT"/> · 合计：<ph name="SUM"/> · 平均值：<ph name="AVERAGE"/></translation>
+  <translation id="1157258125434034593">选区过大，无法复制。请选择较小的区域。</translation>
+  <translation id="6512530991108346747">主题颜色</translation>
+  <translation id="3418164696229938942">标准色</translation>
+  <translation id="6624579881759680452">更多颜色…</translation>
+  <translation id="8968739844916954435">上方</translation>
+  <translation id="3098322243928999351">下方</translation>
+  <translation id="308433821944621289">第 <ph name="NUMBER"/> 页</translation>
+  <translation id="710766724634119153">此文档的 XML 嵌套层数超过了支持的上限。</translation>
+  <translation id="8833485958008731545">错误！书签不能引用自身。</translation>
+  <translation id="7138678301420049075">其他</translation>
+  <translation id="4476974263051914779">使用 Codex 编辑</translation>
+  <translation id="903201991022343217">开始新对话</translation>
+  <translation id="3236172101160256373">在新文档中打开草稿？</translation>
+  <translation id="5601103149795250551">请安装 Codex CLI 以使用 Codex 编辑。</translation>
+  <translation id="6586886442372059143">请运行 codex login，然后重试。</translation>
+  <translation id="3016727134899792227">无法恢复此对话。请选择“开始新对话”以继续。</translation>
+  <translation id="1066767189643138539">Codex 未能完成请求，请重试。</translation>
+  <translation id="9100258415637727893">普通视图</translation>
+  <translation id="7016932324829830409">页面布局视图</translation>
+  <translation id="58005849138318422">分页预览</translation>
+  <translation id="1027612780683515954">正文</translation>
+  <translation id="5854867655890282054">标题</translation>
+  <translation id="7560104693623247811">副标题</translation>
+  <translation id="2702936602510059456">标题 <ph name="LEVEL"/></translation>
+  <translation id="7905415539216104121">请描述要对电子表格进行的编辑</translation>
+  <translation id="6611059808100234788">第 <ph name="PAGE"/> 页已替换 <ph name="COUNT"/> 处</translation>
+  <translation id="4382884793384699134">描述要对幻灯片进行的编辑</translation>
+  <translation id="5404761062712486367">匹配 <ph name="MATCHED"/> 个单元格 · 已替换 <ph name="REPLACED"/> 个</translation>
 </translationbundle>

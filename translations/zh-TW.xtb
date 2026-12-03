@@ -143,20 +143,13 @@
   <translation id="450673576153912322">開始投影片放映</translation>
   <translation id="5971815224632563749">整頁符合視窗大小</translation>
   <translation id="2967118557478065671">從這張投影片開始放映</translation>
-  <translation id="1592224721607328048">使用 Qwen 編輯</translation>
   <translation id="2561655543545705486">描述要對 Word 文件進行的修改</translation>
   <translation id="5565473047047945316">啟用奇偶頁不同的頁首及頁尾？其他偶數頁內容將保留原有外觀。</translation>
   <translation id="3491991594810624765">取代整個頁首或頁尾，包括欄位、圖片及版面配置？</translation>
-  <translation id="4480195005068614767">指定計算方式、範圍和目的儲存格</translation>
   <translation id="5870201705678340695">正在解讀指令…</translation>
-  <translation id="2322369713511691117">無法載入 Qwen3.5。請使用 --qwen-model 指定本機文字模型的 GGUF 檔案。</translation>
-  <translation id="4018474976189833903">本機 AI 推論失敗，請重新傳送指令。</translation>
   <translation id="3846101586283180593">目前不支援此指令，或需要更詳細的說明。</translation>
-  <translation id="327357872418464922">請先在一個可編輯的段落中選取文字。</translation>
   <translation id="5586489359408111222">指令或要寫入的內容太長。</translation>
   <translation id="659069523078486392">編輯目標已變更，請重新傳送指令。</translation>
-  <translation id="81363816141765413">工作表不允許在目的儲存格寫入此公式。</translation>
-  <translation id="6617961245392790249">找不到相符的文字。</translation>
   <translation id="1354613023442732390">目前內容已符合指令要求。</translation>
   <translation id="1564003829391041646">已套用修改。</translation>
   <translation id="7531318402113501865">拒絕本文中所有刪除的內容</translation>
@@ -175,7 +168,6 @@
   <translation id="1101488862728763867">將表格向下擴展一列</translation>
   <translation id="898648024435045587">無法擴展表格。</translation>
   <translation id="2971217438178567590">演講者備忘稿</translation>
-  <translation id="6779078552986138602">未指定單位的數值要使用哪個單位？</translation>
   <translation id="1636139128726822552">無法套用版面設定。請檢查尺寸和節保護設定。</translation>
   <translation id="5782486835894976422">圖表標題</translation>
   <translation id="3229390413124600770">版面設定</translation>
@@ -264,4 +256,34 @@
   <translation id="1119406941790230980">工作表名稱</translation>
   <translation id="4680387555182330157">色彩（#RRGGBB）</translation>
   <translation id="5895706504818519720">無法更新工作表。請檢查工作表名稱和活頁簿保護設定。</translation>
+  <translation id="6573936343716443609">列數：<ph name="ROWS"/> × 欄數：<ph name="COLUMNS"/></translation>
+  <translation id="1581421975490744305">數值個數：<ph name="COUNT"/> · 總和：<ph name="SUM"/> · 平均值：<ph name="AVERAGE"/></translation>
+  <translation id="1157258125434034593">選取範圍太大，無法複製。請縮小範圍。</translation>
+  <translation id="6512530991108346747">佈景主題色彩</translation>
+  <translation id="3418164696229938942">標準色彩</translation>
+  <translation id="6624579881759680452">其他色彩…</translation>
+  <translation id="8968739844916954435">上方</translation>
+  <translation id="3098322243928999351">下方</translation>
+  <translation id="308433821944621289">第 <ph name="NUMBER"/> 頁</translation>
+  <translation id="710766724634119153">此文件的 XML 巢狀層數超過支援上限。</translation>
+  <translation id="8833485958008731545">錯誤！書籤無法參照本身。</translation>
+  <translation id="7138678301420049075">其他</translation>
+  <translation id="4476974263051914779">使用 Codex 編輯</translation>
+  <translation id="903201991022343217">開始新對話</translation>
+  <translation id="3236172101160256373">在新文件中開啟草稿？</translation>
+  <translation id="5601103149795250551">請安裝 Codex CLI 以使用 Codex 編輯。</translation>
+  <translation id="6586886442372059143">請執行 codex login 後再試一次。</translation>
+  <translation id="3016727134899792227">無法繼續此對話。請選取「開始新對話」以繼續。</translation>
+  <translation id="1066767189643138539">Codex 無法完成要求，請再試一次。</translation>
+  <translation id="9100258415637727893">標準檢視</translation>
+  <translation id="7016932324829830409">版面配置檢視</translation>
+  <translation id="58005849138318422">分頁預覽</translation>
+  <translation id="1027612780683515954">標準</translation>
+  <translation id="5854867655890282054">標題</translation>
+  <translation id="7560104693623247811">副標題</translation>
+  <translation id="2702936602510059456">標題 <ph name="LEVEL"/></translation>
+  <translation id="7905415539216104121">請描述要如何編輯試算表</translation>
+  <translation id="6611059808100234788">已在第 <ph name="PAGE"/> 頁取代 <ph name="COUNT"/> 處</translation>
+  <translation id="4382884793384699134">描述要如何編輯投影片</translation>
+  <translation id="5404761062712486367">符合 <ph name="MATCHED"/> 個儲存格 · 已取代 <ph name="REPLACED"/> 個</translation>
 </translationbundle>

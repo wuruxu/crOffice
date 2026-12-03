@@ -1,4 +1,5 @@
 #include "crOffice/engine/model.h"
+#include "crOffice/engine/word_fonts.h"
 
 #include <algorithm>
 #include <array>
@@ -17,6 +18,7 @@
 #include "third_party/skia/include/core/SkPathMeasure.h"
 
 #include "base/numerics/checked_math.h"
+#include "base/i18n/break_iterator.h"
 #include "base/numerics/clamped_math.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/string_number_conversions.h"
@@ -39,11 +41,8 @@ bool Flag(Node* node, std::string_view name) {
   return value == "1" || value == "true";
 }
 
-void Orient(gfx::Transform& matrix, Node* transform) {
-  int angle = 0;
-  base::StringToInt(Attr(transform, "rot"), &angle);
-  matrix.Rotate(angle / 60000.0);
-  matrix.Scale(Flag(transform, "flipH") ? -1 : 1, Flag(transform, "flipV") ? -1 : 1);
+Node* ShapeLocks(Node* shape) {
+  return First(First(First(shape, P, "nvSpPr"), P, "cNvSpPr"), A, "spLocks");
 }
 
 // Work in slide pixels, retaining fractional EMUs until the view is placed.
@@ -53,17 +52,6 @@ struct Placement {
   bool zero_width = false, zero_height = false;
   raw_ptr<Node> transform = nullptr;
 };
-
-std::optional<gfx::RectF> Coordinates(Node* transform, std::string_view offset,
-                                      std::string_view extent, bool line = false) {
-  auto* off = First(transform, A, offset);
-  auto* ext = First(transform, A, extent);
-  int64_t x, y, w, h;
-  if (!base::StringToInt64(Attr(off, "x"), &x) || !base::StringToInt64(Attr(off, "y"), &y) ||
-      !base::StringToInt64(Attr(ext, "cx"), &w) || !base::StringToInt64(Attr(ext, "cy"), &h) ||
-      w < 0 || h < 0 || ((!w || !h) && !line)) return {};
-  return gfx::RectF(x / 9525.0, y / 9525.0, w / 9525.0, h / 9525.0);
-}
 
 std::optional<Placement> Bounds(Node* shape) {
   auto* transform = shape->Is(P, "graphicFrame") ? First(shape, P, "xfrm") : First(First(shape, P, "spPr"), A, "xfrm");
@@ -76,18 +64,6 @@ std::optional<Placement> Bounds(Node* shape) {
   Orient(matrix, transform);
   matrix.Translate(-rect->width() / 2, -rect->height() / 2);
   return Placement{gfx::SizeF(rect->width() > 0 ? rect->width() : 1.f, rect->height() > 0 ? rect->height() : 1.f), matrix, rect->width() == 0, rect->height() == 0, transform};
-}
-
-gfx::Transform GroupTransform(Node* xfrm, gfx::Transform parent) {
-  auto outer = Coordinates(xfrm, "off", "ext");
-  auto inner = Coordinates(xfrm, "chOff", "chExt");
-  if (outer && inner) {
-    parent.Translate(outer->CenterPoint().x(), outer->CenterPoint().y());
-    Orient(parent, xfrm);
-    parent.Scale(outer->width() / inner->width(), outer->height() / inner->height());
-    parent.Translate(-inner->CenterPoint().x(), -inner->CenterPoint().y());
-  }
-  return parent;
 }
 
 bool SetSlideCoordinate(Node* node, const char* name, double pixels, int64_t origin = 0) {
@@ -149,6 +125,7 @@ struct SlideLayout {
   raw_ptr<const Relationships> default_links = nullptr;
   Relationships master_links, layout_links, theme_links;
   bool background_from_master = false, date_placeholder_enabled = true;
+  bool footer_placeholder_enabled = true, number_placeholder_enabled = true;
   Rects bounds;
   std::map<std::string, Node*> placeholders;
   std::map<std::string, Node*> master_placeholders;
@@ -201,18 +178,10 @@ struct SlideColors {
       auto value = key == "phClr" ? placeholder : ThemeColor(key);
       if (!value) return {};
       color = *value;
-    } else if ((source = color_node("hslClr"))) {
-      int hue;
-      if (!base::StringToInt(source->Attr("hue"), &hue)) return {};
-      color_utils::HSL hsl{std::clamp(hue / 21600000., 0., 1.),
-          DrawingPercent(source->Attr("sat"), 0, 0, 1), DrawingPercent(source->Attr("lum"), 0, 0, 1)};
-      color = color_utils::HSLToSkColor(hsl, 255);
-    } else if ((source = color_node("scrgbClr"))) {
-      auto channel = [&](const char* key) {
-        double linear = DrawingPercent(source->Attr(key), 0, 0, 1);
-        return static_cast<float>(linear <= .0031308 ? 12.92 * linear : 1.055 * std::pow(linear, 1. / 2.4) - .055);
-      };
-      color = SkColor4f{channel("r"), channel("g"), channel("b"), 1}.toSkColor();
+    } else if ((source = color_node("hslClr")) || (source = color_node("scrgbClr"))) {
+      auto value = DrawingComponentColor(source);
+      if (!value) return {};
+      color = *value;
     } else if ((source = color_node("prstClr"))) {
       auto named = PresetColor(source->Attr("val"));
       if (!named) return {};
@@ -278,30 +247,21 @@ SlideGradient ReadGradient(Node* gradient, const SlideColors& colors, std::optio
   base::StringToInt(Attr(linear, "ang"), &angle);
   result.angle = angle / 60000.;
   result.scaled = Flag(linear, "scaled");
+  auto flip = Attr(gradient, "flip");
+  if (flip.empty()) flip = Attr(inherited, "flip");
+  result.tile_flip_x = flip == "x" || flip == "xy";
+  result.tile_flip_y = flip == "y" || flip == "xy";
+  auto* tile = First(gradient, A, "tileRect");
+  if (!tile) tile = First(inherited, A, "tileRect");
+  if (tile) {
+    auto edge = [&](const char* side) { return DrawingPercent(tile->Attr(side), 0, -100, 100); };
+    const double l = edge("l"), t = edge("t"), w = 1 - l - edge("r"), h = 1 - t - edge("b");
+    if (w > 0 && h > 0) result.tile = gfx::RectF(l, t, w, h);
+  }
   auto rotation = Attr(gradient, "rotWithShape");
   if (rotation.empty()) rotation = Attr(inherited, "rotWithShape");
   result.rotate_with_shape = rotation != "0" && rotation != "false";
   return result;
-}
-
-void ReadPictureEffects(InlinePicture& picture, Node* blip, const SlideColors& colors,
-                        std::optional<uint32_t> placeholder = {}) {
-  if (!blip) return;
-  for (const auto& effect : blip->children) {
-    if (effect->Is(A, "alphaModFix"))
-      picture.opacity *= DrawingPercent(effect->Attr("amt"), 1, 0, 1);
-    if (effect->Is(A, "duotone")) {
-      std::array<uint32_t, 2> endpoints;
-      size_t count = 0;
-      for (const auto& node : effect->children) {
-        if (Namespace(node->uri) != A) continue;
-        auto color = colors.Resolve(node.get(), false, placeholder);
-        if (!color || count == endpoints.size()) { count = 0; break; }
-        endpoints[count++] = *color;
-      }
-      if (count == endpoints.size()) picture.duotone = endpoints;
-    }
-  }
 }
 
 SlidePictureFill ReadSlidePictureFill(Node* picture, const Package& package, const Relationships& links,
@@ -332,7 +292,7 @@ SlidePictureFill ReadSlidePictureFill(Node* picture, const Package& package, con
                                         flip == "x" || flip == "xy", flip == "y" || flip == "xy"};
     result.picture = InlinePicture{std::move(part), size, {}, 0, source};
     result.picture->svg_part = std::move(svg);
-    ReadPictureEffects(*result.picture, blip, colors, placeholder);
+    ReadPictureEffects(*result.picture, blip, [&](Node* node) { return colors.Resolve(node, true, placeholder); });
     return result;
   }
   auto* fill_rect = First(First(picture, A, "stretch"), A, "fillRect");
@@ -349,14 +309,17 @@ SlidePictureFill ReadSlidePictureFill(Node* picture, const Package& package, con
                       visible.width() * sx, visible.height() * sy);
   result.picture = InlinePicture{std::move(part), visible.size(), {}, 0, source};
   result.picture->svg_part = std::move(svg);
-  ReadPictureEffects(*result.picture, blip, colors, placeholder);
+  ReadPictureEffects(*result.picture, blip, [&](Node* node) { return colors.Resolve(node, true, placeholder); });
   result.picture_origin = visible.origin();
   return result;
 }
 
+std::optional<WordShading> SlidePattern(Node* node, const SlideColors& colors, std::optional<uint32_t> placeholder = {});
+
 SlideBackground ReadBackground(Node* bg, const SlideLayout& style, const SlideColors& colors,
                                const Package& package, const Relationships& owner_links, gfx::Size size) {
   auto* owner = First(bg, P, "bgPr");
+  Node* pattern = First(owner, A, "pattFill");
   Node* solid = First(owner, A, "solidFill");
   Node* gradient = First(owner, A, "gradFill");
   Node* picture = First(owner, A, "blipFill");
@@ -364,6 +327,7 @@ SlideBackground ReadBackground(Node* bg, const SlideLayout& style, const SlideCo
   auto* reference = First(bg, P, "bgRef");
   auto placeholder = colors.Resolve(reference, true);
   if (auto* fill = ThemeFill(reference, style)) {
+    pattern = fill->Is(A, "pattFill") ? fill : nullptr;
     solid = fill->Is(A, "solidFill") ? fill : nullptr;
     gradient = fill->Is(A, "gradFill") ? fill : nullptr;
     picture = fill->Is(A, "blipFill") ? fill : nullptr;
@@ -372,6 +336,7 @@ SlideBackground ReadBackground(Node* bg, const SlideLayout& style, const SlideCo
   uint32_t base_color = SK_ColorBLACK | colors.DefaultColor("bg1", 0xffffff);
   if (!solid && !gradient && placeholder) base_color = *placeholder;
   SlideBackground result{colors.Resolve(solid, true, placeholder).value_or(base_color), ReadGradient(gradient, colors, placeholder)};
+  result.pattern = SlidePattern(pattern, colors, placeholder);
   result.image = ReadSlidePictureFill(picture, package, *links, colors, placeholder, size);
   return result;
 }
@@ -442,6 +407,7 @@ void TextProperties(Node* props, const SlideColors& colors, Run& run, TextLangua
   if (auto lang = props->Attr("lang"); !lang.empty()) language.primary = std::move(lang);
   if (auto lang = props->Attr("altLang"); !lang.empty()) language.alternate = std::move(lang);
   if (auto color = colors.Resolve(First(props, A, "solidFill"))) run.rgb = color;
+  if (!Attr(props, "kumimoji").empty()) run.kumimoji = Flag(props, "kumimoji");
   if (!Attr(props, "b").empty()) run.complex_bold = run.bold = Flag(props, "b");
   if (!Attr(props, "i").empty()) run.complex_italic = run.italic = Flag(props, "i");
   if (auto* highlight = First(props, A, "highlight")) {
@@ -518,6 +484,7 @@ struct SlideContent {
   Relationships links;
   SlideColors colors;
   std::map<Node*, int> shapes;
+  std::map<int, std::shared_ptr<const OfficeChart>> charts;
   std::map<Node*, std::pair<gfx::PointF, double>> rotation_origins;
   struct Connector { int shape; std::string start, end; unsigned start_site, end_site; gfx::PointF first, last; gfx::Transform parent; };
   struct SiteGeometry { raw_ptr<Node> shape; gfx::Size size; Placement placement; gfx::Transform parent; };
@@ -529,10 +496,10 @@ struct SlideContent {
 
 void ReadPositionAnimation(Node* animation, OfficeDocument::SlideEffect& effect) {
   auto* behavior = animation->First(P, "cBhvr");
-  const auto axis = Value(First(First(behavior, P, "attrNameLst"), P, "attrName"));
+  const auto axis = base::ToLowerASCII(Value(First(First(behavior, P, "attrNameLst"), P, "attrName")));
   if (axis != "ppt_x" && axis != "ppt_y") return;
   const auto mode = animation->Attr("calcmode");
-  if (!mode.empty() && mode != "lin") return;
+  if (!mode.empty() && mode != "lin" && mode != "discrete") return;
   auto* list = animation->First(P, "tavLst");
   int duration;
   if (!base::StringToInt(Attr(First(behavior, P, "cTn"), "dur"), &duration) || duration <= 0) return;
@@ -542,6 +509,7 @@ void ReadPositionAnimation(Node* animation, OfficeDocument::SlideEffect& effect)
   using Position = OfficeDocument::SlideEffect::Position;
   auto parse = [&](std::string_view value, int ms) -> std::optional<Position> {
     Position point{ms};
+    point.discrete = mode == "discrete";
     if (value == position) point.relative = true;
     else if (value == "0-" + half) point.extent = -.5;
     else if (value == "1+" + half) { point.slide = 1; point.extent = .5; }
@@ -560,7 +528,7 @@ void ReadPositionAnimation(Node* animation, OfficeDocument::SlideEffect& effect)
   if (list) {
     for (auto* key : list->All(P, "tav")) {
       int time;
-      if (!key->Attr("fmla").empty() || !base::StringToInt(key->Attr("tm"), &time) ||
+      if (!base::StringToInt(key->Attr("tm"), &time) ||
           time < 0 || time > 100000) return;
       const int ms = base::ClampRound(duration * (time / 100000.0));
       if (!track->empty() && ms <= track->back().ms) return;
@@ -569,7 +537,11 @@ void ReadPositionAnimation(Node* animation, OfficeDocument::SlideEffect& effect)
       if (value.empty()) value = Attr(First(val, P, "fltVal"), "val");
       auto point = parse(value, ms);
       if (!point) return;
-      track->push_back(*point);
+      if (auto formula = key->Attr("fmla"); !formula.empty()) {
+        point->formula = OfficeDocument::SlideEffect::PositionFormula::Parse(formula);
+        if (!point->formula) return;
+      }
+      track->push_back(std::move(*point));
     }
   } else {
     const auto type = animation->Attr("valueType");
@@ -586,6 +558,11 @@ void ReadPositionAnimation(Node* animation, OfficeDocument::SlideEffect& effect)
     }
     track->push_back(*start);
     track->push_back(*finish);
+  }
+  if (!track->empty() && mode == "discrete" && track->back().ms < duration) {
+    auto end = track->back();
+    end.ms = duration;
+    track->push_back(end);
   }
   if (track->size() < 2 || track->front().ms != 0 || track->back().ms != duration) return;
   (axis == "ppt_x" ? effect.x : effect.y) = std::move(track);
@@ -702,6 +679,22 @@ SlideClock ReadClock(Node* node, int simple) {
   clock.accel = DrawingPercent(node->Attr("accel"), 0, 0, 1);
   clock.decel = DrawingPercent(node->Attr("decel"), 0, 0, 1);
   if (clock.accel + clock.decel > 1) clock.accel = clock.decel = 0;
+  const auto filter = node->Attr("tmFilter");
+  if (!filter.empty() && filter.size() <= 4096) {
+    for (auto pair : base::SplitStringPiece(filter, ";", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL)) {
+      auto points = base::SplitStringPiece(pair, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
+      double time, value;
+      if (points.size() != 2 || !base::StringToDouble(points[0], &time) || !base::StringToDouble(points[1], &value) ||
+          !(time >= 0 && time <= 1 && value >= 0 && value <= 1) ||
+          (!clock.time_filter.empty() && time <= clock.time_filter.back().first)) {
+        clock.time_filter.clear();
+        break;
+      }
+      clock.time_filter.emplace_back(time, value);
+    }
+    if (!clock.time_filter.empty() && (clock.time_filter.front().first != 0 || clock.time_filter.back().first != 1))
+      clock.time_filter.clear();
+  }
   const auto repeat = node->Attr("repeatCount");
   const auto cap = node->Attr("repeatDur");
   const int cycle = base::ClampMul(simple, clock.reverse ? 2 : 1);
@@ -721,7 +714,7 @@ std::optional<OfficeDocument::SlideEffect::ColorAnimation> ReadColorAnimation(No
   int duration;
   using Target = OfficeDocument::SlideEffect::ColorAnimation::Target;
   Target target;
-  const auto name = Value(property);
+  const auto name = base::ToLowerASCII(Value(property));
   if (name == "fillcolor") target = Target::kFill;
   else if (name == "stroke.color") target = Target::kStroke;
   else if (name == "style.color") target = Target::kText;
@@ -761,7 +754,7 @@ std::optional<OfficeDocument::SlideEffect::ColorAnimation> ReadColorAnimation(No
 void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, OfficeDocument::SlideBuild& build,
                     base::span<const Block> blocks, size_t block_start) {
   if (!timing) return;
-  struct TextSpan { int paragraph; size_t first, end; };
+  struct TextSpan { int paragraph; size_t first, end, block; };
   std::map<int, std::vector<TextSpan>> text_spans;
   auto index_text = [&] {
     for (size_t i = 0; i < blocks.size(); ++i) {
@@ -771,7 +764,7 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
       size_t first = spans.empty() ? 0 : spans.back().end + 1;  // Paragraph break.
       size_t length = 0;
       for (const auto& run : block.runs) length += run.text.size();
-      spans.push_back({static_cast<int>(block_start + i - block.slide_body), first, first + length});
+      spans.push_back({static_cast<int>(block_start + i - block.slide_body), first, first + length, i});
     }
   };
   std::map<std::string, std::set<int>> targets;
@@ -795,12 +788,18 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
   };
   using BuildKey = std::pair<std::string, std::string>;
   std::map<BuildKey, ParagraphBuild> paragraphs;
+  std::map<BuildKey, Node*> chart_builds;
+  std::set<BuildKey> explicit_chart_targets;
   std::map<std::string, Node*> bodies;
   for (const auto& [owner, shape] : content.shapes) {
     auto* body = owner->First(P, "txBody");
     if (body) bodies[Attr(First(First(owner, P, "nvSpPr"), P, "cNvPr"), "id")] = body;
   }
   if (auto* list = timing->First(P, "bldLst")) {
+    for (auto* entry : list->All(P, "bldGraphic")) {
+      if (auto* chart = First(entry->First(P, "bldSub"), A, "bldChart"))
+        chart_builds.emplace(BuildKey{entry->Attr("spid"), entry->Attr("grpId")}, chart);
+    }
     for (auto* entry : list->All(P, "bldP")) {
       const auto id = entry->Attr("spid");
       auto& spec = paragraphs[{id, entry->Attr("grpId")}];
@@ -861,11 +860,13 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
   };
   find_sequences(find_sequences, timing);
   // Explicit targets already encode the order and click count for this build.
-  if (!paragraphs.empty()) {
+  if (!paragraphs.empty() || !chart_builds.empty()) {
     std::vector<Node*> pending{timing};
     while (!pending.empty()) {
       auto* node = pending.back();
       pending.pop_back();
+      if (node->Is(P, "spTgt") && First(node->First(P, "graphicEl"), A, "chart"))
+        explicit_chart_targets.insert(build_key(node));
       if (node->Is(P, "spTgt") && node->First(P, "txEl")) {
         auto it = paragraphs.find(build_key(node));
         if (it != paragraphs.end()) it->second.has_ranges = true;
@@ -979,13 +980,18 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
         std::ranges::reverse(chain);
         auto first = std::ranges::find_if(chain, [&](Node* part) {
           const auto& clock = clocks.at(part);
-          return clock.reverse || clock.active != clock.simple || clock.accel || clock.decel;
+          return clock.reverse || clock.active != clock.simple || clock.accel || clock.decel || !clock.time_filter.empty();
         });
         // Fill is scoped to the parent's lifetime. Include its clocks even
         // when they do not retime the child, so an inactive parent releases it.
         if (effect.visibility.has_value() || std::ranges::any_of(chain, [&](Node* part) {
               return clocks.at(part).fill != SlideClock::kUnspecified;
             })) first = chain.begin();
+        auto has_formula = [](const auto& track) {
+          return track && std::ranges::any_of(*track, [](const auto& point) { return bool(point.formula); });
+        };
+        if (first == chain.end() && !chain.empty() && (has_formula(effect.x) || has_formula(effect.y)))
+          first = std::prev(chain.end());
         if (first == chain.end()) return;
         effect.freeze_until_next_cue = clocks.at(chain.front()).fill == SlideClock::kFreeze &&
             owner_sequence && (owner_sequence->Is(P, "seq") || owner_sequence->Is(P, "excl"));
@@ -1031,8 +1037,8 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
           auto* names = First(behavior, P, "attrNameLst");
           bool x = false, y = false;
           if (names) for (auto* name : names->All(P, "attrName")) {
-            x |= name->Value() == "ScaleX";
-            y |= name->Value() == "ScaleY";
+            x |= base::EqualsCaseInsensitiveASCII(name->Value(), "ScaleX");
+            y |= base::EqualsCaseInsensitiveASCII(name->Value(), "ScaleY");
           }
           int duration;
           if (x && y && (to || by) && base::StringToInt(Attr(timing, "dur"), &duration) && duration > 0) {
@@ -1062,7 +1068,7 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
         if (item->Is(P, "set")) {
           auto* attributes = First(item->First(P, "cBhvr"), P, "attrNameLst");
           if (attributes && std::ranges::any_of(attributes->All(P, "attrName"), [](Node* name) {
-                return name->Value() == "style.visibility";
+                return base::EqualsCaseInsensitiveASCII(name->Value(), "style.visibility");
               })) {
             const auto value = Attr(First(item->First(P, "to"), P, "strVal"), "val");
             if (value == "visible" || value == "hidden") effect.visibility = value == "visible";
@@ -1117,9 +1123,9 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
             if (!range || !base::StringToInt(range->Attr("st"), &first) ||
                 !base::StringToInt(range->Attr("end"), &last) || first < 0 || last < first || (characters && first == last)) return;
           }
-          auto add = [&](int shape, int from, int to, int click) {
+          auto store_effect = [&](int shape, int from, int to, int click) {
             auto [it, added] = effects.try_emplace({shape, from, to, click, effect.start_ms, effect.exit,
-                                                  effect.clocks || effect.color || effect.wipe_ms || effect.visibility.has_value() || effect.rotation || effect.scale ? ++serial : 0}, effect);
+                                                  effect.chart_part || effect.text_iteration || effect.clocks || effect.color || effect.wipe_ms || effect.visibility.has_value() || effect.rotation || effect.scale ? ++serial : 0}, effect);
             auto& target = it->second;
             target.fade_ms = std::max(target.fade_ms, effect.fade_ms);
             target.travel_ms = std::max(target.travel_ms, effect.travel_ms);
@@ -1127,8 +1133,102 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
             if (effect.x) target.x = effect.x;
             if (effect.y) target.y = effect.y;
           };
+          Node* iteration = nullptr;
+          if (effect.fade_ms) {
+            for (auto* ancestor = behavior->First(P, "cTn"); ancestor && !iteration; ancestor = ancestor->parent.get())
+              iteration = First(ancestor, P, "iterate");
+          }
+          auto add = [&](int shape, int from, int to, int click) {
+            const auto type = Attr(iteration, "type");
+            if ((type != "wd" && type != "lt") || from == OfficeDocument::kShapeBackground || effect.chart_part) {
+              store_effect(shape, from, to, click);
+              return;
+            }
+            int interval = 0;
+            if (auto* percent = iteration->First(P, "tmPct"))
+              interval = base::ClampRound(effect.fade_ms * DrawingPercent(percent->Attr("val"), 0, 0, 1000));
+            else if (!base::StringToInt(Attr(iteration->First(P, "tmAbs"), "val"), &interval) || interval < 0)
+              interval = 0;
+            if (text_spans.empty()) index_text();
+            auto found = text_spans.find(shape);
+            if (found == text_spans.end()) { store_effect(shape, from, to, click); return; }
+            using Units = OfficeDocument::SlideEffect::TextIteration;
+            std::vector<std::pair<int, std::shared_ptr<Units>>> paragraphs_to_play;
+            size_t count = 0;
+            for (const auto& span : found->second) {
+              if (from >= 0 && (span.paragraph < from || span.paragraph > to)) continue;
+              const auto text = blocks[span.block].Text();
+              base::i18n::BreakIterator iter(text, type == "wd" ? base::i18n::BreakIterator::BREAK_WORD :
+                                                                  base::i18n::BreakIterator::BREAK_CHARACTER);
+              if (!iter.Init()) continue;
+              auto units = std::make_shared<Units>();
+              while (iter.Advance()) {
+                if (type == "wd" && !iter.IsWord() && !units->empty()) units->back().first.set_end(iter.pos());
+                else units->emplace_back(gfx::Range(iter.prev(), iter.pos()), 0);
+              }
+              if (!units->empty()) {
+                count += units->size();
+                paragraphs_to_play.emplace_back(span.paragraph, std::move(units));
+              }
+            }
+            size_t index = 0;
+            for (auto& [paragraph, units] : paragraphs_to_play) {
+              for (auto& [range, delay] : *units) {
+                delay = base::ClampMul(Flag(iteration, "backwards") ? count - 1 - index : index, interval);
+                ++index;
+                effect.last_iteration_ms = std::max(effect.last_iteration_ms, delay);
+              }
+              effect.text_iteration = units;
+              store_effect(shape, paragraph, paragraph, click);
+              effect.last_iteration_ms = 0;
+            }
+            effect.text_iteration.reset();
+          };
           auto group = paragraphs.find(build_key(item));
           for (int shape : shapes->second) {
+            if (auto found = content.charts.find(shape); found != content.charts.end()) {
+              const auto& model = *found->second;
+              const int series = int(model.series.size()), categories = int(model.categories.size());
+              auto add_part = [&](int s, int c, int click) {
+                effect.chart_part.emplace(s, c);
+                add(shape, -1, -1, click);
+                effect.chart_part.reset();
+              };
+              if (auto* chart = First(item->First(P, "graphicEl"), A, "chart")) {
+                const auto type = chart->Attr("bldStep");
+                int s = -1, c = -1;
+                if (type == "gridLegend") { add_part(-2, -2, 0); continue; }
+                if ((type == "series" || type == "ptInSeries" || type == "ptInCategory") &&
+                    (!base::StringToInt(chart->Attr("seriesIdx"), &s) || s < 0 || s >= series)) continue;
+                if ((type == "category" || type == "ptInSeries" || type == "ptInCategory") &&
+                    (!base::StringToInt(chart->Attr("categoryIdx"), &c) || c < 0 || c >= categories)) continue;
+                add_part(s, c, 0);
+                continue;
+              }
+              const auto key = build_key(item);
+              auto spec = chart_builds.find(key);
+              if (spec != chart_builds.end() && !explicit_chart_targets.contains(key)) {
+                const auto mode = spec->second->Attr("bld");
+                const bool by_series = mode == "series" || mode == "seriesEl";
+                const bool elements = mode == "seriesEl" || mode == "categoryEl";
+                if (by_series || mode == "category" || elements) {
+                  int click = 0;
+                  if (Flag(spec->second, "animBg")) add_part(-2, -2, click++);
+                  if (elements) {
+                    std::vector<std::pair<int, int>> points;
+                    for (int s = 0; s < series; ++s)
+                      for (int c = 0; c < int(model.series[s].values.size()); ++c)
+                        points.emplace_back(s, c);
+                    if (!by_series) std::ranges::stable_sort(points, {}, &std::pair<int, int>::second);
+                    for (const auto& [s, c] : points) add_part(s, c, click++);
+                  } else {
+                    for (int n = 0; n < (by_series ? series : categories); ++n)
+                      add_part(by_series ? n : -1, by_series ? -1 : n, click++);
+                  }
+                  continue;
+                }
+              }
+            }
             if (characters) {
               if (text_spans.empty()) index_text();
               auto spans = text_spans.find(shape);
@@ -1265,6 +1365,27 @@ void SlideParagraphStyle(const SlideLayout& layout, const SlideContent& content,
   };
   auto apply_body = [&](Node* body) {
     auto* properties = First(body, A, "bodyPr");
+    if (auto* warp = First(properties, A, "prstTxWarp")) {
+      const auto preset = warp->Attr("prst");
+      const bool arch = preset == "textArchUp";
+      block.slide_warp.reset();
+      if (arch || preset == "textWave1") {
+        Block::TextWarp value{arch ? Block::TextWarp::Shape::kArchUp : Block::TextWarp::Shape::kWave1,
+                              arch ? 10800000 : 12500, 0};
+        if (auto* adjustments = warp->First(A, "avLst")) for (auto* guide : adjustments->All(A, "gd")) {
+          const auto formula = guide->Attr("fmla");
+          int n;
+          if (!formula.starts_with("val ") || !base::StringToInt(std::string_view(formula).substr(4), &n)) continue;
+          const auto name = guide->Attr("name");
+          if (arch && name == "adj") value.adjust = std::clamp(n, 0, 21599999);
+          if (!arch && name == "adj1") value.adjust = std::clamp(n, 0, 20000);
+          if (!arch && name == "adj2") value.phase = std::clamp(n, -10000, 10000);
+        }
+        value.full_height = paragraph && paragraph->parent && paragraph->parent->First(A, "p") == paragraph &&
+                            paragraph->parent->All(A, "p").size() == 1;
+        block.slide_warp = value;
+      }
+    }
     if (!Attr(properties, "compatLnSpc").empty()) block.slide_compatible_spacing = Flag(properties, "compatLnSpc");
     if (!Attr(properties, "anchorCtr").empty()) block.slide_anchor_center = Flag(properties, "anchorCtr");
     if (!Attr(properties, "upright").empty()) block.slide_upright = Flag(properties, "upright");
@@ -1435,7 +1556,7 @@ std::string SlideLinkTarget(Node* link, const Relationships& links) {
   return {};
 }
 
-std::optional<WordShading> SlidePattern(Node* node, const SlideColors& colors, std::optional<uint32_t> placeholder = {}) {
+std::optional<WordShading> SlidePattern(Node* node, const SlideColors& colors, std::optional<uint32_t> placeholder) {
   if (!node) return {};
   WordShading result;
   const auto name = node->Attr("prst");
@@ -1449,11 +1570,45 @@ std::optional<WordShading> SlidePattern(Node* node, const SlideColors& colors, s
   else if (name == "diagCross") result.pattern = WordShading::kDiagonalCross;
   else {
     if (name.starts_with("dk") || name.starts_with("wd")) result.coverage = 3;
-    if (name.ends_with("DnDiag")) result.pattern = WordShading::kDown;
-    else if (name.ends_with("UpDiag")) result.pattern = WordShading::kUp;
+    if (name == "dashHorz" || name == "dashVert") {
+      result.pattern = WordShading::kTile;
+      result.tile = name == "dashHorz" ? 0x000000f00000000fULL : 0x1010101001010101ULL;
+    } else if (name == "dnDiag" || (name != "dashDnDiag" && name.ends_with("DnDiag"))) result.pattern = WordShading::kDown;
+    else if (name == "upDiag" || (name != "dashUpDiag" && name.ends_with("UpDiag"))) result.pattern = WordShading::kUp;
     else if (name == "horz" || name.ends_with("Horz")) result.pattern = WordShading::kHorizontal;
     else if (name == "vert" || name.ends_with("Vert")) result.pattern = WordShading::kVertical;
-    else return {};
+    else {
+      // A preset tile can be reused by the shape and slide-background painters.
+      // Each byte describes one horizontal row, starting at its low bit.
+      static constexpr std::pair<std::string_view, std::array<uint8_t, 8>> tiles[] = {
+        {"smConfetti", {0x21,0x04,0x40,0x12,0x80,0x08,0x42,0x10}},
+        {"lgConfetti", {0x03,0x03,0x60,0x60,0x0c,0x0c,0xc0,0xc0}},
+        {"smCheck", {0x33,0x33,0xcc,0xcc,0x33,0x33,0xcc,0xcc}},
+        {"lgCheck", {0x0f,0x0f,0x0f,0x0f,0xf0,0xf0,0xf0,0xf0}},
+        {"smGrid", {0xff,0x11,0x11,0x11,0xff,0x11,0x11,0x11}},
+        {"lgGrid", {0xff,1,1,1,1,1,1,1}}, {"dotGrid", {0x11,0,0,0,0x11,0,0,0}},
+        {"dotDmnd", {0x11,0,0x44,0,0x11,0,0x44,0}},
+        {"openDmnd", {0x10,0x28,0x44,0x82,0x01,0x82,0x44,0x28}},
+        {"solidDmnd", {0x10,0x38,0x7c,0xfe,0xff,0xfe,0x7c,0x38}},
+        {"horzBrick", {0xff,1,1,1,0xff,0x10,0x10,0x10}},
+        {"diagBrick", {0x11,0x22,0x44,0x88,0x11,0x2a,0x44,0xa8}},
+        {"dashDnDiag", {1,2,4,0,0x10,0x20,0x40,0}},
+        {"dashUpDiag", {0x80,0x40,0x20,0,8,4,2,0}},
+        {"zigZag", {0x01,0x82,0x44,0x28,0x10,0x28,0x44,0x82}},
+        {"wave", {0,0x83,0x44,0x38,0,0x38,0x44,0x83}},
+        {"plaid", {0xff,0xff,0x33,0x33,0xff,0x33,0x33,0x33}},
+        {"trellis", {0x99,0x5a,0x3c,0xff,0x99,0xa5,0xc3,0xff}},
+        {"weave", {0x81,0x42,0x24,0x18,0x18,0x24,0x42,0x81}},
+        {"divot", {0,0x05,0x02,0,0,0x50,0x20,0}},
+        {"shingle", {0xff,0x10,0x08,0x04,0xff,1,0x80,0x40}},
+        {"sphere", {0x3c,0x42,0x81,0x91,0xa1,0xc1,0x42,0x3c}},
+      };
+      auto tile = std::ranges::find(tiles, name, [](const auto& item) { return item.first; });
+      if (tile == std::end(tiles)) return {};
+      result.pattern = WordShading::kTile;
+      for (size_t row = 0; row < tile->second.size(); ++row)
+        result.tile |= uint64_t(tile->second[row]) << (8 * row);
+    }
   }
   return result;
 }
@@ -1488,9 +1643,62 @@ struct DiagramText {
   std::map<std::string, Node*> bodies;
 };
 
-// A saved diagramDrawing is optional. Lay out semantic nodes as an ordered
-// outline when the producer supplied the data model without a drawing cache.
-Node* DiagramOutline(Model& model, Node* data, gfx::SizeF size) {
+// Resolve the named equalities of a composite layout in its local coordinate
+// system. Absolute lengths in a diagram constraint are in millimetres.
+std::map<std::string, gfx::RectF> CompositeBounds(Node* constraints, gfx::SizeF size) {
+  using Key = std::pair<std::string, std::string>;
+  struct Term { Key ref; double factor; };
+  std::map<Key, double> values;
+  std::map<Key, Term> terms;
+  std::set<std::string> names;
+  auto seed = [&](const std::string& dim, double value) { values[{"", dim}] = value; };
+  seed("w", size.width()); seed("h", size.height());
+  seed("l", 0); seed("t", 0); seed("r", size.width()); seed("b", size.height());
+  seed("ctrX", size.width() / 2); seed("ctrY", size.height() / 2);
+  if (constraints) for (const auto& c : constraints->children) {
+    const auto name = c->Attr("forName"), dim = c->Attr("type"), op = c->Attr("op");
+    if (c->Local() != "constr" || name.empty() || (!op.empty() && op != "equ") ||
+        !values.contains({"", dim})) continue;
+    names.insert(name);
+    Key key{name, dim};
+    if (auto val = ParseSheetNumber(c->Attr("val"))) values[key] = *val * 96. / 25.4;
+    else {
+      auto ref = c->Attr("refType");
+      terms[key] = {{c->Attr("refForName"), ref.empty() ? dim : ref}, ParseSheetNumber(c->Attr("fact")).value_or(1.)};
+    }
+  }
+  auto resolve = [&](auto& self, const Key& key, unsigned depth) -> std::optional<double> {
+    if (auto it = values.find(key); it != values.end()) return it->second;
+    auto it = terms.find(key);
+    if (it == terms.end() || depth > 64) return {};
+    if (auto ref = self(self, it->second.ref, depth + 1)) {
+      double result = *ref * it->second.factor;
+      if (std::isfinite(result) && std::abs(result) < 1e8) return values[key] = result;
+    }
+    return {};
+  };
+  std::map<std::string, gfx::RectF> rectangles;
+  for (const auto& name : names) {
+    auto axis = [&](const char* near, const char* far, const char* center, const char* extent)
+        -> std::optional<std::pair<double, double>> {
+      auto l = resolve(resolve, {name, near}, 0), r = resolve(resolve, {name, far}, 0);
+      auto c = resolve(resolve, {name, center}, 0), w = resolve(resolve, {name, extent}, 0);
+      if (!w && l && r) w = *r - *l;
+      if (!w && c && l) w = 2 * (*c - *l);
+      if (!w && c && r) w = 2 * (*r - *c);
+      if (!w || *w <= 0) return {};
+      if (!l && c) l = *c - *w / 2;
+      if (!l && r) l = *r - *w;
+      return std::pair{l.value_or(0.), *w};
+    };
+    auto x = axis("l", "r", "ctrX", "w"), y = axis("t", "b", "ctrY", "h");
+    if (x && y) rectangles.emplace(name, gfx::RectF(x->first, y->first, x->second, y->second));
+  }
+  return rectangles;
+}
+
+// Use the semantic model when the producer omitted the optional drawing cache.
+Node* LayoutDiagramData(Model& model, Node* data, Node* definition, gfx::SizeF size) {
   auto child = [&](Node* owner, std::string_view name) -> Node* {
     if (owner) for (const auto& item : owner->children)
       if (item->uri == data->uri && item->Local() == name) return item.get();
@@ -1506,11 +1714,11 @@ Node* DiagramOutline(Model& model, Node* data, gfx::SizeF size) {
     if (nodes.emplace(id, point.get()).second) order.push_back(id);
   }
   std::map<std::string, std::vector<std::pair<unsigned, std::string>>> children;
-  std::set<std::string> parented;
+  std::map<std::string, std::string> parent_of;
   if (auto* connections = child(data, "cxnLst")) {
     for (const auto& edge : connections->children) {
       const auto type = edge->Attr("type"), from = edge->Attr("srcId"), to = edge->Attr("destId");
-      if ((!type.empty() && type != "parOf") || !nodes.contains(from) || !nodes.contains(to) || !parented.insert(to).second) continue;
+      if ((!type.empty() && type != "parOf") || !nodes.contains(from) || !nodes.contains(to) || !parent_of.try_emplace(to, from).second) continue;
       unsigned index = 0;
       base::StringToUint(edge->Attr("srcOrd"), &index);
       children[from].emplace_back(index, to);
@@ -1520,12 +1728,20 @@ Node* DiagramOutline(Model& model, Node* data, gfx::SizeF size) {
       [](const auto& left, const auto& right) { return left.first < right.first; });
   std::vector<std::pair<std::string, int>> pending;
   for (auto it = order.rbegin(); it != order.rend(); ++it)
-    if (!parented.contains(*it)) pending.emplace_back(*it, 0);
+    if (!parent_of.contains(*it)) pending.emplace_back(*it, 0);
+  struct Population {
+    int position = 1, siblings = 1, child_nodes = 0, descendant_nodes = 0;
+  };
+  std::map<Node*, Population> population;
+  std::vector<Node*> visited;
+  Node* root_point = nullptr;
   std::vector<std::pair<Node*, int>> rows;
   while (!pending.empty()) {
     auto [id, depth] = std::move(pending.back());
     pending.pop_back();
     auto* point = nodes.at(id);
+    visited.push_back(point);
+    if (!root_point || point->Attr("type") == "doc") root_point = point;
     if (auto* body = child(point, "t"); body && point->Attr("type") != "doc" && body->First(A, "p")) {
       rows.emplace_back(body, depth);
       ++depth;
@@ -1535,24 +1751,445 @@ Node* DiagramOutline(Model& model, Node* data, gfx::SizeF size) {
       pending.emplace_back(e->second, depth);
   }
   if (rows.empty()) return nullptr;
+  for (auto it = visited.rbegin(); it != visited.rend(); ++it) {
+    auto* point = *it;
+    auto& group = population[point];
+    auto found = children.find(point->Attr("modelId"));
+    if (found == children.end()) continue;
+    int count = 0;
+    for (const auto& [index, id] : found->second) {
+      auto* member = nodes.at(id);
+      auto& item = population[member];
+      const auto type = member->Attr("type");
+      if (type.empty() || type == "node") item.position = ++count;
+      group.descendant_nodes += item.descendant_nodes;
+    }
+    group.child_nodes = count;
+    group.descendant_nodes += count;
+    for (const auto& edge : found->second) population[nodes.at(edge.second)].siblings = count;
+  }
   auto tree = std::make_unique<Node>();
   tree->name = "dsp:spTree";
   tree->uri = kDiagramShape;
-  const double height = size.height() / rows.size();
-  for (size_t i = 0; i < rows.size(); ++i) {
-    auto [source, depth] = rows[i];
+  auto* layout = child(definition, "layoutNode");
+  auto direction_var = [&](Node* vars) { return Attr(child(vars, "dir"), "val"); };
+  std::string diagram_direction = direction_var(child(layout, "varLst"));
+  if (diagram_direction.empty()) diagram_direction = "norm";
+  for (const auto& pt : points->children) {
+    auto* props = child(pt.get(), "prSet");
+    if (pt->Attr("type") != "doc" && (pt->Attr("type") != "pres" ||
+        Attr(props, "presName") != Attr(layout, "name"))) continue;
+    const auto value = direction_var(child(props, "presLayoutVars"));
+    if (value == "rev" || value == "norm") { diagram_direction = value; break; }
+  }
+  auto choose = [&](Node* choice, Node* context) -> Node* {
+    for (const auto& branch : choice->children) {
+      if (branch->Local() == "else") return branch.get();
+      if (branch->Local() != "if") continue;
+      const auto func = branch->Attr("func"), op = branch->Attr("op"), val = branch->Attr("val");
+      if (func == "var" && branch->Attr("arg") == "dir") {
+        if (op != "equ" && op != "neq") return nullptr;
+        if ((val == diagram_direction) == (op == "equ")) return branch.get();
+        continue;
+      }
+      const auto axis = branch->Attr("axis"), type = branch->Attr("ptType");
+      if ((!type.empty() && type != "node") || !context) return nullptr;
+      const auto& group = population.at(context);
+      int actual, expected;
+      if (!base::StringToInt(val, &expected)) return nullptr;
+      if (func == "cnt" && axis == "des") actual = group.descendant_nodes;
+      else if (func == "cnt" && axis == "ch") actual = group.child_nodes;
+      else if (func == "cnt" && axis == "self") actual = 1;
+      else if (func == "pos" && (axis.empty() || axis == "self")) actual = group.position;
+      else if ((func == "posOdd" || func == "posEven") && (axis.empty() || axis == "self"))
+        actual = (group.position % 2) == int(func == "posOdd");
+      else if (func == "revPos" && (axis.empty() || axis == "self")) actual = group.siblings - group.position + 1;
+      else return nullptr;
+      if ((op == "equ" && actual == expected) || (op == "neq" && actual != expected) ||
+          (op == "gt" && actual > expected) || (op == "gte" && actual >= expected) ||
+          (op == "lt" && actual < expected) || (op == "lte" && actual <= expected)) return branch.get();
+    }
+    return nullptr;
+  };
+  auto selected_child = [&](auto& self, Node* owner, std::string_view name, Node* context) -> Node* {
+    if (!owner) return nullptr;
+    for (const auto& item : owner->children) {
+      if (item->uri != data->uri) continue;
+      if (item->Local() == name) return item.get();
+      if (item->Local() == "choose")
+        if (auto* match = self(self, choose(item.get(), context), name, context)) return match;
+    }
+    return nullptr;
+  };
+  auto* algorithm = selected_child(selected_child, layout, "alg", root_point);
+  const bool linear = Attr(algorithm, "type") == "lin";
+  const bool cycle = Attr(algorithm, "type") == "cycle" &&
+      std::ranges::all_of(rows, [&](const auto& row) { return row.second == rows.front().second; });
+  std::string direction, preset;
+  double spacing = .15;
+  bool connectors = false;
+  if (linear || cycle) {
+    for (const auto& param : algorithm->children)
+      if (param->Local() == "param" && param->Attr("type") == "linDir") direction = param->Attr("val");
+    if (auto* constraints = selected_child(selected_child, layout, "constrLst", root_point)) for (const auto& constraint : constraints->children) {
+      if (constraint->Attr("type") == "sp" || constraint->Attr("type") == "sibSp")
+        if (auto factor = ParseSheetNumber(constraint->Attr("fact"))) spacing = std::clamp(*factor, 0., 4.);
+    }
+    auto read_shapes = [&](auto& self, Node* node) -> void {
+      if (!node || node->uri != data->uri) return;
+      if (node->Local() == "choose") { self(self, choose(node, root_point)); return; }
+      if (node->Local() == "alg" && node->Attr("type") == "conn") connectors = true;
+      if (node->Local() == "shape") {
+        const auto type = node->Attr("type");
+        if (type == "conn") connectors = true;
+        else if (preset.empty() && !type.empty() && PresetShape(type)) preset = type;
+      }
+      for (const auto& part : node->children) self(self, part.get());
+    };
+    read_shapes(read_shapes, layout);
+  }
+  const bool horizontal = linear && direction != "fromT" && direction != "fromB";
+  const bool reverse = direction == "fromR" || direction == "fromB";
+  const double length = horizontal ? size.width() : size.height();
+  const double step = length / (rows.size() + (linear ? spacing : 0.) * (rows.size() - 1));
+  const double gap = linear ? step * spacing : 0.;
+  // Some list templates lay out siblings horizontally and place each caption
+  // above a nested horizontal list. A parent spans the leaves of its subtree.
+  std::vector<gfx::RectF> hierarchy;
+  auto* each = selected_child(selected_child, layout, "forEach", root_point);
+  auto* nested_layout = child(each, "layoutNode");
+  auto* nested_alg = selected_child(selected_child, nested_layout, "alg", rows.front().first->parent.get());
+  std::string nested_direction;
+  if (nested_alg && nested_alg->Attr("type") == "lin") for (const auto& param : nested_alg->children)
+    if (param->Attr("type") == "linDir") nested_direction = param->Attr("val");
+  struct NodeLayout {
+    Node* children = nullptr;
+    std::string shape;
+    std::optional<double> after, below;
+  };
+  std::vector<NodeLayout> node_layouts(rows.size());
+  if (linear && nested_layout) {
+    // Resolve the named spacer sizes used by list templates. A spacer is
+    // allocated only when its layout node is selected for this data point.
+    std::map<std::pair<std::string, std::string>, double> dimensions;
+    if (auto* constraints = selected_child(selected_child, layout, "constrLst", root_point)) {
+      for (const auto& c : constraints->children) {
+        const auto name = c->Attr("forName"), dim = c->Attr("type"), ref = c->Attr("refType");
+        if (name.empty() || (dim != "w" && dim != "h") || (ref != "w" && ref != "h")) continue;
+        double extent = ref == "w" ? size.width() : size.height();
+        if (auto target = c->Attr("refForName"); !target.empty()) {
+          auto source = dimensions.find({target, ref});
+          if (source == dimensions.end()) continue;
+          extent = source->second;
+        }
+        auto factor = c->Attr("fact");
+        const double fraction = factor.empty() ? 1. : ParseSheetNumber(factor).value_or(0.);
+        dimensions[{name, dim}] = std::clamp(extent * fraction, 0., double(dim == "w" ? size.width() : size.height()));
+      }
+    }
+    std::map<std::string, Node*> iterations;
+    std::vector<Node*> scope;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      auto [body, depth] = rows[i];
+      scope.resize(depth + 1);
+      auto* node = depth ? scope[depth - 1] : nested_layout;
+      auto* point = body->parent.get();
+      auto& style = node_layouts[i];
+      auto collect = [&](auto& self, Node* part, bool sibling, bool active) -> void {
+        if (!part || part->uri != data->uri) return;
+        const auto tag = part->Local();
+        if (tag == "choose") {
+          auto* selected = active ? choose(part, point) : nullptr;
+          for (const auto& branch : part->children)
+            if (branch->Local() == "if" || branch->Local() == "else")
+              self(self, branch.get(), sibling, branch.get() == selected);
+          return;
+        }
+        if (tag == "forEach") {
+          auto name = part->Attr("name"), ref = part->Attr("ref");
+          if (!name.empty()) iterations.try_emplace(name, part);
+          if (!ref.empty()) {
+            auto iter = iterations.find(ref);
+            if (iter == iterations.end() || iter->second->Attr("axis") != "ch") return;
+            part = iter->second;
+          }
+          if (part->Attr("axis") == "ch") {
+            if (active) style.children = child(part, "layoutNode");
+            return;
+          }
+          if (part->Attr("axis") != "followSib" || part->Attr("ptType") != "sibTrans") return;
+          sibling = true;
+        }
+        if (tag == "layoutNode" && Attr(child(part, "alg"), "type") == "sp") {
+          auto dim = dimensions.find({part->Attr("name"), sibling ? "w" : "h"});
+          if (dim != dimensions.end()) {
+            auto& gap = sibling ? style.after : style.below;
+            if (active || !gap) gap = active ? dim->second : 0.;
+          }
+          return;
+        }
+        if (tag == "shape" && active && style.shape.empty()) {
+          auto type = part->Attr("type");
+          if (!type.empty() && type != "conn" && PresetShape(type)) style.shape = type;
+        }
+        if (tag == "layoutNode" || tag == "forEach" || tag == "if" || tag == "else")
+          for (const auto& item : part->children) self(self, item.get(), sibling, active);
+      };
+      collect(collect, node, false, true);
+      scope[depth] = style.children;
+    }
+  }
+  if (horizontal && !connectors && Attr(each, "axis") == "ch" &&
+      (nested_direction == "fromT" || nested_direction == "fromB")) {
+    std::vector<size_t> ancestors;
+    std::vector<std::pair<int, int>> spans(rows.size());
+    std::vector<std::optional<double>> gaps(rows.size());
+    std::vector<double> above(rows.size());
+    int leaves = 0, levels = 1;
+    double max_above = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      const int depth = rows[i].second;
+      while (!ancestors.empty() && rows[ancestors.back()].second >= depth) {
+        auto previous = ancestors.back();
+        spans[previous].second = leaves;
+        if (rows[previous].second == depth) gaps[leaves - 1] = node_layouts[previous].after;
+        ancestors.pop_back();
+      }
+      spans[i].first = leaves;
+      ancestors.push_back(i);
+      levels = std::max(levels, depth + 1);
+      if (i + 1 == rows.size() || rows[i + 1].second <= depth) ++leaves;
+    }
+    for (auto i : ancestors) spans[i].second = leaves;
+    if (levels > 1) {
+      double requested = 0, default_gaps = 0;
+      for (int i = 0; i + 1 < leaves; ++i) {
+        if (gaps[i]) requested += *gaps[i];
+        else ++default_gaps;
+      }
+      const double scale = requested > size.width() / 2 ? size.width() / (2 * requested) : 1.;
+      const double w = (size.width() - requested * scale) / (leaves + default_gaps * spacing);
+      std::vector<double> x(leaves, 0.);
+      for (int i = 1; i < leaves; ++i)
+        x[i] = x[i-1] + w + (gaps[i-1] ? *gaps[i-1] * scale : spacing * w);
+      ancestors.clear();
+      const double default_gap = spacing * size.height() / (levels + spacing * (levels - 1));
+      for (size_t i = 0; i < rows.size(); ++i) {
+        const auto depth = rows[i].second;
+        ancestors.resize(depth);
+        if (depth) {
+          const auto parent = ancestors.back();
+          above[i] = above[parent] + node_layouts[parent].below.value_or(default_gap);
+        }
+        max_above = std::max(max_above, above[i]);
+        ancestors.push_back(i);
+      }
+      const double vscale = max_above > size.height() / 2 ? size.height() / (2 * max_above) : 1.;
+      const double h = (size.height() - max_above * vscale) / levels;
+      for (size_t i = 0; i < rows.size(); ++i) {
+        const auto [first, end] = spans[i];
+        const double right = x[end-1] + w;
+        const double top = rows[i].second * h + above[i] * vscale;
+        hierarchy.emplace_back(reverse ? size.width() - right : x[first],
+                               nested_direction == "fromB" ? size.height() - top - h : top, right - x[first], h);
+      }
+    }
+  }
+  const auto drawing_uri = rows.front().first->First(A, "p")->uri;
+  auto drawing_child = [&](Node* parent, const char* name) {
+    auto* node = parent->Add(name);
+    node->name = std::string("a:") + name;
+    node->uri = drawing_uri;
+    return node;
+  };
+  auto geometry = [&](double x, double y, double width, double height, const std::string& type, double rotation = 0.) {
     auto* shape = tree->Add("sp");
     auto* props = shape->Add("spPr");
-    auto* transform = props->Add("xfrm");
-    transform->name = "a:xfrm";
-    transform->uri = source->First(A, "p")->uri;
-    const double left = std::min(size.width() * .6, depth * std::min(22., size.width() * .08));
+    auto* transform = drawing_child(props, "xfrm");
+    if (rotation) transform->SetAttr("rot", base::NumberToString(base::ClampRound(rotation * 60000)));
     auto* offset = transform->Add("off");
-    offset->SetAttr("x", base::NumberToString(base::ClampRound(left * 9525)));
-    offset->SetAttr("y", base::NumberToString(base::ClampRound(i * height * 9525)));
+    offset->SetAttr("x", base::NumberToString(base::ClampRound(x * 9525)));
+    offset->SetAttr("y", base::NumberToString(base::ClampRound(y * 9525)));
     auto* extent = transform->Add("ext");
-    extent->SetAttr("cx", base::NumberToString(base::ClampRound((size.width() - left) * 9525)));
+    extent->SetAttr("cx", base::NumberToString(std::max(1, base::ClampRound(width * 9525))));
     extent->SetAttr("cy", base::NumberToString(std::max(1, base::ClampRound(height * 9525))));
+    if (!type.empty()) {
+      drawing_child(props, "prstGeom")->SetAttr("prst", type);
+      drawing_child(props, "noFill");
+      drawing_child(props, "ln")->Add("solidFill")->Add("schemeClr")->SetAttr("val", "accent1");
+    }
+    return shape;
+  };
+  const bool root_composite = Attr(algorithm, "type") == "composite";
+  const bool child_composite = linear && Attr(nested_alg, "type") == "composite" && Attr(each, "axis") == "ch";
+  auto render_composite = [&] {
+    Node* group_layout = root_composite ? layout : nested_layout;
+    std::vector<std::pair<size_t, size_t>> groups;
+    if (root_composite) groups.emplace_back(0, rows.size());
+    else for (size_t begin = 0; begin < rows.size();) {
+      size_t end = begin + 1;
+      while (end < rows.size() && rows[end].second > rows[begin].second) ++end;
+      groups.emplace_back(begin, end);
+      begin = end;
+    }
+    const double slot = length / (groups.size() + spacing * (groups.size() - 1));
+    struct Part { gfx::RectF bounds; std::string preset; double rotation; std::vector<Node*> bodies; };
+    std::vector<Part> parts;
+    // A presentation point can carry its own rotation and map several semantic
+    // points to a single displayed text body through presOf connections.
+    std::map<std::pair<std::string, std::string>, Node*> presentations;
+    std::map<std::string, std::vector<std::pair<int, Node*>>> associations;
+    std::map<std::string, std::string> transitions;
+    for (const auto& point : points->children) {
+      auto* props = child(point.get(), "prSet");
+      if (point->Attr("type") == "pres" && props)
+        presentations.emplace(std::pair{props->Attr("presAssocID"), props->Attr("presName")}, point.get());
+    }
+    if (auto* connections = child(data, "cxnLst")) for (const auto& edge : connections->children) {
+      const auto src = edge->Attr("srcId"), dst = edge->Attr("destId"), type = edge->Attr("type");
+      if ((type.empty() || type == "parOf") && !edge->Attr("sibTransId").empty()) transitions[dst] = edge->Attr("sibTransId");
+      if (type == "presOf" && nodes.contains(src)) {
+        int order = 0;
+        base::StringToInt(edge->Attr("destOrd"), &order);
+        if (auto* body = child(nodes.at(src), "t")) associations[dst].emplace_back(order, body);
+      }
+    }
+    for (auto& [id, entries] : associations) std::stable_sort(entries.begin(), entries.end(),
+        [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (size_t n = 0; n < groups.size(); ++n) {
+      auto [begin, end] = groups[n];
+      Node* context = root_composite ? root_point : rows[begin].first->parent.get();
+      const gfx::SizeF area = root_composite ? size : gfx::SizeF(horizontal ? slot : size.width(), horizontal ? size.height() : slot);
+      const double origin = root_composite ? 0. : (reverse ? groups.size() - n - 1 : n) * slot * (1 + spacing);
+      auto rects = CompositeBounds(selected_child(selected_child, group_layout, "constrLst", context), area);
+      if (rects.empty()) return false;
+      std::set<Node*> placed;
+      auto collect = [&](auto& self, Node* container, bool transition) -> void {
+        if (!container) return;
+        for (const auto& item : container->children) {
+          if (item->uri != data->uri) continue;
+          const auto tag = item->Local();
+          if (tag == "choose") { self(self, choose(item.get(), context), transition); continue; }
+          if (tag == "forEach" && item->Attr("axis") == "followSib" && item->Attr("ptType") == "sibTrans") {
+            if (n + 1 < groups.size() || item->Attr("hideLastTrans") == "0") self(self, item.get(), true);
+            continue;
+          }
+          if (tag != "layoutNode") continue;
+          const auto name = item->Attr("name");
+          auto rect = rects.find(name);
+          auto* shape = selected_child(selected_child, item.get(), "shape", context);
+          auto type = Attr(shape, "type");
+          if (!shape || rect == rects.end() || Attr(selected_child(selected_child, item.get(), "alg", context), "type") == "sp") continue;
+          if (!type.empty() && !PresetShape(type)) continue;
+          auto& part = parts.emplace_back(Part{rect->second, type, ParseSheetNumber(shape->Attr("rot")).value_or(0.), {}});
+          part.bounds.Offset(horizontal ? origin : 0., horizontal ? 0. : origin);
+          auto id = context->Attr("modelId");
+          if (transition && transitions.contains(id)) id = transitions.at(id);
+          auto presentation = presentations.find({id, name});
+          if (presentation != presentations.end()) {
+            auto* props = child(presentation->second, "prSet");
+            if (auto angle = ParseSheetNumber(Attr(props, "custAng"))) part.rotation += *angle / 60000.;
+            auto bodies = associations.find(presentation->second->Attr("modelId"));
+            if (bodies != associations.end()) for (const auto& entry : bodies->second) part.bodies.push_back(entry.second);
+          }
+          auto* select = child(item.get(), "presOf");
+          if (part.bodies.empty() && !transition && select) {
+            const auto axis = select->Attr("axis");
+            if (axis == "self") { if (auto* body = child(context, "t")) part.bodies.push_back(body); }
+            if (axis == "ch" || axis == "des") for (size_t j = begin; j < end; ++j) {
+              if (!root_composite && j == begin) continue;
+              auto parent = parent_of.find(rows[j].first->parent->Attr("modelId"));
+              if (axis == "des" || (parent != parent_of.end() && parent->second == id)) part.bodies.push_back(rows[j].first);
+            }
+          }
+          placed.insert(part.bodies.begin(), part.bodies.end());
+        }
+      };
+      collect(collect, group_layout, false);
+      for (size_t j = begin; j < end; ++j) if (!placed.contains(rows[j].first)) return false;
+      if (parts.size() > kMaxDocumentBlocks - model.diagram_nodes) return false;
+    }
+    for (auto& part : parts) {
+      auto* shape = geometry(part.bounds.x(), part.bounds.y(), part.bounds.width(), part.bounds.height(), part.preset, part.rotation);
+      if (part.bodies.empty()) continue;
+      auto body = part.bodies.front()->Clone();
+      body->uri = kDiagramShape;
+      body->name = "dsp:txBody";
+      for (size_t j = 1; j < part.bodies.size(); ++j)
+        for (auto* paragraph : part.bodies[j]->All(A, "p")) body->Insert(paragraph->Clone());
+      shape->Insert(std::move(body));
+    }
+    return !parts.empty();
+  };
+  if ((root_composite || child_composite) && render_composite()) {
+    auto* result = tree.get();
+    model.diagram_shapes.push_back(std::move(tree));
+    return result;
+  }
+  if (cycle) {
+    double start = 0, sweep = 360;
+    bool center_first = false;
+    for (const auto& param : algorithm->children) {
+      if (param->Local() != "param") continue;
+      const auto type = param->Attr("type"), value = param->Attr("val");
+      if (type == "stAng") start = std::fmod(ParseSheetNumber(value).value_or(0.), 360.);
+      if (type == "spanAng") sweep = std::clamp(ParseSheetNumber(value).value_or(360.), -360., 360.);
+      if (type == "ctrShpMap") center_first = value == "fNode";
+    }
+    const size_t first = center_first ? 1 : 0, count = rows.size() - first;
+    const bool closed = std::abs(sweep) == 360.;
+    const double angle_step = sweep / std::max<size_t>(1, closed ? count : count ? count-1 : 0);
+    constexpr double radians = std::numbers::pi / 180.;
+    const double chord = count > 1 ? std::sin(std::min(180., std::abs(angle_step)) * radians / 2) : 1.;
+    // Adjacent rectangle diagonals must fit in the chord between their centers.
+    const double fraction = std::max(.00001, chord / (std::sqrt(2.) * (1. + spacing) + chord));
+    const double w = size.width() * fraction, h = size.height() * fraction;
+    for (size_t i = 0; i < rows.size(); ++i) {
+      double x = size.width()/2., y = size.height()/2.;
+      if (i >= first && (center_first || count > 1)) {
+        const double angle = (start + (i-first) * angle_step) * radians;
+        x += (size.width()-w) / 2 * std::sin(angle);
+        y -= (size.height()-h) / 2 * std::cos(angle);
+      }
+      hierarchy.emplace_back(x-w/2, y-h/2, w, h);
+    }
+    auto* hide = child(child(layout, "varLst"), "hideLastTrans");
+    const bool close_link = closed && !(hide && Flag(hide, "val"));
+    if (connectors && count > 1) for (size_t n = 0; n < count - !close_link; ++n) {
+      const auto a = hierarchy[first+n].CenterPoint(), b = hierarchy[first+(n+1)%count].CenterPoint();
+      const double dx = b.x()-a.x(), dy = b.y()-a.y(), distance = std::hypot(dx, dy);
+      if (!distance) continue;
+      const double covered = 1. / std::max(std::abs(dx)/w, std::abs(dy)/h);
+      if (covered >= 1.) continue;
+      const double width = distance * (1.-covered), height = std::min({w/4, h/4, width/2});
+      geometry((a.x()+b.x()-width)/2, (a.y()+b.y()-height)/2, width, height, "rightArrow", std::atan2(dy, dx)/radians);
+    }
+  }
+  for (size_t i = 0; i < rows.size(); ++i) {
+    auto [source, depth] = rows[i];
+    const double pos = (reverse ? rows.size() - i - 1 : i) * (step + gap);
+    const double left = linear ? 0. : std::min(size.width() * .6, depth * std::min(22., size.width() * .08));
+    const auto bounds = hierarchy.empty() ? gfx::RectF(horizontal ? pos : left, horizontal ? 0. : pos,
+        horizontal ? step : size.width() - left, horizontal ? size.height() : step) : hierarchy[i];
+    const auto& shape_type = node_layouts[i].shape.empty() ? preset : node_layouts[i].shape;
+    auto* shape = geometry(bounds.x(), bounds.y(), bounds.width(), bounds.height(),
+                           linear || cycle ? (shape_type.empty() ? "rect" : shape_type) : "");
+    bool connected = false;
+    if (connectors && i + 1 < rows.size()) {
+      const auto id = source->parent->Attr("modelId");
+      const auto next = rows[i + 1].first->parent->Attr("modelId");
+      const auto parent = parent_of.find(id), next_parent = parent_of.find(next);
+      connected = next_parent != parent_of.end() &&
+          (next_parent->second == id || (parent != parent_of.end() && next_parent->second == parent->second));
+    }
+    if (connected && gap > 0) {
+      const double start = reverse ? pos - gap : pos + step;
+      const double width = std::min(gap, (horizontal ? size.height() : size.width()) / 4.);
+      geometry(horizontal ? start : (size.width() - width) / 2.,
+               horizontal ? (size.height() - width) / 2. : start,
+               horizontal ? gap : width, horizontal ? width : gap,
+               horizontal ? (reverse ? "leftArrow" : "rightArrow") : (reverse ? "upArrow" : "downArrow"));
+    }
     auto body = source->Clone();
     body->uri = kDiagramShape;
     body->name = "dsp:txBody";
@@ -1607,7 +2244,10 @@ Node* DiagramTree(Model& model, const Relationships& links, Node* ids, gfx::Size
       return tree;
     }
   }
-  return DiagramOutline(model, root, size);
+  auto layout = links.find(ids->Attr("lo", Ns::kOfficeRel));
+  Node* definition = layout != links.end() && !layout->second.external && layout->second.Is("diagramLayout") ?
+      model.package->Part(layout->second.target) : nullptr;
+  return LayoutDiagramData(model, root, definition, size);
 }
 
 // Diagram shapes reuse DrawingML geometry and text. Project their container names
@@ -1638,7 +2278,7 @@ double GuideValue(const ShapeGuides& guides, std::string_view key) {
 }
 
 std::optional<ShapeGuides> ReadGuides(Node* geometry, gfx::SizeF size,
-                                      std::string_view adjusted = {}, int adjustment = 0) {
+                                      const SlideAdjustments& adjustments = {}) {
   const double w = size.width() * 9525., h = size.height() * 9525.;
   std::map<std::string, double, std::less<>> guides{{"w", w}, {"h", h}, {"r", w}, {"b", h},
       {"t", 0}, {"l", 0}, {"hc", w / 2}, {"vc", h / 2}, {"ss", std::min(w, h)},
@@ -1662,9 +2302,12 @@ std::optional<ShapeGuides> ReadGuides(Node* geometry, gfx::SizeF size,
     if (!list) continue;
     for (auto* gd : list->All(A, "gd")) {
       if (guides.size() > 16384) return {};
-      if (!adjusted.empty() && list->Is(A, "avLst") && gd->Attr("name") == adjusted) {
-        guides[std::string(adjusted)] = adjustment;
-        continue;
+      if (!adjustments.empty() && list->Is(A, "avLst")) {
+        auto changed = adjustments.find(gd->Attr("name"));
+        if (changed != adjustments.end()) {
+          guides[changed->first] = changed->second;
+          continue;
+        }
       }
       auto expression = gd->Attr("fmla");
       auto args = base::SplitStringPiece(expression, " ", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
@@ -1701,31 +2344,70 @@ OfficeDocument::SiteResolver SlideSites(const SlideContent::SiteGeometry& target
   auto* xfrm = target.placement.transform.get();
   auto rect = Coordinates(xfrm, "off", "ext");
   if (!rect) return {};
+  auto* preset = First(props, A, "prstGeom");
+  const auto kind = PresetShape(Attr(preset, "prst"));
+  using Kind = SlideGeometry::Kind;
+  float head_ratio = .5f;
   std::shared_ptr<Node> geometry;
   if (custom) {
     if (!First(custom, A, "cxnLst")) return {};
     geometry = custom->Clone(false);
     for (auto tag : {"avLst", "gdLst", "cxnLst"})
       if (auto* list = First(custom, A, tag)) geometry->Insert(list->Clone());
-  } else if (Attr(First(props, A, "prstGeom"), "prst") != "rect") return {};
+  } else {
+    if (!kind) return {};
+    switch (*kind) {
+      case Kind::kRightArrow: case Kind::kLeftArrow: case Kind::kUpArrow: case Kind::kDownArrow: case Kind::kLeftRightArrow: {
+        SlideGeometry shape{};
+        shape.kind = *kind;
+        ApplyPresetAdjustments(preset, shape);
+        head_ratio = shape.head_adjustment;
+        break;
+      }
+      case Kind::kTerminator: case Kind::kFlowDocument: case Kind::kInputOutput:
+      case Kind::kRectangle: case Kind::kRoundedRectangle: case Kind::kEllipse: case Kind::kDiamond: break;
+      default: return {};
+    }
+  }
   gfx::Transform orientation;
   Orient(orientation, xfrm);
-  return [rect = *rect, parent = target.parent, original = target.size, orientation, geometry]
-      (unsigned index, gfx::Size fitted) -> std::optional<gfx::PointF> {
+  return [rect = *rect, parent = target.parent, original = target.size, orientation, geometry, kind, head_ratio]
+      (unsigned index, gfx::Size fitted, const SlideAdjustments& adjustment) -> std::optional<gfx::PointF> {
+    if (fitted.IsEmpty()) fitted = original;
     const gfx::SizeF size(rect.width() * fitted.width() / original.width(), rect.height() * fitted.height() / original.height());
     const float w = size.width(), h = size.height();
     gfx::PointF site;
     if (geometry) {
       auto entries = geometry->First(A, "cxnLst")->All(A, "cxn");
       if (index >= entries.size()) return {};
-      auto guides = ReadGuides(geometry.get(), size);
+      auto guides = ReadGuides(geometry.get(), size, adjustment);
       if (!guides) return {};
       auto* pos = First(entries[index], A, "pos");
       double x = GuideValue(*guides, Attr(pos, "x")), y = GuideValue(*guides, Attr(pos, "y"));
       if (!std::isfinite(x) || !std::isfinite(y)) return {};
       site = gfx::PointF(x / 9525., y / 9525.);
+    } else if (*kind == Kind::kEllipse) {
+      if (index >= 8) return {};
+      const double angle = index * std::numbers::pi / 4.;
+      site = gfx::PointF(w * .5f * (1 - std::sin(angle)), h * .5f * (1 - std::cos(angle)));
+    } else if (*kind == Kind::kInputOutput) {
+      const std::array<gfx::PointF, 6> sites = {{{3*w/5, 0}, {w/2, 0}, {w/10, h/2},
+                                                 {2*w/5, h}, {w/2, h}, {9*w/10, h/2}}};
+      if (index >= sites.size()) return {};
+      site = sites[index];
+    } else if (*kind == Kind::kLeftRightArrow) {
+      const float head = std::clamp(std::min(w, h) * head_ratio, 0.f, w / 2);
+      const std::array<gfx::PointF, 6> sites = {{{w, h/2}, {w-head, h}, {head, h}, {0, h/2}, {head, 0}, {w-head, 0}}};
+      if (index >= sites.size()) return {};
+      site = sites[index];
     } else {
-      const std::array<gfx::PointF, 4> sites = {{{w/2, 0}, {0, h/2}, {w/2, h}, {w, h/2}}};
+      float x = w/2, y = h/2;
+      const float head = std::max(0.f, std::min(w, h) * head_ratio);
+      if (*kind == Kind::kRightArrow) x = w - std::min(w, head);
+      if (*kind == Kind::kLeftArrow) x = std::min(w, head);
+      if (*kind == Kind::kUpArrow) y = std::min(h, head);
+      if (*kind == Kind::kDownArrow) y = h - std::min(h, head);
+      const std::array<gfx::PointF, 4> sites = {{{x, 0}, {0, y}, {x, *kind == Kind::kFlowDocument ? h*20172/21600 : h}, {w, y}}};
       if (index >= sites.size()) return {};
       site = sites[index];
     }
@@ -1791,62 +2473,144 @@ std::vector<SlideGeometry::Path> ReadCustomPaths(Node* geometry, gfx::SizeF size
   return result;
 }
 
-std::optional<SlideGeometry::Handle> ReadSingleAxisHandle(Node* geometry, gfx::SizeF size, const ShapeGuides& guides) {
+struct HandleAxis {
+  std::string guide, minimum, maximum;
+  bool angle;
+};
+
+struct AdjustmentHandle {
+  std::string x, y;
+  std::vector<HandleAxis> axes;
+
+  gfx::PointF Position(const ShapeGuides& guides, gfx::SizeF size) const {
+    return gfx::PointF(GuideValue(guides, x) / (size.width() * 9525.),
+                       GuideValue(guides, y) / (size.height() * 9525.));
+  }
+};
+
+std::optional<SlideGeometry::Handle> ReadAdjustmentHandles(Node* geometry, gfx::SizeF size, const ShapeGuides& guides) {
   auto* list = First(geometry, A, "ahLst");
-  if (!list || list->All(A, "ahXY").size() != 1 || list->First(A, "ahPolar") || size.IsEmpty()) return {};
-  auto* handle = list->First(A, "ahXY");
-  auto* pos = handle->First(A, "pos");
-  const bool horizontal = !handle->Attr("gdRefX").empty();
-  if (horizontal == !handle->Attr("gdRefY").empty()) return {};
-  const auto name = handle->Attr(horizontal ? "gdRefX" : "gdRefY");
-  auto* adjustments = geometry->First(A, "avLst");
-  if (!pos || !adjustments ||
-      !std::ranges::any_of(adjustments->All(A, "gd"), [&](Node* guide) { return guide->Attr("name") == name; })) return {};
-  const double low = std::ceil(GuideValue(guides, handle->Attr(horizontal ? "minX" : "minY")));
-  const double high = std::floor(GuideValue(guides, handle->Attr(horizontal ? "maxX" : "maxY")));
-  const double current = GuideValue(guides, name);
-  if (!(low >= INT_MIN && low < high && high <= INT_MAX && current >= low && current <= high)) return {};
-  auto position = [size, x = pos->Attr("x"), y = pos->Attr("y")](const ShapeGuides& values) {
-    return gfx::PointF(GuideValue(values, x) / (size.width() * 9525.), GuideValue(values, y) / (size.height() * 9525.));
-  };
-  auto start = ReadGuides(geometry, size, name, low), end = ReadGuides(geometry, size, name, high);
-  if (!start || !end) return {};
-  auto axis = [horizontal, position](const ShapeGuides& values) {
-    auto point = position(values);
-    return horizontal ? point.x() : point.y();
-  };
-  const double a = axis(*start), b = axis(*end);
-  const auto at = position(guides);
-  if (!std::isfinite(a) || !std::isfinite(b) || a == b || !std::isfinite(at.x()) || !std::isfinite(at.y())) return {};
-  std::shared_ptr<Node> source = geometry->Clone();
-  auto adjustment_at = [source, size, name, axis, a, b, low, high](double target) {
-    const double fraction = std::clamp((target - a) / (b - a), 0., 1.);
-    int left = static_cast<int>(low), right = static_cast<int>(high);
-    int candidate = base::ClampRound(std::lerp(low, high, fraction));
-    // Linear guides resolve on the first pass. Pinning and derived guides
-    // can move a single-axis handle nonlinearly.
-    while (left < right) {
-      auto values = ReadGuides(source.get(), size, name, candidate);
-      if (!values) break;
-      const double actual = axis(*values);
-      if (!std::isfinite(actual) || std::abs(actual - target) < .00001) break;
-      if ((actual < target) == (a < b)) {
-        if (candidate == right) break;
-        left = candidate + 1;
-      } else {
-        if (candidate == left) break;
-        right = candidate - 1;
-      }
-      candidate = left + (int64_t(right) - left) / 2;
+  auto* adjustable = First(geometry, A, "avLst");
+  if (!list || !adjustable || size.IsEmpty()) return {};
+  std::set<std::string> names;
+  for (auto* guide : adjustable->All(A, "gd")) names.insert(guide->Attr("name"));
+  std::vector<AdjustmentHandle> handles;
+  SlideGeometry::Handle result;
+  for (const auto& node : list->children) {
+    const bool polar = node->Is(A, "ahPolar");
+    if (!polar && !node->Is(A, "ahXY")) continue;
+    auto* pos = node->First(A, "pos");
+    AdjustmentHandle handle{Attr(pos, "x"), Attr(pos, "y"), {}};
+    for (std::string axis : {polar ? "R" : "X", polar ? "Ang" : "Y"}) {
+      auto name = node->Attr("gdRef" + axis);
+      if (!name.empty() && names.contains(name) && std::isfinite(GuideValue(guides, name)))
+        handle.axes.push_back({name, node->Attr("min" + axis), node->Attr("max" + axis), axis == "Ang"});
     }
-    return candidate;
+    auto point = handle.Position(guides, size);
+    if (handle.axes.empty() || !std::isfinite(point.x()) || !std::isfinite(point.y())) continue;
+    result.positions.push_back(point);
+    handles.push_back(std::move(handle));
+  }
+  if (handles.empty()) return {};
+  std::shared_ptr<Node> source = geometry->Clone();
+  result.evaluate = [source, size, handles](const SlideAdjustments& changes) -> SlideGeometry::Handle::State {
+    auto guides = ReadGuides(source.get(), size, changes);
+    if (!guides) return {};
+    std::vector<gfx::PointF> positions;
+    for (const auto& handle : handles) positions.push_back(handle.Position(*guides, size));
+    return {std::move(positions), ReadCustomPaths(source.get(), size, *guides)};
   };
-  return SlideGeometry::Handle{base::ClampRound(current), at, horizontal, std::move(adjustment_at),
-      [source, size, name, position](int value) -> SlideGeometry::Handle::State {
-        auto adjusted = ReadGuides(source.get(), size, name, value);
-        if (!adjusted) return {};
-        return {position(*adjusted), ReadCustomPaths(source.get(), size, *adjusted)};
-      }};
+  // Invert the actual position guides, including trigonometric and pinned
+  // formulas. Polar handles need not be centred on the shape's midpoint.
+  result.adjustment_at = [source, size, handles](size_t index, const SlideAdjustments& initial, gfx::PointF target) {
+    auto changes = initial;
+    const auto& handle = handles.at(index);
+    auto guides = ReadGuides(source.get(), size, changes);
+    if (!guides) return initial;
+    auto distance = [&](const ShapeGuides& values) {
+      auto point = handle.Position(values, size);
+      return std::hypot(double(point.x() - target.x()) * size.width(), double(point.y() - target.y()) * size.height());
+    };
+    double error = distance(*guides);
+    auto best_changes = initial;
+    double best_distance = error;
+    int polar_seed = 0;
+    for (int pass = 0; pass < 8 && error > .05; ++pass) {
+      const double previous = error;
+      for (const auto& axis : handle.axes) {
+        const int start = base::ClampRound(GuideValue(*guides, axis.guide));
+        const double lower = axis.minimum.empty() ? (axis.angle ? 0. : INT_MIN) : GuideValue(*guides, axis.minimum);
+        const double upper = axis.maximum.empty() ? (axis.angle ? 21600000. : INT_MAX) : GuideValue(*guides, axis.maximum);
+        if (!std::isfinite(lower) || !std::isfinite(upper)) continue;
+        const int lo = base::ClampCeil(lower), hi = base::ClampFloor(upper);
+        if (lo >= hi) continue;
+        const bool was_changed = changes.contains(axis.guide);
+        int best = start;
+        std::optional<ShapeGuides> best_guides;
+        auto probe = [&](double value) {
+          const int n = std::clamp(base::ClampRound(value), lo, hi);
+          changes[axis.guide] = n;
+          auto values = ReadGuides(source.get(), size, changes);
+          if (!values) return;
+          const double d = distance(*values);
+          if (d < error) { best = n; error = d; best_guides = std::move(values); }
+        };
+        const bool direct_x = handle.x == axis.guide, direct_y = handle.y == axis.guide;
+        if (!axis.angle && (direct_x || direct_y)) {
+          probe(handle.x == axis.guide ? target.x() * size.width() * 9525. : target.y() * size.height() * 9525.);
+        }
+        // Coarse samples cover angular wrap and wide or unspecified limits.
+        const double span = double(hi) - lo;
+        const bool independent = handle.axes.size() == 2 && direct_x && handle.y == handle.axes.back().guide &&
+                                 handle.axes.front().guide == axis.guide;
+        if (!independent)
+          for (int k = 0; k <= 8 && error > .05; ++k) probe(lo + k * span / 8.);
+        for (double step = independent ? 0 : span / 8.; step >= .5 && error > .05; step *= .5) {
+          const int centre = best;
+          probe(centre - step);
+          probe(centre + step);
+        }
+        if (best != start && best_guides) {
+          changes[axis.guide] = best;
+          guides = std::move(best_guides);
+        } else if (was_changed) changes[axis.guide] = start;
+        else changes.erase(axis.guide);
+      }
+      if (error < best_distance) {
+        best_distance = error;
+        best_changes = changes;
+      }
+      if (previous - error >= .01) continue;
+      // At zero radius every angle gives the same point. Start the next
+      // radial search on a different ray; keep only an actual improvement.
+      if (handle.axes.size() != 2 || !handle.axes.back().angle || polar_seed == 4) break;
+      const auto& angle = handle.axes.back();
+      const double lo = angle.minimum.empty() ? 0. : GuideValue(*guides, angle.minimum);
+      const double hi = angle.maximum.empty() ? 21600000. : GuideValue(*guides, angle.maximum);
+      if (!std::isfinite(lo) || !std::isfinite(hi) || hi <= lo) break;
+      const auto previous_point = handle.Position(*guides, size);
+      changes[angle.guide] = base::ClampRound(lo + (++polar_seed - .5) * (hi - lo) / 4.);
+      guides = ReadGuides(source.get(), size, changes);
+      if (!guides) break;
+      const auto point = handle.Position(*guides, size);
+      if (std::hypot((point.x() - previous_point.x()) * size.width(),
+                     (point.y() - previous_point.y()) * size.height()) > .01) break;
+      error = distance(*guides);
+    }
+    return best_changes;
+  };
+  return result;
+}
+
+Node* StyleMatrixEntry(Node* reference, const std::vector<Node*>& entries) {
+  size_t index;
+  return base::StringToSizeT(Attr(reference, "idx"), &index) && index && index <= entries.size()
+      ? entries[index - 1] : nullptr;
+}
+
+Node* DrawingEffects(Node* properties, Node* reference, const SlideLayout& layout) {
+  if (auto* effects = First(properties, A, "effectLst")) return effects;
+  return First(StyleMatrixEntry(reference, layout.effect_styles), A, "effectLst");
 }
 
 bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLayout& inherited,
@@ -1940,6 +2704,8 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
       auto* layout_shape = found == inherited.placeholders.end() ? nullptr : found->second;
       auto type = ph->Attr("type");
       if (type.empty()) type = Attr(Placeholder(layout_shape), "type");
+      if ((type == "ftr" && !inherited.footer_placeholder_enabled) ||
+          (type == "sldNum" && !inherited.number_placeholder_enabled)) return true;
       if (type == "dt") {
         if (!inherited.date_placeholder_enabled) return true;
         // Only a date placeholder instantiated on this slide inherits a date.
@@ -1992,6 +2758,7 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
           chart->description = base::UTF8ToUTF16(Attr(pr, "descr"));
           if (chart->description.empty()) chart->description = base::UTF8ToUTF16(Attr(pr, "name"));
           SlideGeometry item{SlideGeometry::Kind::kRectangle, box.bounds.size(), box.shape, {}, {}, 0};
+          content.charts.emplace(box.shape, chart);
           item.chart = std::move(chart);
           model.doc->slide_geometry[model.doc->sections.size() - 1].push_back(std::move(item));
         }
@@ -2004,7 +2771,9 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
     auto* nv = node->First(P, node->Is(P, "sp") ? "nvSpPr" : node->Is(P, "pic") ? "nvPicPr" : "nvCxnSpPr");
     auto* common = First(nv, P, "cNvPr");
     auto target = SlideLinkTarget(First(common, A, "hlinkClick"), content.links);
-    if (!target.empty()) {
+    auto hover = SlideLinkTarget(First(common, A, "hlinkHover"), content.links);
+    if (hover.starts_with(kExternalLink)) hover.clear();
+    if (!target.empty() || !hover.empty()) {
       if (auto rect = ShapePlacement(node, inherited)) {
         if (model.doc->slide_transforms.size() >= kMaxDocumentBlocks) return false;
         Block box;
@@ -2014,7 +2783,7 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
           if (name.empty()) name = Attr(common, "name");
           model.doc->slide_actions[model.doc->sections.size() - 1].push_back(
               {box.shape, box.bounds.size(), std::move(target), base::UTF8ToUTF16(name),
-               base::UTF8ToUTF16(Attr(First(common, A, "hlinkClick"), "tooltip"))});
+               base::UTF8ToUTF16(Attr(First(common, A, "hlinkClick"), "tooltip")), std::move(hover)});
         }
       }
     }
@@ -2059,11 +2828,7 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
                                   theme && theme != gradient && theme->Is(A, "gradFill") ? theme : nullptr);
       auto* line = First(props, A, "ln");
       auto* line_ref = First(style, A, "lnRef");
-      Node* theme_line = nullptr;
-      size_t line_index;
-      if (base::StringToSizeT(Attr(line_ref, "idx"), &line_index) &&
-          line_index && line_index <= inherited.line_styles.size())
-        theme_line = inherited.line_styles[line_index - 1];
+      auto* theme_line = StyleMatrixEntry(line_ref, inherited.line_styles);
       auto line_color = Attr(line_ref, "idx") == "0" ? std::nullopt : content.colors.Resolve(line_ref, true);
       auto stroke = LineColor(line, content.colors, line_color,
                               LineColor(theme_line, content.colors, line_color, line_color));
@@ -2141,7 +2906,7 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
             auto* locks = First(First(nv, P, connector ? "cNvCxnSpPr" : "cNvSpPr"), A, connector ? "cxnSpLocks" : "spLocks");
             if (!Flag(locks, "noAdjustHandles") && !Flag(locks, "noSelect") &&
                 !First(First(nv, P, "cNvPr"), A, "hlinkClick") && GroupAllowsMovement(node->parent)) {
-              if (custom_guides) geometry.back().handle = ReadSingleAxisHandle(custom, rect->size, *custom_guides);
+              if (custom_guides) geometry.back().handle = ReadAdjustmentHandles(custom, rect->size, *custom_guides);
               if (geometry.back().handle || geometry.back().bent_connector) {
                 model.doc->connector_bends.try_emplace(box.shape);
                 if (model.saving) model.bend_bindings.emplace(box.shape, Binding{path, custom ? custom : props->First(A, "prstGeom")});
@@ -2184,9 +2949,10 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
             if (auto* bevel = First(surface, A, "bevelT")) {
               face.bevel_width = length(bevel, "w", 8);
               face.bevel_height = length(bevel, "h", 8);
-              face.soft_round = bevel->Attr("prst") == "softRound";
+              face.front_preset = bevel->Attr("prst");
             }
             if (auto* bevel = First(surface, A, "bevelB")) {
+              face.back_preset = bevel->Attr("prst");
               face.back_width = length(bevel, "w", 8);
               face.back_height = length(bevel, "h", 8);
             }
@@ -2202,11 +2968,6 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
               face.light_x = lighting.find('l') != lighting.npos ? -1 : lighting.find('r') != lighting.npos ? 1 : 0;
               face.light_y = lighting.find('t') != lighting.npos ? -1 : lighting.find('b') != lighting.npos ? 1 : 0;
             }
-            // Rectangular strips model a box bevel. Other paths retain their
-            // own outline and receive frontal lighting only.
-            if (custom || kind != Kind::kRectangle) {
-              face.bevel_width = face.bevel_height = face.depth_x = face.depth_y = 0;
-            }
             geometry.back().surface = face;
           }
           auto* nv = node->First(P, "nvSpPr");
@@ -2221,12 +2982,8 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
             model.doc->shape_fills.try_emplace(box.shape);
             if (model.saving) model.fill_bindings.emplace(box.shape, Binding{path, props});
           }
-          auto* effects = First(props, A, "effectLst");
           auto* effect_ref = First(style, A, "effectRef");
-          size_t effect_index;
-          if (!effects && base::StringToSizeT(Attr(effect_ref, "idx"), &effect_index) &&
-              effect_index && effect_index <= inherited.effect_styles.size())
-            effects = First(inherited.effect_styles[effect_index - 1], A, "effectLst");
+          auto* effects = DrawingEffects(props, effect_ref, inherited);
           const auto effect_color = content.colors.Resolve(effect_ref, true);
           geometry.back().soft_edge = ReadSoftEdge(effects);
           geometry.back().shadow = ReadShadow(effects, "outerShdw", content.colors, effect_color);
@@ -2283,9 +3040,27 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
         if (mask->paths.empty()) mask.reset();
       } else ApplyPresetAdjustments(preset, *mask);
     }
-    model.doc->slide_pictures[model.doc->sections.size() - 1].push_back({
-        std::move(image), box.shape, gif, std::move(mask), box.bounds.size(), paint.picture_origin, paint.tile,
-        ReadSoftEdge(First(shape_properties, A, "effectLst"))});
+    auto* style = node->First(P, "style");
+    auto* effect_ref = First(style, A, "effectRef");
+    auto* effects = DrawingEffects(shape_properties, effect_ref, inherited);
+    auto& pictures = model.doc->slide_pictures[model.doc->sections.size() - 1];
+    pictures.push_back({std::move(image), box.shape, gif, std::move(mask), box.bounds.size(),
+                        paint.picture_origin, paint.tile, ReadSoftEdge(effects)});
+    auto& picture = pictures.back();
+    picture.shadow = ReadShadow(effects, "outerShdw", content.colors, content.colors.Resolve(effect_ref, true));
+    auto* line = First(shape_properties, A, "ln");
+    auto* line_ref = First(style, A, "lnRef");
+    auto* theme_line = StyleMatrixEntry(line_ref, inherited.line_styles);
+    auto color = theme_line ? content.colors.Resolve(line_ref, true) : std::nullopt;
+    picture.stroke = LineColor(line, content.colors, color, LineColor(theme_line, content.colors, color, color));
+    if (picture.stroke) {
+      auto width = Attr(line, "w");
+      if (width.empty()) width = Attr(theme_line, "w");
+      int64_t emu;
+      if (base::StringToInt64(width, &emu)) picture.stroke_width = std::clamp(emu / 9525., .1, 512.);
+      ReadLineDash(theme_line, picture.dash);
+      ReadLineDash(line, picture.dash);
+    }
     return true;
   }
   if (node->Is(A, "tbl")) {
@@ -2464,7 +3239,11 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
     Binding binding{path, node, {}};
     Node* shape = date_owner ? date_owner : node->parent ? node->parent->parent.get() : nullptr;
     TextLanguage language;
+    auto* locks = ShapeLocks(shape);
+    block.editable &= !Flag(locks, "noTextEdit");
     SlideParagraphStyle(inherited, content, node, shape, block, language);
+    block.fit_shape_to_text &= !Flag(locks, "noResize");
+    block.lock_shape_aspect = Flag(locks, "noChangeAspect");
     if (shape && shape->Is(P, "sp")) {
       auto* props = shape->First(P, "spPr");
       if (!First(props, A, "prstGeom") && !First(props, A, "custGeom")) {
@@ -2474,6 +3253,39 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
       }
       if (auto rect = ShapePlacement(shape, inherited)) {
         Place(model, content, shape, *rect, parent, block);
+        auto* geometry = First(props, A, "custGeom");
+        if (First(geometry, A, "rect") && block.shape >= 0 && !model.doc->slide_text_rects.contains(block.shape)) {
+          std::shared_ptr<Node> source = geometry->Clone(false);
+          for (auto tag : {"avLst", "gdLst", "rect"})
+            if (auto* part = geometry->First(A, tag)) source->Insert(part->Clone());
+          const double sx = rect->size.width() / block.bounds.width(), sy = rect->size.height() / block.bounds.height();
+          auto resolve = [source, sx, sy](gfx::Size fitted, const SlideAdjustments& adjustment) {
+            gfx::SizeF local(fitted.width() * sx, fitted.height() * sy);
+            auto guides = ReadGuides(source.get(), local, adjustment);
+            if (!guides) return gfx::Insets();
+            auto* box = source->First(A, "rect");
+            auto coord = [&](const char* key, double scale) { return GuideValue(*guides, box->Attr(key)) / (9525. * scale); };
+            double l = coord("l", sx), t = coord("t", sy), r = coord("r", sx), b = coord("b", sy);
+            if (!(l <= r && t <= b && l >= -100000 && t >= -100000 && r <= 100000 && b <= 100000)) return gfx::Insets();
+            return gfx::Insets::TLBR(base::ClampRound(t), base::ClampRound(l),
+                base::ClampRound(fitted.height() - b), base::ClampRound(fitted.width() - r));
+          };
+          const auto original = block.bounds.size();
+          const auto original_insets = resolve(original, {});
+          model.doc->slide_text_rects.emplace(block.shape, [resolve, original, original_insets](gfx::Size fitted, const SlideAdjustments& adj) {
+            return fitted == original && adj.empty() ? original_insets : resolve(fitted, adj);
+          });
+        }
+        auto preset = PresetShape(Attr(First(props, A, "prstGeom"), "prst"));
+        using Kind = SlideGeometry::Kind;
+        if (block.shape >= 0 && (preset == Kind::kFlowDocument || preset == Kind::kTerminator || preset == Kind::kInputOutput)) {
+          model.doc->slide_text_rects.try_emplace(block.shape, [preset](gfx::Size size, const SlideAdjustments&) {
+            const int w = size.width(), h = size.height();
+            if (preset == Kind::kFlowDocument) return gfx::Insets::TLBR(0, 0, base::ClampRound(h * (4278. / 21600)), 0);
+            if (preset == Kind::kInputOutput) return gfx::Insets::VH(0, base::ClampRound(w / 5.));
+            return gfx::Insets::VH(base::ClampRound(h * (3163. / 21600)), base::ClampRound(w * (1018. / 21600)));
+          });
+        }
         binding.slide_transform = rect->transform;
         block.fit_shape_to_text &= block.slide_direction == Block::TextDirection::kHorizontal && block.shape >= 0 && !block.slide_fixed &&
             rect->matrix.IsScaleOrTranslation() && rect->matrix.rc(0, 0) > 0 && rect->matrix.rc(1, 1) > 0;
@@ -2492,9 +3304,16 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
     block.slide_body = content.body_id;
     if (auto it = model.doc->slide_actions.find(model.doc->sections.size() - 1);
         it != model.doc->slide_actions.end() && !it->second.empty() && it->second.back().shape == block.shape) {
-      block.slide_shape_link = 0;
-      if (!it->second.back().tooltip.empty()) block.link_tips[block.slide_shape_link] = it->second.back().tooltip;
-      block.link_targets.push_back(it->second.back().target);
+      const auto& action = it->second.back();
+      if (!action.target.empty()) {
+        block.slide_shape_link = 0;
+        if (!action.tooltip.empty()) block.link_tips[0] = action.tooltip;
+        block.link_targets.push_back(action.target);
+      }
+      if (!action.hover_target.empty()) {
+        block.slide_shape_hover = static_cast<int>(block.link_targets.size());
+        block.link_targets.push_back(action.hover_target);
+      }
     }
     for (const auto& child : node->children) {
       const bool slide_number = child->Is(A, "fld") && base::EqualsCaseInsensitiveASCII(child->Attr("type"), "slidenum");
@@ -2514,7 +3333,10 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
       else run.text = child->Is(A, "br") ? u"\n" : base::UTF8ToUTF16(leaf->Value());
       auto run_language = language;
       TextProperties(props, content.colors, run, run_language);
-      if (auto date = SlideDate(child.get(), run_language.primary, content.field_time)) run.text = std::move(*date);
+      auto date = SlideDate(child.get(), run_language.primary, content.field_time);
+      if (date) run.text = std::move(*date);
+      if (slide_number || date)
+        model.doc->slide_field_values[model.doc->sections.size() - 1].push_back(run.text);
       if (run.shadow && !run.shadow->rotate && block.shape >= 0) {
         gfx::Transform inverse;
         if (model.doc->slide_transforms.at(block.shape).GetInverse(&inverse)) {
@@ -2528,6 +3350,11 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
         const auto tip = Attr(First(props, A, "hlinkClick"), "tooltip");
         if (!tip.empty()) block.link_tips[run.bookmark_link] = base::UTF8ToUTF16(tip);
         block.link_targets.push_back(std::move(target));
+      }
+      if (auto hover = SlideLinkTarget(First(props, A, "hlinkMouseOver"), content.links);
+          !hover.empty() && !hover.starts_with(kExternalLink)) {
+        run.slide_hover_link = static_cast<int>(block.link_targets.size());
+        block.link_targets.push_back(std::move(hover));
       }
       ResolveThemeFonts(inherited.fonts, run_language, run);
       binding.leaves.push_back(leaf);
@@ -2737,6 +3564,16 @@ bool Model::Slides(Node* root) {
     auto* slide = First(First(properties, P, "slideViewPr"), P, "cSldViewPr");
     auto* common = First(slide, P, "cViewPr");
     auto& view = doc->slide_view;
+    auto* normal = First(properties, P, "normalViewPr");
+    auto portion = [&](const char* state, const char* region) -> std::optional<double> {
+      auto mode = Attr(normal, state);
+      if (mode == "minimized") return 0;
+      if (mode == "maximized") return 1;
+      double size = DrawingPercent(Attr(First(normal, P, region), "sz"), -1, 0, 1);
+      return size >= 0 ? std::optional(size) : std::nullopt;
+    };
+    view.side_fraction = portion("vertBarState", "restoredLeft");
+    view.slide_height_fraction = portion("horzBarState", "restoredTop");
     view.fit = Flag(common, "varScale");
     auto* scale = First(common, P, "scale");
     auto ratio = [&](const char* axis) {
@@ -2777,7 +3614,15 @@ bool Model::Slides(Node* root) {
     if (show) {
       doc->show_animations = show->Attr("showAnimation").empty() || Flag(show, "showAnimation");
       doc->use_slide_timings = show->Attr("useTimings").empty() || Flag(show, "useTimings");
-      doc->loop_slides = Flag(show, "loop");
+      if (auto* browse = show->First(P, "browse")) {
+        doc->browse_show = true;
+        doc->browse_scrollbar = browse->Attr("showScrollbar").empty() || Flag(browse, "showScrollbar");
+      } else if (auto* kiosk = show->First(P, "kiosk")) {
+        doc->kiosk_show = true;
+        if (!base::StringToUint(kiosk->Attr("restart"), &doc->kiosk_restart_ms))
+          doc->kiosk_restart_ms = 300000;
+      }
+      doc->loop_slides = doc->kiosk_show || Flag(show, "loop");
     }
   }
   auto* list = root->First(P, "sldIdLst");
@@ -2800,6 +3645,7 @@ bool Model::Slides(Node* root) {
   int first_slide;
   if (!base::StringToInt(root->Attr("firstSlideNum"), &first_slide) || first_slide < 0 || first_slide > 9999)
     first_slide = 1;
+  size_t notes_paragraphs = 0;
   std::map<std::string, SlideLayout> layouts;
   const auto slides = list->All(P, "sldId");
   if (auto* shows = root->First(P, "custShowLst")) {
@@ -2908,6 +3754,8 @@ bool Model::Slides(Node* root) {
       auto* hf = layout->First(P, "hf");
       if (!hf) hf = First(master, P, "hf");
       style.date_placeholder_enabled = Attr(hf, "dt").empty() || Flag(hf, "dt");
+      style.footer_placeholder_enabled = Attr(hf, "ftr").empty() || Flag(hf, "ftr");
+      style.number_placeholder_enabled = Attr(hf, "sldNum").empty() || Flag(hf, "sldNum");
       style.background = First(First(layout, P, "cSld"), P, "bg");
       if (!style.background) {
         style.background = First(First(master, P, "cSld"), P, "bg");
@@ -2934,25 +3782,74 @@ bool Model::Slides(Node* root) {
     if (const auto* rel = Related(content.links, "notesSlide")) {
       auto* notes = package->Part(rel->target);
       auto* shapes = First(First(notes, P, "cSld"), P, "spTree");
-      std::u16string text;
-      bool first = true;
+      std::vector<Block> paragraphs;
+      bool has_text = false;
+      SlideLayout notes_style;
+      SlideContent notes_content;
+      notes_content.colors = content.colors;
+      notes_style.fonts = style.fonts;
+      if (package->ReadLinks(rel->target, notes_content.links)) {
+        if (auto* master_rel = Related(notes_content.links, "notesMaster")) {
+          auto* master = package->Part(master_rel->target);
+          notes_style.defaults = First(master, P, "notesStyle");
+          notes_content.colors.mapping = First(master, P, "clrMap");
+          if (package->ReadLinks(master_rel->target, notes_style.master_links)) {
+            if (auto* theme_rel = Related(notes_style.master_links, "theme")) {
+              auto* theme = First(package->Part(theme_rel->target), A, "themeElements");
+              notes_style.fonts = First(theme, A, "fontScheme");
+              notes_content.colors.scheme = First(theme, A, "clrScheme");
+            }
+          }
+          Rects unused;
+          Placeholders(master, true, {}, unused, notes_style.master_placeholders);
+        }
+      }
+      notes_style.default_links = &notes_style.master_links;
+      if (auto* map = First(First(notes, P, "clrMapOvr"), A, "overrideClrMapping"))
+        notes_content.colors.mapping = map;
       if (shapes) for (auto* shape : shapes->All(P, "sp")) {
         if (Attr(Placeholder(shape), "type") != "body") continue;
         auto* body = shape->First(P, "txBody");
         if (!body) continue;
+        const size_t notes_body = paragraphs.size();
         for (auto* paragraph : body->All(A, "p")) {
-          if (!first) text += u'\n';
-          first = false;
-          for (const auto& run : paragraph->children) {
-            if (run->Is(A, "br")) text += u'\n';
-            else if (run->Is(A, "r") || run->Is(A, "fld"))
-              text += base::UTF8ToUTF16(Value(run->First(A, "t")));
+          if (notes_paragraphs++ >= kMaxDocumentBlocks) return false;
+          auto& note = paragraphs.emplace_back();
+          note.slide_body = notes_body;
+          TextLanguage language;
+          SlideParagraphStyle(notes_style, notes_content, paragraph, shape, note, language);
+          size_t length = 1;
+          ResolveThemeFonts(notes_style.fonts, language, note.list_marker);
+          for (const auto& child : paragraph->children) {
+            if (!child->Is(A, "br") && !child->Is(A, "r") && !child->Is(A, "fld")) continue;
+            if (run_count_ >= 400000) return false;
+            ++run_count_;
+            Run run = note.mark;
+            auto run_language = language;
+            TextProperties(child->First(A, "rPr"), notes_content.colors, run, run_language);
+            ResolveThemeFonts(notes_style.fonts, run_language, run);
+            run.text = child->Is(A, "br") ? u"\n" : base::UTF8ToUTF16(Value(child->First(A, "t")));
+            has_text |= run.text.find_first_not_of(u" \t\r\n") != run.text.npos;
+            length += run.text.size();
+            note.runs.push_back(std::move(run));
           }
+          ResolveThemeFonts(notes_style.fonts, language, note.mark);
+          if (!AccountText(length)) return false;
         }
       }
-      if (!AccountText(text.size())) return false;
-      if (text.find_first_not_of(u" \t\r\n") != text.npos)
-        doc->speaker_notes.emplace(section, std::move(text));
+      if (has_text) {
+        OfficeDocument::NumberSlideParagraphs(paragraphs);
+        for (auto& note : paragraphs) {
+          if (note.list_marker.text.empty()) continue;
+          if (!AccountText(note.list_marker.text.size() + 1)) return false;
+          auto marker = std::move(note.list_marker);
+          marker.text += u" ";
+          if (note.slide_bullet_color) marker.rgb = note.slide_bullet_color;
+          if (note.slide_bullet_pixels) marker.size = note.slide_bullet_pixels;
+          note.runs.insert(note.runs.begin(), std::move(marker));
+        }
+        doc->speaker_notes.emplace(section, std::make_shared<const std::vector<Block>>(std::move(paragraphs)));
+      }
     }
     const auto& background_links = background ? content.links :
                                    style.background_from_master ? style.master_links : style.layout_links;
@@ -2978,6 +3875,7 @@ bool Model::Slides(Node* root) {
     }
     if (!Paragraphs(*this, tree, path, style, content)) return false;
     for (const auto& [id, target] : content.site_geometry) {
+      if (Flag(ShapeLocks(target.shape), "noResize")) continue;
       if (!First(First(target.shape->First(P, "txBody"), A, "bodyPr"), A, "spAutoFit")) continue;
       const auto& matrix = doc->slide_transforms.at(id);
       auto shift = [&](float x, float y) {
@@ -3020,20 +3918,23 @@ bool Model::Slides(Node* root) {
         if (transition) break;
       }
     }
+    if (auto* action = First(transition, P, "sndAc")) {
+      if (First(action, P, "endSnd")) doc->slide_sounds.emplace(section, OfficeDocument::SlideSound{});
+      else if (auto* start = First(action, P, "stSnd")) {
+        if (auto* sound = First(start, P, "snd")) {
+          auto link = content.links.find(sound->Attr("embed", Ns::kOfficeRel));
+          if (link != content.links.end() && link->second.Is("audio") && !link->second.target.empty())
+            doc->slide_sounds.emplace(section, OfficeDocument::SlideSound{link->second.target, Flag(start, "loop")});
+        }
+      }
+    }
     unsigned advance;
     if (!Attr(transition, "advClick").empty() && !Flag(transition, "advClick"))
       doc->slides_without_click_advance.insert(section);
     if (base::StringToUint(Attr(transition, "advTm"), &advance))
       doc->slide_advance_ms.emplace(section, advance);
-    auto* visual = First(transition, P, "fade");
-    if (!visual) visual = First(transition, P, "push");
-    if (!visual) visual = First(transition, P, "wipe");
-    if (!visual) visual = First(transition, P, "split");
-    if (!visual) {
-      auto* cut = First(transition, P, "cut");
-      if (cut && Flag(cut, "thruBlk")) visual = cut;
-    }
-    if (visual) {
+    auto* visual = SupportedSlideTransition(transition);
+    if (visual && (!visual->Is(P, "cut") || Flag(visual, "thruBlk"))) {
       auto speed = transition->Attr("spd");
       int duration = speed == "slow" ? 1000 : speed == "med" ? 750 : 500;
       for (const auto& attr : transition->attrs) {
@@ -3044,6 +3945,7 @@ bool Model::Slides(Node* root) {
       if (duration) {
         auto& effect = doc->slide_transitions[section];
         effect.duration_ms = duration;
+        if (visual->Is(P, "dissolve")) effect.kind = OfficeDocument::SlideTransition::kDissolve;
         if (visual->Is(P, "cut")) effect.kind = OfficeDocument::SlideTransition::kCut;
         effect.through_black = visual->Is(P, "fade") && Flag(visual, "thruBlk");
         if (visual->Is(P, "split")) {
@@ -3051,12 +3953,30 @@ bool Model::Slides(Node* root) {
           effect.split_vertical = visual->Attr("orient") == "vert";
           effect.split_out = visual->Attr("dir") != "in";
         }
+        if (visual->Is(P, "blinds") || visual->Is(P, "checker")) {
+          effect.kind = visual->Is(P, "checker") ? OfficeDocument::SlideTransition::kChecker : OfficeDocument::SlideTransition::kBlinds;
+          effect.bands_vertical = visual->Attr("dir") == "vert";
+        }
+        if (visual->Is(P, "wheel")) {
+          effect.kind = OfficeDocument::SlideTransition::kWheel;
+          unsigned spokes;
+          if (base::StringToUint(visual->Attr("spokes"), &spokes)) {
+            constexpr unsigned supported[] = {1, 2, 3, 4, 8};
+            effect.spokes = *std::ranges::min_element(supported, {}, [spokes](unsigned n) {
+              return n > spokes ? n - spokes : spokes - n;
+            });
+          }
+        }
         if (visual->Is(P, "push")) effect.kind = OfficeDocument::SlideTransition::kPush;
+        if (visual->Is(P, "cover")) effect.kind = OfficeDocument::SlideTransition::kCover;
+        if (visual->Is(P, "pull")) effect.kind = OfficeDocument::SlideTransition::kPull;
         if (visual->Is(P, "wipe")) effect.kind = OfficeDocument::SlideTransition::kWipe;
         const auto dir = visual->Attr("dir");
         if (dir == "r") effect.direction = {1, 0};
         else if (dir == "u") effect.direction = {0, -1};
         else if (dir == "d") effect.direction = {0, 1};
+        else if (dir == "lu" || dir == "ru" || dir == "ld" || dir == "rd")
+          effect.direction = {dir.front() == 'l' ? -1 : 1, dir.back() == 'u' ? -1 : 1};
       }
     }
     if (auto* timing = part->First(P, "timing")) {
@@ -3066,7 +3986,11 @@ bool Model::Slides(Node* root) {
       if (!build.animations.empty()) doc->slide_builds.emplace(section, std::move(build));
     }
   }
-  doc->NumberSlideParagraphs();
+  if (root->First(P, "embeddedFontLst") && !saving) {
+    auto fonts = WordFonts::Read(*package, package->main);
+    if (fonts) for (auto& paragraph : doc->blocks) paragraph.embedded_fonts = fonts;
+  }
+  doc->NumberSlideParagraphs(doc->blocks);
   return true;
 }
 
@@ -3102,38 +4026,58 @@ bool Model::WriteSlideConnections(const std::map<int, gfx::Vector2d>& offsets) {
     auto* off = First(transform, A, "off");
     auto* ext = First(transform, A, "ext");
     if (!off || !ext) return false;
-    if (!SetSlideCoordinate(off, "x", std::min(first.x(), last.x())) ||
-        !SetSlideCoordinate(off, "y", std::min(first.y(), last.y())) ||
-        !SetSlideCoordinate(ext, "cx", std::abs(last.x() - first.x())) ||
-        !SetSlideCoordinate(ext, "cy", std::abs(last.y() - first.y()))) return false;
-    transform->SetAttr("rot", "0");
-    transform->SetAttr("flipH", first.x() > last.x() ? "1" : "0");
-    transform->SetAttr("flipV", first.y() > last.y() ? "1" : "0");
+    // Map the endpoints back into the connector's locked local orientation.
+    const gfx::PointF center((first.x() + last.x()) * .5f, (first.y() + last.y()) * .5f);
+    auto* connector = binding->second.properties.container->parent.get();
+    auto* locks = First(First(First(connector, P, "nvCxnSpPr"), P, "cNvCxnSpPr"), A, "cxnSpLocks");
+    const bool locked_rotation = Flag(locks, "noRot");
+    int angle = 0;
+    if (locked_rotation) base::StringToInt(transform->Attr("rot"), &angle);
+    gfx::Transform unrotate;
+    unrotate.Rotate(-angle / 60000.);
+    const auto diagonal = unrotate.MapVector(gfx::Vector3dF(last.x() - first.x(), last.y() - first.y(), 0));
+    const double width = std::abs(diagonal.x()), height = std::abs(diagonal.y());
+    if (!SetSlideCoordinate(off, "x", center.x() - width / 2) ||
+        !SetSlideCoordinate(off, "y", center.y() - height / 2) ||
+        !SetSlideCoordinate(ext, "cx", width) || !SetSlideCoordinate(ext, "cy", height)) return false;
+    if (!locked_rotation) transform->SetAttr("rot", "0");
+    transform->SetAttr("flipH", diagonal.x() < 0 ? "1" : "0");
+    transform->SetAttr("flipV", diagonal.y() < 0 ? "1" : "0");
     modified.insert(binding->second.properties.part);
   }
   return true;
 }
 
-bool Model::WriteConnectorBend(int shape, int adjustment) {
+bool Model::WriteConnectorBend(int shape, const SlideAdjustments& adjustment) {
   auto it = bend_bindings.find(shape);
   if (it == bend_bindings.end()) return false;
   auto* preset = it->second.container.get();
-  auto* guides = preset->First(A, "avLst");
-  if (!guides) guides = preset->Add("avLst");
-  std::string name = "adj1";
+  std::set<std::string> allowed;
   if (preset->Is(A, "custGeom")) {
-    auto* handle = First(First(preset, A, "ahLst"), A, "ahXY");
-    name = Attr(handle, "gdRefX");
-    if (name.empty()) name = Attr(handle, "gdRefY");
+    auto* handles = preset->First(A, "ahLst");
+    if (!handles) return false;
+    for (const auto& handle : handles->children) {
+      if (!handle->Is(A, "ahXY") && !handle->Is(A, "ahPolar")) continue;
+      for (auto ref : {"gdRefX", "gdRefY", "gdRefR", "gdRefAng"}) {
+        auto name = handle->Attr(ref);
+        if (!name.empty()) allowed.insert(name);
+      }
+    }
+  } else allowed.insert("adj1");
+  auto* guides = preset->First(A, "avLst");
+  if (!guides && !preset->Is(A, "custGeom")) guides = preset->Add("avLst");
+  if (!guides) return false;
+  std::map<std::string, Node*> definitions;
+  for (auto* guide : guides->All(A, "gd")) definitions.emplace(guide->Attr("name"), guide);
+  for (const auto& [name, value] : adjustment) {
+    if (!allowed.contains(name) || (preset->Is(A, "custGeom") && !definitions.contains(name))) return false;
+    auto*& guide = definitions[name];
+    if (!guide) {
+      guide = guides->Add("gd");
+      guide->SetAttr("name", name);
+    }
+    guide->SetAttr("fmla", "val " + base::NumberToString(value));
   }
-  Node* bend = nullptr;
-  for (auto* guide : guides->All(A, "gd")) if (guide->Attr("name") == name) bend = guide;
-  if (!bend) {
-    if (preset->Is(A, "custGeom")) return false;
-    bend = guides->Add("gd");
-    bend->SetAttr("name", "adj1");
-  }
-  bend->SetAttr("fmla", "val " + base::NumberToString(adjustment));
   modified.insert(it->second.part);
   return true;
 }
@@ -3143,6 +4087,7 @@ bool Model::WriteShapeFill(int shape, uint32_t rgb) {
   if (found == fill_bindings.end() || rgb > 0xffffff) return false;
   auto* props = found->second.container.get();
   auto* geometry = props->First(A, "prstGeom");
+  if (!geometry) geometry = props->First(A, "custGeom");
   if (!geometry) return false;
   for (auto name : {"noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"})
     if (auto* prior = props->First(A, name)) props->Take(prior);
@@ -3160,6 +4105,9 @@ bool Model::WriteShapeFill(int shape, uint32_t rgb) {
 bool Model::ResizeSlideShape(Binding& binding, const Block& block, gfx::Size size) {
   if (!block.fit_shape_to_text || size.IsEmpty() || size.width() > 100000 || size.height() > 100000 ||
       !binding.slide_transform || block.bounds.IsEmpty()) return false;
+  if (block.lock_shape_aspect &&
+      std::abs(int64_t(size.width()) * block.bounds.height() - int64_t(size.height()) * block.bounds.width()) >
+          (int64_t(block.bounds.width()) + block.bounds.height()) / 2) return false;
   auto* body = binding.container->parent.get();
   Node* props = First(body->parent.get(), P, "spPr");
   if (!props) return false;
@@ -3233,6 +4181,7 @@ void WriteSlideTextStyle(Node* owner, const Run& run, const Run& original) {
     // An explicit transparent highlight also clears a highlight inherited from the layout.
     if (!run.highlight) color->Add("alpha")->SetAttr("val", "0");
   }
+  if (run.kumimoji != original.kumimoji) properties()->SetAttr("kumimoji", run.kumimoji ? "1" : "0");
   if (run.bold != original.bold) properties()->SetAttr("b", run.bold ? "1" : "0");
   if (run.italic != original.italic) properties()->SetAttr("i", run.italic ? "1" : "0");
   if (run.underline != original.underline || run.slide_underline != original.slide_underline) {

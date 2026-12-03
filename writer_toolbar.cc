@@ -6,6 +6,7 @@
 
 #include "base/functional/bind.h"
 #include "base/i18n/number_formatting.h"
+#include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "components/vector_icons/vector_icons.h"
 #include "crOffice/grit/croffice_strings.h"
@@ -112,19 +113,33 @@ class ParagraphMenu : public views::MenuButton, public ui::SimpleMenuModel::Dele
     }
   }
   ~ParagraphMenu() override = default;
-  void SetStyles(const std::map<std::string, std::string>& names) {
+  void SetStyles(const std::map<std::string, std::string>& names, const std::vector<std::string>& gallery, const std::vector<std::string>& others) {
     if (runner_ && runner_->IsRunning()) runner_->Cancel();
     displayed_style_.reset();
     choices_.clear();
-    for (const auto& [id, name] : names)
-      choices_.emplace_back(id, base::UTF8ToUTF16(name));
-    std::ranges::stable_sort(choices_, {}, &decltype(choices_)::value_type::second);
+    names_.clear();
+    for (const auto& [id, name] : names) {
+      auto label = base::UTF8ToUTF16(name);
+      if (id == "Normal" && base::EqualsCaseInsensitiveASCII(name, "normal"))
+        label = GetStringUTF16(IDS_CROFFICE_STYLE_NORMAL);
+      else if (id == "Title" && base::EqualsCaseInsensitiveASCII(name, "title"))
+        label = GetStringUTF16(IDS_CROFFICE_STYLE_TITLE);
+      else if (id == "Subtitle" && base::EqualsCaseInsensitiveASCII(name, "subtitle"))
+        label = GetStringUTF16(IDS_CROFFICE_STYLE_SUBTITLE);
+      else if (id.size() == 8 && id.starts_with("Heading") && id.back() >= '1' && id.back() <= '9' &&
+               base::EqualsCaseInsensitiveASCII(name, std::string("heading ") + id.back()))
+        label = l10n_util::GetStringFUTF16(IDS_CROFFICE_STYLE_HEADING, base::FormatNumber(id.back() - '0'));
+      names_.emplace(id, std::move(label));
+    }
+    gallery_size_ = gallery.size();
+    for (const auto* group : {&gallery, &others})
+      for (const auto& id : *group) choices_.emplace_back(id, names_.at(id));
   }
   void ShowStyle(std::string_view id) {
     if (displayed_style_ && *displayed_style_ == id) return;
     displayed_style_.emplace(id);
-    auto it = std::ranges::find(choices_, id, &decltype(choices_)::value_type::first);
-    SetText(it == choices_.end() ? GetStringUTF16(IDS_CROFFICE_PARAGRAPH_STYLE) : it->second);
+    auto it = names_.find(std::string(id));
+    SetText(it == names_.end() ? GetStringUTF16(IDS_CROFFICE_PARAGRAPH_STYLE) : it->second);
   }
   bool HasChoices() const { return !choices_.empty(); }
  private:
@@ -132,7 +147,10 @@ class ParagraphMenu : public views::MenuButton, public ui::SimpleMenuModel::Dele
     if (runner_ && runner_->IsRunning()) return;
     runner_.reset();
     menu_.Clear();
-    for (const auto& [id, name] : choices_) menu_.AddItem(menu_.GetItemCount() + 1, name);
+    for (size_t i = 0; i < choices_.size(); ++i) {
+      if (i && i == gallery_size_) menu_.AddSeparator(ui::NORMAL_SEPARATOR);
+      menu_.AddItem(i + 1, choices_[i].second);
+    }
     runner_ = std::make_unique<views::MenuRunner>(&menu_, views::MenuRunner::COMBOBOX);
     runner_->RunMenuAt(GetWidget(), button_controller(), GetBoundsInScreen(),
                        views::MenuAnchorPosition::kTopLeft, ui::GetMenuSourceTypeForEvent(event));
@@ -140,6 +158,8 @@ class ParagraphMenu : public views::MenuButton, public ui::SimpleMenuModel::Dele
   void ExecuteCommand(int id, int) override {
     if (id > 0 && static_cast<size_t>(id) <= choices_.size()) choose_.Run(choices_[id - 1].first);
   }
+  size_t gallery_size_ = 0;
+  std::map<std::string, std::u16string> names_;
   std::optional<std::string> displayed_style_;
   std::vector<std::pair<std::string, std::u16string>> choices_;
   base::RepeatingCallback<void(std::string)> choose_;
@@ -224,7 +244,7 @@ class Toolbar : public WriterToolbar {
     add(IDS_CROFFICE_INCREASE_SPACING);
     add(IDS_CROFFICE_DECREASE_SPACING);
   }
-  void SetStyles(const std::map<std::string, std::string>& names) override { style_->SetStyles(names); }
+  void SetStyles(const std::map<std::string, std::string>& names, const std::vector<std::string>& gallery, const std::vector<std::string>& others) override { style_->SetStyles(names, gallery, others); }
   void ApplyColor() { apply_.Run({.rgb = last_color_}); }
   void ChooseColor(std::optional<uint32_t> value) {
     if (!value) return;

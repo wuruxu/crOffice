@@ -4,6 +4,7 @@
 #include <string>
 
 #include "base/callback_list.h"
+#include "base/files/file_path.h"
 #include "libcr/theme_mode.h"
 #include "ui/base/models/image_model.h"
 
@@ -12,6 +13,8 @@ namespace views { class Widget; }
 namespace croffice {
 
 ui::ImageModel OfficeAppIcon(int size);
+std::string OfficeCodexThread(const base::FilePath& path);
+void SetOfficeCodexThread(const base::FilePath& path, const std::string& thread);
 std::string OfficeLanguage();
 void SetOfficeLanguage(std::string language);
 inline constexpr int kDefaultSlidePaneWidth = 174;

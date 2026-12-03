@@ -6,10 +6,22 @@
 #include <limits>
 
 #include "base/i18n/case_conversion.h"
+#include "base/i18n/string_compare.h"
+#include "third_party/icu/source/i18n/unicode/coll.h"
 #include "base/strings/string_number_conversions.h"
+#include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 
 namespace croffice {
+
+bool WorksheetStyles::PivotTable::ReferencedBy(const CellRange& area) const {
+  if (result.first.row <= area.last.row && result.last.row >= area.first.row &&
+      result.first.column <= area.last.column && result.last.column >= area.first.column) return true;
+  return std::ranges::any_of(page_fields, [&](const auto& page) {
+    const auto button = page.button.range.first;
+    return area.Contains(button) || area.Contains({button.row, button.column - 1});
+  });
+}
 
 bool WorksheetStyles::InPivot(CellAddress address) const {
   return std::ranges::any_of(pivots, [&](const auto& table) { return table.result.Contains(address) ||
@@ -36,12 +48,72 @@ std::optional<SheetOperand> CacheItem(Node* item, bool date1904) {
   return {};
 }
 
-struct DateGroup {
+struct CalculatedField {
+  std::vector<SheetCommand::Argument> formula;
+  std::set<size_t> inputs;
+};
+
+std::optional<CalculatedField> ParseCalculatedField(std::string_view code, const std::vector<Node*>& fields,
+                                                    size_t width, const OfficeDocument& doc, size_t sheet) {
+  if (code.starts_with('=')) code.remove_prefix(1);
+  std::map<std::u16string, size_t> names;
+  for (size_t i = 0; i < width; ++i)
+    names.emplace(base::i18n::FoldCase(base::UTF8ToUTF16(fields[i]->Attr("name"))), i);
+  std::string expression;
+  CalculatedField result;
+  while (!(code = base::TrimWhitespaceASCII(code, base::TRIM_LEADING)).empty()) {
+    if (std::string_view("+-*/()%").contains(code.front())) {
+      expression += code.front();
+      code.remove_prefix(1);
+      continue;
+    }
+    std::string token;
+    if (code.starts_with('\'')) {
+      code.remove_prefix(1);
+      for (;;) {
+        auto end = code.find('\'');
+        if (end == code.npos) return {};
+        token.append(code.substr(0, end));
+        code.remove_prefix(end + 1);
+        if (!code.starts_with('\'')) break;
+        token += '\'';
+        code.remove_prefix(1);
+      }
+    } else {
+      auto end = code.find_first_of("+-*/()% \t\r\n");
+      token = code.substr(0, end);
+      code.remove_prefix(token.size());
+    }
+    if (auto it = names.find(base::i18n::FoldCase(base::UTF8ToUTF16(token))); it != names.end()) {
+      expression += CellAddress{1, static_cast<int>(it->second)}.Name();
+      result.inputs.insert(it->second);
+    } else if (ParseSheetNumber(token)) expression += token;
+    else return {};
+    expression += ' ';
+  }
+  auto parsed = ParseCellArithmetic(expression, doc, sheet);
+  if (!parsed) return {};
+  for (const auto& arg : parsed->arguments)
+    if (!std::holds_alternative<double>(arg) && !std::holds_alternative<SheetCommand::Operator>(arg) &&
+        !std::holds_alternative<SheetCommand::RangeArgument>(arg)) return {};
+  result.formula = std::move(parsed->arguments);
+  return result;
+}
+
+double BinCoordinate(double delta, double interval) {
+  const double position = delta / interval;
+  const double nearest = std::round(position);
+  const double tolerance = 8 * std::numeric_limits<double>::epsilon() * std::max(1., std::abs(position));
+  return std::abs(nearest - position) <= tolerance ? nearest : position;
+}
+
+struct RangeGroup {
   size_t source;
-  enum class Unit { kMonth, kQuarter, kYear } unit;
+  enum class Unit { kMonth, kQuarter, kYear, kDays, kCalendarDay, kRange } unit;
   double start, end;
   int first_year;
   std::vector<SheetOperand> labels;
+  double interval = 1;
 };
 
 bool AppendCacheItem(Node* members, const SheetOperand& value, bool date1904) {
@@ -138,15 +210,122 @@ struct RowHierarchy {
   }
 };
 
+// The same city or store can occur under different parents. Intern each path
+// using its parent and cache member, retaining the report's sibling order.
+struct ThreeLevelRows {
+  struct Member {
+    int level, parent, value;
+    std::vector<int> children;
+    bool header = false, subtotal = false, subtotal_first = false, observed = false, original = false;
+  };
+  std::array<int, 3> fields;
+  std::array<std::set<int>, 3> hidden, collapsed;
+  std::array<std::string, 2> subtotal_types;
+  std::set<int> subtotal_item_fields;
+  std::array<bool, 2> default_subtotals;
+  std::map<std::pair<int, int>, int> keys;
+  std::vector<Member> members;
+  std::vector<int> roots;
+  int Key(int parent, int value, int level) {
+    auto [it, added] = keys.try_emplace({parent, value}, members.size());
+    if (added) {
+      members.push_back({level, parent, value});
+      (parent < 0 ? roots : members[parent].children).push_back(it->second);
+    }
+    return it->second;
+  }
+  static int Subtotal(int key) { return -2 - key; }
+  static int MemberKey(int row) { return row < -1 ? -2 - row : row; }
+};
+
 struct Axis {
+  std::optional<ThreeLevelRows> three_levels;
   std::optional<RowHierarchy> hierarchy;
   int field = -1, value_slot = -1;
   std::set<int> excluded, observed;
+  bool filtered = false;
   // One shared-item index per displayed row or column. -1 denotes the grand total.
   std::vector<int> displayed;
   // One dataField index per track when the axis includes the Values field (-2).
   std::vector<size_t> measures;
 };
+
+// ST_ItemType and ST_DataConsolidateFunction use different names for these subtotals.
+std::string_view SubtotalItemType(std::string_view aggregation) {
+  if (aggregation == "average") return "avg";
+  if (aggregation == "count") return "countA";
+  if (aggregation == "countNums") return "count";
+  if (aggregation == "varp") return "varP";
+  if (aggregation == "stdDevp") return "stdDevP";
+  return aggregation;
+}
+
+bool ReadThreeLevelRows(Node* order, const std::vector<Node*>& entries,
+                        const std::vector<Node*>& fields, std::string_view aggregation, Axis& rows) {
+  if (!order) return false;
+  auto& tree = rows.three_levels.emplace();
+  std::array<std::vector<Node*>, 3> items;
+  std::set<int> dimensions;
+  for (size_t level = 0; level < entries.size(); ++level) {
+    const int field = Index(entries[level], "x");
+    if (field < 0 || size_t(field) >= fields.size() || !dimensions.insert(field).second) return false;
+    tree.fields[level] = field;
+    auto* list = fields[field]->First(S, "items");
+    if (!list) return false;
+    items[level] = list->All(S, "item");
+    if (level < 2) {
+      auto option = fields[field]->Attr("defaultSubtotal");
+      tree.default_subtotals[level] = option != "false" && option != "0";
+    }
+    for (auto* item : items[level]) {
+      const int value = Index(item, "x");
+      if (item->Attr("h") == "true" || item->Attr("h") == "1") tree.hidden[level].insert(value);
+      if (item->Attr("sd") == "false" || item->Attr("sd") == "0") tree.collapsed[level].insert(value);
+    }
+  }
+  rows.field = tree.fields.front();
+  std::vector<int> path;
+  for (auto* line : order->All(S, "i")) {
+    const int repeat = Index(line, "r", 0);
+    if (repeat < 0 || size_t(repeat) > path.size()) return false;
+    path.resize(repeat);
+    for (auto* x : line->All(S, "x")) path.push_back(Index(x, "v", 0));
+    const auto type = line->Attr("t");
+    if (type == "grand") { rows.displayed.push_back(-1); continue; }
+    const bool subtotal = type == SubtotalItemType(aggregation) || type == "default";
+    if ((!type.empty() && type != "data" && !subtotal) || path.empty() || path.size() > 3) return false;
+    int key = -1;
+    for (size_t level = 0; level < path.size(); ++level) {
+      // Office uses 1048832 when the field has no item at this position.
+      if (path[level] == 1048832) {
+        if (!std::ranges::all_of(base::span(path).subspan(level), [](int item) { return item == 1048832; })) return false;
+        break;
+      }
+      if (size_t(path[level]) >= items[level].size()) return false;
+      auto* item = items[level][path[level]];
+      const int member = Index(item, "x");
+      if (member < 0) {
+        if (!subtotal || level + 1 != path.size()) return false;
+        tree.subtotal_item_fields.insert(tree.fields[level]);
+        break;
+      }
+      key = tree.Key(key, member, level);
+      tree.members[key].original = true;
+    }
+    if (key < 0) return false;
+    auto& member = tree.members[key];
+    if (subtotal) {
+      if (member.level >= 2 || member.subtotal) return false;
+      auto& kind = tree.subtotal_types[member.level];
+      if (!kind.empty() && kind != type) return false;
+      kind = type;
+      member.subtotal = true;
+      member.subtotal_first = member.children.empty();
+    } else member.header = true;
+    rows.displayed.push_back(subtotal ? tree.Subtotal(key) : key);
+  }
+  return !rows.displayed.empty();
+}
 
 bool ReadAxis(Node* table, std::string_view fields_name, std::string_view items_name,
               const std::vector<Node*>& fields, size_t measure_count, std::string_view aggregation, Axis& axis) {
@@ -156,6 +335,8 @@ bool ReadAxis(Node* table, std::string_view fields_name, std::string_view items_
     return true;
   }
   auto entries = declaration->All(S, "field");
+  if (fields_name == "rowFields" && entries.size() == 3 && measure_count == 1)
+    return ReadThreeLevelRows(table->First(S, items_name), entries, fields, aggregation, axis);
   if (entries.empty() || entries.size() > 2) return false;
   if (fields_name == "rowFields" && measure_count == 1 && entries.size() == 2 &&
       Index(entries[0], "x") >= 0 && Index(entries[1], "x") >= 0) {
@@ -192,9 +373,7 @@ bool ReadAxis(Node* table, std::string_view fields_name, std::string_view items_
         axis.displayed.push_back(-1);
         continue;
       }
-      // ST_ItemType uses an uppercase P for the population functions.
-      const bool subtotal = type == "default" || (!type.empty() && type == aggregation) ||
-          (type == "varP" && aggregation == "varp") || (type == "stdDevP" && aggregation == "stdDevp");
+      const bool subtotal = type == "default" || (!type.empty() && type == SubtotalItemType(aggregation));
       if ((!type.empty() && type != "data" && !subtotal) || path.empty() ||
           path.size() > 2 || size_t(path[0]) >= parents.size()) return false;
       int parent = Index(parents[path[0]], "x");
@@ -349,6 +528,76 @@ bool UpdateRowHierarchy(Node* table, const std::vector<Node*>& fields, Axis& row
   return true;
 }
 
+bool UpdateThreeLevelRows(Node* table, const std::vector<Node*>& fields, Axis& rows, bool reindex) {
+  auto& tree = *rows.three_levels;
+  std::array<bool, 3> show_all;
+  struct Layout { bool header, subtotal, subtotal_first; };
+  std::array<std::optional<Layout>, 2> layouts;
+  for (int level = 0; level < 3; ++level) {
+    const auto option = fields[tree.fields[level]]->Attr("showAll");
+    show_all[level] = option == "true" || option == "1";
+  }
+  for (const auto& member : tree.members) {
+    if (member.level < 2 && (member.header || member.subtotal) && !member.children.empty() &&
+        !tree.collapsed[member.level].contains(member.value) && !layouts[member.level])
+      layouts[member.level] = Layout{member.header, member.subtotal, member.subtotal_first};
+  }
+  std::vector<int> next;
+  auto emit = [&](auto& self, int key) -> void {
+    auto& member = tree.members[key];
+    const int level = member.level;
+    if (tree.hidden[level].contains(member.value) || (!member.observed && !show_all[level])) return;
+    if (level == 2) { next.push_back(key); return; }
+    const bool collapsed = tree.collapsed[level].contains(member.value);
+    if (!member.original && member.observed && !member.children.empty()) {
+      // Tabular layouts may deliberately have neither a header nor a subtotal.
+      if (const auto& layout = layouts[level]) {
+        member.header = layout->header;
+        member.subtotal = layout->subtotal;
+        member.subtotal_first = layout->subtotal_first;
+      }
+    }
+    if (member.header || (collapsed && !member.subtotal)) next.push_back(key);
+    if (member.subtotal && member.subtotal_first) next.push_back(tree.Subtotal(key));
+    if (!collapsed) for (int child : member.children) self(self, child);
+    if (member.subtotal && !member.subtotal_first) next.push_back(tree.Subtotal(key));
+  };
+  for (int root : tree.roots) emit(emit, root);
+  if (std::ranges::contains(rows.displayed, -1)) next.push_back(-1);
+  if (next == rows.displayed && !reindex) return true;
+  if (next.empty() || next.size() > kMaxDocumentBlocks) return false;
+  std::array<std::map<int, int>, 3> positions;
+  for (int level = 0; level < 3; ++level) {
+    auto items = fields[tree.fields[level]]->First(S, "items")->All(S, "item");
+    for (size_t i = 0; i < items.size(); ++i) positions[level].emplace(Index(items[i], "x"), i);
+  }
+  auto* order = table->First(S, "rowItems");
+  for (auto* line : order->All(S, "i")) order->Take(line);
+  std::vector<int> previous;
+  for (int row : next) {
+    auto* line = order->Add("i");
+    if (row == -1) { line->SetAttr("t", "grand"); line->Add("x"); previous.clear(); continue; }
+    const int key = tree.MemberKey(row);
+    if (row < -1) line->SetAttr("t", tree.subtotal_types[tree.members[key].level]);
+    std::vector<int> path;
+    for (int k = key; k >= 0; k = tree.members[k].parent) {
+      const auto& m = tree.members[k];
+      auto it = positions[m.level].find(m.value);
+      if (it == positions[m.level].end()) return false;
+      path.push_back(it->second);
+    }
+    std::ranges::reverse(path);
+    size_t repeat = 0;
+    while (repeat + 1 < path.size() && repeat < previous.size() && previous[repeat] == path[repeat]) ++repeat;
+    if (repeat) line->SetAttr("r", base::NumberToString(repeat));
+    for (size_t i = repeat; i < path.size(); ++i) line->Add("x")->SetAttr("v", base::NumberToString(path[i]));
+    previous = std::move(path);
+  }
+  order->SetAttr("count", base::NumberToString(next.size()));
+  rows.displayed = std::move(next);
+  return true;
+}
+
 // Item indices in a report field and indices in the cache are separate namespaces.
 bool UpdateAxis(Node* table, Node* field, std::string_view name, Axis& axis) {
   auto* members = field->First(S, "items");
@@ -364,7 +613,7 @@ bool UpdateAxis(Node* table, Node* field, std::string_view name, Axis& axis) {
   std::vector<int> keys;
   std::set<int> present;
   for (int key : axis.displayed)
-    if (key >= 0 && (axis.observed.contains(key) || show_all) && present.insert(key).second) keys.push_back(key);
+    if (key >= 0 && (axis.observed.contains(key) || (show_all && !axis.filtered)) && present.insert(key).second) keys.push_back(key);
   for (int key : axis.observed) if (present.insert(key).second) keys.push_back(key);
   if (std::ranges::contains(axis.displayed, -1)) keys.push_back(-1);
   if (keys.empty()) return false;
@@ -429,7 +678,7 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   auto* source = First(cache, S, "cacheSource");
   if (!cache_fields || !pivot_fields || !data_fields || Attr(source, "type") != "worksheet" ||
       cache->Attr("enableRefresh") == "0" || cache->Attr("enableRefresh") == "false" ||
-      table->First(S, "filters") || cache->First(S, "calculatedItems")) return false;
+      cache->First(S, "calculatedItems")) return false;
   auto range = SourceRange(*model.doc, source->First(S, "worksheetSource"));
   if (!range || range->sheet >= model.doc->worksheet_styles.size()) return false;
   auto fields = pivot_fields->All(S, "pivotField");
@@ -437,12 +686,20 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   const size_t source_width = range->cells.Width();
   if (fields.size() != columns.size() || source_width > columns.size() || columns.size() > 256) return false;
   if (size_t(range->cells.Height() - 1) > kMaxDocumentBlocks / columns.size()) return false;
-  std::map<size_t, std::pair<double, double>> date_limits;
-  std::map<size_t, DateGroup> date_groups;
+  std::map<size_t, std::pair<double, double>> source_limits;
+  std::map<size_t, RangeGroup> range_groups;
+  std::map<size_t, CalculatedField> calculated;
   for (size_t f = 0; f < columns.size(); ++f) {
     auto* field = columns[f];
     const bool derived = field->Attr("databaseField") == "0" || field->Attr("databaseField") == "false";
-    if (derived != (f >= source_width) || !field->Attr("formula").empty()) return false;
+    if (derived != (f >= source_width)) return false;
+    if (auto code = field->Attr("formula"); !code.empty()) {
+      if (!derived || field->First(S, "fieldGroup")) return false;
+      auto formula = ParseCalculatedField(code, columns, source_width, *model.doc, range->sheet);
+      if (!formula) return false;
+      calculated.emplace(f, std::move(*formula));
+      continue;
+    }
     auto* group = field->First(S, "fieldGroup");
     if (!group && !derived) continue;
     const int base_field = Index(group, "base");
@@ -450,34 +707,55 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
     auto* items = First(group, S, "groupItems");
     if (!derived && !props && !items && !First(group, S, "discretePr") && Index(group, "par") >= 0) continue;
     if (!props || !items || base_field < 0 || size_t(base_field) >= source_width ||
-        (!derived && f != size_t(base_field)) || First(group, S, "discretePr") ||
-        (!props->Attr("groupInterval").empty() && ParseSheetNumber(props->Attr("groupInterval")) != 1.))
+        (!derived && f != size_t(base_field)) || First(group, S, "discretePr"))
       return false;
     const auto group_by = props->Attr("groupBy");
-    DateGroup::Unit unit;
-    if (group_by == "months") unit = DateGroup::Unit::kMonth;
-    else if (group_by == "quarters") unit = DateGroup::Unit::kQuarter;
-    else if (group_by == "years") unit = DateGroup::Unit::kYear;
+    const bool numeric = group_by.empty() || group_by == "range";
+    const bool days = group_by == "days";
+    const auto step_attr = props->Attr("groupInterval");
+    const auto step = step_attr.empty() ? std::optional(1.) : ParseSheetNumber(step_attr);
+    if (!step || !std::isfinite(*step) || *step <= 0 || (days ? std::trunc(*step) != *step : !numeric && *step != 1)) return false;
+    RangeGroup::Unit unit;
+    if (group_by == "months") unit = RangeGroup::Unit::kMonth;
+    else if (group_by == "quarters") unit = RangeGroup::Unit::kQuarter;
+    else if (group_by == "years") unit = RangeGroup::Unit::kYear;
+    else if (days) unit = RangeGroup::Unit::kDays;
+    else if (numeric) unit = RangeGroup::Unit::kRange;
     else return false;
-    auto start = ExcelDateSerial(props->Attr("startDate"), model.doc->date1904);
-    auto end = ExcelDateSerial(props->Attr("endDate"), model.doc->date1904);
-    if (!start || !end || *start < 0 || *end < *start || *end >= 2958466) return false;
+    auto start = numeric ? ParseSheetNumber(props->Attr("startNum")) : ExcelDateSerial(props->Attr("startDate"), model.doc->date1904);
+    auto end = numeric ? ParseSheetNumber(props->Attr("endNum")) : ExcelDateSerial(props->Attr("endDate"), model.doc->date1904);
+    if (!start || !end || *end < *start || (!numeric && (*start < 0 || *end >= 2958466))) return false;
+    if (days) {
+      *start = std::floor(*start);
+      *end = std::floor(*end);
+    }
     const bool use_start = props->Attr("autoStart") != "0" && props->Attr("autoStart") != "false";
     const bool use_end = props->Attr("autoEnd") != "0" && props->Attr("autoEnd") != "false";
     std::vector<Node*> members;
     for (const auto& item : items->children) {
       if (item->name.starts_with('#')) continue;
-      if (!item->Is(S, "s") && !item->Is(S, "n")) return false;
+      if (!item->Is(S, "s") && !item->Is(S, "n") && !(days && item->Is(S, "d"))) return false;
       members.push_back(item.get());
     }
-    if (members.size() < 3) return false;
-    const int old_year = int(ExcelCalendarDate(*start, model.doc->date1904).year());
-    const int old_last = int(ExcelCalendarDate(*end, model.doc->date1904).year());
-    const int buckets = unit == DateGroup::Unit::kYear ? old_last - old_year + 1 :
-                        unit == DateGroup::Unit::kQuarter ? 4 : 12;
-    if (members.size() != size_t(2 + buckets)) return false;
+    if (members.size() < 3 || members.size() > kMaxDocumentBlocks) return false;
+    const int old_year = numeric ? 0 : int(ExcelCalendarDate(*start, model.doc->date1904).year());
+    const int old_last = numeric ? 0 : int(ExcelCalendarDate(*end, model.doc->date1904).year());
+    const int buckets = static_cast<int>(members.size() - 2);
+    if (numeric) {
+      const double steps = BinCoordinate(*end - *start, *step);
+      if (!std::isfinite(steps) || steps > buckets || steps < buckets - 1.) return false;
+    } else if (days) {
+      // Excel can store a fixed set of 366 month/day labels (including February
+      // 29), shared by all years in a calendar hierarchy.
+      const auto span = 1 + std::floor((*end - *start) / *step);
+      if (*step == 1 && buckets == 366 && (Index(group, "par") >= 0 || span != buckets))
+        unit = RangeGroup::Unit::kCalendarDay;
+      else if (buckets != span) return false;
+    } else if (buckets != (unit == RangeGroup::Unit::kYear ? old_last - old_year + 1 :
+                           unit == RangeGroup::Unit::kQuarter ? 4 : 12)) return false;
+    int prepend = 0, append = 0;
     if ((use_start || use_end) && range->cells.Height() > 1) {
-      auto [limits, inserted] = date_limits.try_emplace(base_field, std::numeric_limits<double>::infinity(),
+      auto [limits, inserted] = source_limits.try_emplace(base_field, std::numeric_limits<double>::infinity(),
                                                         -std::numeric_limits<double>::infinity());
       if (inserted) {
         auto dates = range->cells;
@@ -486,17 +764,48 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
         if (!model.doc->VisitSheetCells(range->sheet, dates, [&](const Block& cell) {
               auto scalar = model.doc->ScalarValue(cell, model.doc->CalculatedValue(cell));
               auto value = scalar ? scalar->Number() : std::nullopt;
-              if (!value || *value < 0 || *value >= (model.doc->date1904 ? 2957004 : 2958466)) return false;
+              if (!value || !std::isfinite(*value)) return false;
               limits->second.first = std::min(limits->second.first, *value);
               limits->second.second = std::max(limits->second.second, *value);
               return true;
             })) return false;
       }
       auto expand = [&](double& boundary, double value, bool lower) {
-        auto iso = ExcelTimestamp(value, model.doc->date1904);
-        if (!iso) return false;
-        props->SetAttr(lower ? "startDate" : "endDate", *iso);
-        (lower ? members.front() : members.back())->SetAttr("v", (lower ? "<" : ">") + iso->substr(0, 10));
+        if (days) {
+          value = std::floor(value);
+          if (value == boundary) return true;
+          // Extend in whole buckets at the start so the original group indices
+          // retain their meaning. A later date can still fit in the last bucket.
+          if (unit == RangeGroup::Unit::kDays && lower) {
+            const double count = std::ceil((boundary - value) / *step);
+            if (count > kMaxDocumentBlocks - members.size()) return false;
+            prepend = static_cast<int>(count);
+            value = std::fma(-count, *step, boundary);
+          } else if (unit == RangeGroup::Unit::kDays) {
+            const double count = 1 + std::floor((value - *start) / *step) - buckets - prepend;
+            if (count < 0 || count > kMaxDocumentBlocks - members.size()) return false;
+            append = static_cast<int>(count);
+          }
+        }
+        std::string label;
+        if (numeric) {
+          const double extra = std::ceil(BinCoordinate(std::abs(value - boundary), *step));
+          if (!std::isfinite(extra) || extra > kMaxDocumentBlocks - members.size()) return false;
+          (lower ? prepend : append) = static_cast<int>(extra);
+          value = std::fma(lower ? -extra : extra, *step, boundary);
+          if (!std::isfinite(value)) return false;
+          label = base::NumberToString(value);
+          props->SetAttr(lower ? "startNum" : "endNum", label);
+        } else {
+          auto iso = ExcelTimestamp(value, model.doc->date1904);
+          if (!iso) return false;
+          props->SetAttr(lower ? "startDate" : "endDate", *iso);
+          label = iso->substr(0, 10);
+        }
+        auto* endpoint = lower ? members.front() : members.back();
+        const char sign = lower ? '<' : '>';
+        if (!days || endpoint->Attr("v").starts_with(sign))
+          endpoint->SetAttr("v", std::string(1, sign) + label);
         boundary = value;
         model.modified.insert(cache_path);
         return true;
@@ -504,9 +813,13 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
       if (use_start && limits->second.first < *start && !expand(*start, limits->second.first, true)) return false;
       if (use_end && limits->second.second > *end && !expand(*end, limits->second.second, false)) return false;
     }
-    const int year = int(ExcelCalendarDate(*start, model.doc->date1904).year());
-    const int last = int(ExcelCalendarDate(*end, model.doc->date1904).year());
-    if (unit == DateGroup::Unit::kYear && (year < old_year || last > old_last)) {
+    const int year = numeric ? 0 : int(ExcelCalendarDate(*start, model.doc->date1904).year());
+    if (unit == RangeGroup::Unit::kYear) {
+      prepend = old_year - year;
+      append = int(ExcelCalendarDate(*end, model.doc->date1904).year()) - old_last;
+    }
+    if (prepend || append) {
+      if (members.size() + prepend + append > kMaxDocumentBlocks) return false;
       // Report axes index pivotField/items, which in turn index groupItems.
       // Retain each report item's position and remap its cache member.
       for (const auto& styles : model.doc->worksheet_styles) for (const auto& linked : styles.pivots) {
@@ -520,7 +833,7 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
           const int old = Index(member, "x");
           if (old <= 0) continue;
           if (size_t(old) >= members.size()) return false;
-          const int key = old + old_year - year + (size_t(old + 1) == members.size() ? last - old_last : 0);
+          const int key = old + prepend + (size_t(old + 1) == members.size() ? append : 0);
           if (key != old) {
             member->SetAttr("x", base::NumberToString(key));
             model.modified.insert(linked.part);
@@ -528,20 +841,43 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
         }
       }
       const auto type = members[1]->Local();
-      for (int n = year; n < old_year; ++n) items->Add(type, members[1])->SetAttr("v", base::NumberToString(n));
-      for (int n = old_last + 1; n <= last; ++n) items->Add(type, members.back())->SetAttr("v", base::NumberToString(n));
+      auto add_bucket = [&](int index, Node* before) {
+        if (days) {
+          const double first = std::fma(double(index), *step, *start);
+          auto from = ExcelTimestamp(first, model.doc->date1904);
+          const double limit = use_end ? (model.doc->date1904 ? 2957003. : 2958465.) : *end;
+          auto to = ExcelTimestamp(std::min(limit, first + *step - 1), model.doc->date1904);
+          if (!from || !to) return false;
+          if (type == "d") items->Add("d", before)->SetAttr("v", *from);
+          else if (type == "n") items->Add("n", before)->SetAttr("v", base::NumberToString(first));
+          else {
+            auto label = from->substr(0, 10);
+            if (*step > 1) label += " - " + to->substr(0, 10);
+            items->Add("s", before)->SetAttr("v", label);
+          }
+        } else if (!numeric) items->Add(type, before)->SetAttr("v", base::NumberToString(year + index));
+        else {
+          const double low = std::fma(double(index), *step, *start);
+          const bool integers = std::trunc(*step) == *step && std::trunc(low) == low;
+          const double high = std::min(*end, low + *step - (integers ? 1. : 0.));
+          items->Add("s", before)->SetAttr("v", base::NumberToString(low) + "-" + base::NumberToString(high));
+        }
+        return true;
+      };
+      for (int i = 0; i < prepend; ++i) if (!add_bucket(i, members[1])) return false;
+      for (int i = 0; i < append; ++i) if (!add_bucket(prepend + buckets + i, members.back())) return false;
       members.clear();
       for (const auto& item : items->children) if (!item->name.starts_with('#')) members.push_back(item.get());
       items->SetAttr("count", base::NumberToString(members.size()));
       model.modified.insert(cache_path);
     }
-    DateGroup dates{size_t(base_field), unit, *start, *end, year, {}};
+    RangeGroup dates{size_t(base_field), unit, *start, *end, year, {}, *step};
     for (auto* member : members) {
       auto label = CacheItem(member, model.doc->date1904);
       if (!label) return false;
       dates.labels.push_back(std::move(*label));
     }
-    date_groups.emplace(f, std::move(dates));
+    range_groups.emplace(f, std::move(dates));
   }
   auto variance = [](std::string_view aggregation) {
     return aggregation == "var" || aggregation == "varp" || aggregation == "stdDev" || aggregation == "stdDevp";
@@ -553,25 +889,151 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
     const int field = Index(data, "fld");
     auto aggregation = data->Attr("subtotal");
     auto display = data->Attr("showDataAs");
+    if (auto* extensions = data->First(S, "extLst")) {
+      for (auto* extension : extensions->All(S, "ext")) {
+        auto* extended = extension->First(Ns::kSheet2010, "dataField");
+        auto mode = Attr(extended, "pivotShowAs");
+        if (!mode.empty()) display = std::move(mode);
+      }
+    }
     if (field < 0 || size_t(field) >= fields.size() ||
         (!aggregation.empty() && aggregation != "sum" && aggregation != "count" && aggregation != "countNums" &&
          aggregation != "average" && aggregation != "min" && aggregation != "max" &&
          aggregation != "product" && !variance(aggregation)) ||
         (!display.empty() && display != "normal" && display != "percentOfRow" &&
          display != "percentOfCol" && display != "percentOfTotal" && display != "runTotal" && display != "difference" &&
-         display != "percent" && display != "percentDiff" && display != "index")) return false;
+         display != "percent" && display != "percentDiff" && display != "index" &&
+         display != "rankAscending" && display != "rankDescending" && display != "percentOfParentRow" &&
+         display != "percentOfParentCol" && display != "percentOfRunningTotal" && display != "percentOfParent")) return false;
     measures.push_back({size_t(field), std::move(aggregation), std::move(display), Index(data, "baseField", 0), Index(data, "baseItem", 0)});
     measure_fields.insert(field);
   }
-  if (measures.empty() || std::ranges::any_of(measures, [source_width](const Measure& m) {
-        return m.field >= source_width;
+  if (measures.empty() || std::ranges::any_of(measures, [&](const Measure& m) {
+        return m.field >= source_width && (!calculated.contains(m.field) ||
+                                          (!m.aggregation.empty() && m.aggregation != "sum"));
       })) return false;
   Axis rows, cols;
   const auto row_aggregation = measures.front().aggregation.empty() ? "sum" : measures.front().aggregation;
   if (!ReadAxis(table, "rowFields", "rowItems", fields, measures.size(), row_aggregation, rows) ||
       !ReadAxis(table, "colFields", "colItems", fields, measures.size(), row_aggregation, cols) ||
+      (rows.three_levels && !measures.front().display.empty() && measures.front().display != "normal" &&
+       measures.front().display != "percentOfTotal" && measures.front().display != "percentOfParentRow") ||
       (!rows.measures.empty() && !cols.measures.empty()) ||
       (measures.size() > 1 && rows.measures.empty() && cols.measures.empty())) return false;
+  struct CaptionFilter {
+    int field;
+    std::string comparison;
+    std::u16string first, second;
+    bool Matches(std::u16string_view value, const icu::Collator* collator) const {
+      if (comparison == "captionBeginsWith") return value.starts_with(first);
+      if (comparison == "captionNotBeginsWith") return !value.starts_with(first);
+      if (comparison == "captionEndsWith") return value.ends_with(first);
+      if (comparison == "captionNotEndsWith") return !value.ends_with(first);
+      if (comparison == "captionContains") return value.contains(first);
+      if (comparison == "captionNotContains") return !value.contains(first);
+      auto compare = [&](std::u16string_view criterion) {
+        return collator ? static_cast<int>(base::i18n::CompareString16WithCollator(*collator, value, criterion)) :
+                          value.compare(criterion);
+      };
+      const int order = compare(first);
+      if (comparison == "captionEqual") return order == 0;
+      if (comparison == "captionNotEqual") return order != 0;
+      if (comparison == "captionLessThan") return order < 0;
+      if (comparison == "captionLessThanOrEqual") return order <= 0;
+      if (comparison == "captionGreaterThan") return order > 0;
+      if (comparison == "captionGreaterThanOrEqual") return order >= 0;
+      if (comparison == "captionBetween") return order >= 0 && compare(second) <= 0;
+      return order < 0 || compare(second) > 0;
+    }
+    std::map<int, std::u16string> captions;
+  };
+  struct Summary {
+    long double value = 0, mean = 0;
+    size_t count = 0;
+    std::string error;
+  };
+  struct ValueFilter {
+    int field;
+    size_t source;
+    std::string aggregation;
+    std::string comparison;
+    double first = 0, second = 0;
+    int rank_count = 0;
+    bool bottom = false;
+    Node* ranking = nullptr;
+    std::map<int, Summary> totals;
+  };
+  std::vector<CaptionFilter> captions;
+  std::unique_ptr<icu::Collator> caption_collator;
+  std::optional<ValueFilter> value_filter;
+  if (auto* filters = table->First(S, "filters")) {
+    if (rows.hierarchy || rows.three_levels || table->Attr("subtotalHiddenItems") == "1" ||
+        table->Attr("subtotalHiddenItems") == "true") return false;
+    for (auto* filter : filters->All(S, "filter")) {
+      const int field = Index(filter, "fld");
+      if (field < 0 || (field != rows.field && field != cols.field) || range_groups.contains(field) ||
+          !filter->Attr("mpFld").empty() || !filter->Attr("iMeasureHier").empty()) return false;
+      (field == rows.field ? rows : cols).filtered = true;
+      const auto type = filter->Attr("type");
+      if (type.starts_with("caption")) {
+        constexpr std::string_view supported[] = {"captionEqual", "captionNotEqual", "captionBeginsWith", "captionNotBeginsWith",
+            "captionEndsWith", "captionNotEndsWith", "captionContains", "captionNotContains", "captionLessThan", "captionLessThanOrEqual",
+            "captionGreaterThan", "captionGreaterThanOrEqual", "captionBetween", "captionNotBetween"};
+        if (!std::ranges::contains(supported, type)) return false;
+        if (!caption_collator) {
+          UErrorCode status = U_ZERO_ERROR;
+          caption_collator.reset(icu::Collator::createInstance(status));
+          if (caption_collator) caption_collator->setStrength(icu::Collator::SECONDARY);
+        }
+        auto& caption = captions.emplace_back(field, type, base::i18n::FoldCase(DecodeSheetString(filter->Attr("stringValue1"))),
+            base::i18n::FoldCase(DecodeSheetString(filter->Attr("stringValue2"))));
+        if (auto* items = fields[field]->First(S, "items")) for (auto* item : items->All(S, "item")) {
+          if (!item->Attr("n").empty()) caption.captions.emplace(Index(item, "x"), DecodeSheetString(item->Attr("n")));
+        }
+      } else if ((type == "count" || type.starts_with("value")) && !value_filter) {
+        const int i = Index(filter, "iMeasure");
+        auto* column = First(First(filter, S, "autoFilter"), S, "filterColumn");
+        auto* custom = First(column, S, "customFilters");
+        if (i < 0 || size_t(i) >= measures.size() || measures[i].field >= source_width) return false;
+        const auto& aggregation = measures[i].aggregation;
+        if (type == "count") {
+          auto* top = First(column, S, "top10");
+          auto n = ParseSheetNumber(Attr(top, "val"));
+          if (!n || !std::isfinite(*n) || *n < 1 || *n > INT_MAX || *n != std::trunc(*n) ||
+              Attr(top, "percent") == "1" || Attr(top, "percent") == "true") return false;
+          auto& ranking = value_filter.emplace(field, measures[i].field, std::string(aggregation), std::string());
+          ranking.rank_count = int(*n);
+          ranking.ranking = top;
+          ranking.bottom = top->Attr("top") == "0" || top->Attr("top") == "false";
+          continue;
+        }
+        if (!custom) return false;
+        std::string comparison = type.substr(5);
+        if (comparison.empty()) return false;
+        comparison.front() = base::ToLowerASCII(comparison.front());
+        constexpr std::array<std::string_view, 8> comparisons = {"equal", "notEqual", "lessThan", "lessThanOrEqual",
+            "greaterThan", "greaterThanOrEqual", "between", "notBetween"};
+        if (!std::ranges::contains(comparisons, comparison)) return false;
+        const bool outside = comparison == "notBetween";
+        const bool interval = outside || comparison == "between";
+        const auto criteria = custom->All(S, "customFilter");
+        const bool conjunction = custom->Attr("and") == "1" || custom->Attr("and") == "true";
+        if (criteria.size() != (interval ? 2u : 1u) || (interval && conjunction == outside)) return false;
+        std::optional<double> first, second;
+        for (auto* criterion : criteria) {
+          auto limit = ParseSheetNumber(criterion->Attr("val"));
+          if (!limit || !std::isfinite(*limit)) return false;
+          auto op = criterion->Attr("operator");
+          if (op.empty()) op = "equal";
+          if (op == (interval ? (outside ? "lessThan" : "greaterThanOrEqual") : comparison)) first = limit;
+          else if (interval && op == (outside ? "greaterThan" : "lessThanOrEqual")) second = limit;
+          else return false;
+        }
+        if (!first || (interval && !second)) return false;
+        value_filter.emplace(field, measures[i].field, std::string(aggregation), std::move(comparison), *first, second.value_or(0));
+      } else return false;
+    }
+  }
   auto* location = table->First(S, "location");
   const int dr = Index(location, "firstDataRow"), dc = Index(location, "firstDataCol");
   if (dr < 0 || dc < 0 || dr + int64_t(rows.displayed.size()) != report.result.last.row - report.result.first.row + 1 ||
@@ -581,6 +1043,8 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   std::map<int, int> selected_pages;
   if (rows.field >= 0) hidden[rows.field] = rows.excluded;
   if (rows.hierarchy) hidden[rows.hierarchy->inner_field] = rows.hierarchy->hidden;
+  if (rows.three_levels) for (int level = 0; level < 3; ++level)
+    hidden[rows.three_levels->fields[level]] = rows.three_levels->hidden[level];
   if (cols.field >= 0) hidden[cols.field] = cols.excluded;
   if (auto* pages = table->First(S, "pageFields")) for (auto* page : pages->All(S, "pageField")) {
     int f = Index(page, "fld");
@@ -639,14 +1103,25 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
     if (!item->name.starts_with('#')) first_record.push_back(item.get());
   const size_t record_width = first_record.empty() ? source_width : first_record.size();
   if (record_width != source_width && record_width != columns.size()) return false;
+  auto row_dimension = [&](int field) {
+    return field == rows.field || (rows.hierarchy && rows.hierarchy->inner_field == field) ||
+           (rows.three_levels && std::ranges::contains(rows.three_levels->fields, field));
+  };
   auto unused = [&](size_t f) {
-    return transient && (!rows.hierarchy || rows.hierarchy->inner_field != int(f)) && rows.field != int(f) && cols.field != int(f) && !measure_fields.contains(f) &&
+    return transient && !row_dimension(f) && cols.field != int(f) && !measure_fields.contains(f) &&
            !selected_pages.contains(f) && hidden[f].empty();
   };
+  std::set<size_t> operands;
+  for (const auto& measure : measures) if (auto it = calculated.find(measure.field); it != calculated.end())
+    operands.insert(it->second.inputs.begin(), it->second.inputs.end());
+  for (const auto& [f, formula] : calculated)
+    if (row_dimension(f) || cols.field == int(f) || selected_pages.contains(f) || !hidden[f].empty()) return false;
   for (size_t f = 0; f < columns.size(); ++f) {
     if (f >= source_width || unused(f)) continue;
     auto* items = columns[f]->First(S, "sharedItems");
-    if (!items && transient) {
+    const bool inline_values = (measure_fields.contains(f) || operands.contains(f)) &&
+        (first_record.empty() || !first_record[f]->Is(S, "x"));
+    if (!items && (transient || inline_values)) {
       auto* before = columns[f]->First(S, "fieldGroup");
       items = columns[f]->Add("sharedItems", before ? before : columns[f]->First(S, "extLst"));
       cache_changed = true;
@@ -667,9 +1142,8 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
       shared[f].try_emplace(*value, index++);
       labels[f].push_back(*value);
     }
-    if (measure_fields.contains(f) && labels[f].empty() &&
-        (first_record.empty() || !first_record[f]->Is(S, "x"))) {
-      if ((rows.hierarchy && rows.hierarchy->inner_field == int(f)) || rows.field == int(f) || cols.field == int(f) || selected_pages.contains(f) ||
+    if (inline_values && labels[f].empty()) {
+      if (row_dimension(f) || cols.field == int(f) || selected_pages.contains(f) ||
           items->Attr("containsDate") == "1" || items->Attr("containsDate") == "true") return false;
       direct.try_emplace(f);
     }
@@ -677,16 +1151,93 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   auto* extensions = First(record_part, S, "extLst");
   while (record_part && records.size() < source_rows) {
     auto* row = record_part->Add("r", extensions);
-    for (size_t f = 0; f < record_width; ++f) row->Add(direct.contains(f) ? "m" : "x");
+    for (size_t f = 0; f < record_width; ++f) row->Add(direct.contains(f) || calculated.contains(f) ? "m" : "x");
     records.push_back(row);
   }
   using Group = std::pair<int, int>;
-  struct Summary {
-    long double value = 0, mean = 0;
-    size_t count = 0;
-    std::string error;
-  };
   std::vector<std::map<Group, Summary>> summaries(measures.size());
+  std::map<Group, std::map<size_t, Summary>> field_sums;
+  struct FilterRow {
+    int row, column;
+    std::vector<SheetOperand> values;
+    std::vector<std::string> errors;
+  };
+  std::vector<FilterRow> pending;
+  auto add_value = [&](Summary& group, std::string_view aggregation, const SheetOperand& operand, const std::string& error) {
+    const auto* number = std::get_if<double>(&operand);
+    if (aggregation == "count" || aggregation == "countNums") {
+      group.value += aggregation == "count" ? !error.empty() || !std::holds_alternative<std::monostate>(operand) : number != nullptr;
+    } else if (!error.empty()) {
+      if (group.error.empty()) group.error = error;
+      return;
+    } else if (!number) return;
+    else if (aggregation == "max") group.value = group.count ? std::max<long double>(group.value, *number) : *number;
+    else if (aggregation == "min") group.value = group.count ? std::min<long double>(group.value, *number) : *number;
+    else if (aggregation == "product") group.value = group.count ? group.value * *number : *number;
+    else if (variance(aggregation)) {
+      const long double delta = *number - group.mean;
+      group.mean += delta / (group.count + 1);
+      group.value += delta * (*number - group.mean);
+    } else group.value += *number;
+    ++group.count;
+  };
+  auto finish_value = [&](Summary& group, std::string_view aggregation) {
+    if (!group.error.empty()) return;
+    if (variance(aggregation) || aggregation == "average") {
+      const size_t sample = aggregation == "var" || aggregation == "stdDev";
+      if (group.count <= sample) { group.error = "#DIV/0!"; return; }
+      group.value /= group.count - sample;
+      if (aggregation.starts_with("stdDev")) group.value = std::sqrt(group.value);
+    }
+    if (!std::isfinite(static_cast<double>(group.value))) group.error = "#NUM!";
+  };
+  auto accumulate = [&](int row_key, int col_key, int child_key, const std::array<int, 3>& path,
+                        const std::vector<SheetOperand>& values, const std::vector<std::string>& errors) {
+    int subtotal_key = -1, outer_subtotal = -1;
+    if (rows.three_levels) {
+      auto& tree = *rows.three_levels;
+      int key = -1;
+      for (int level = 0; level < 3; ++level) {
+        if (path[level] < 0) return false;
+        key = tree.Key(key, path[level], level);
+        tree.members[key].observed = true;
+        if (level == 0) outer_subtotal = key;
+        else if (level == 1) subtotal_key = key;
+        else row_key = key;
+      }
+    }
+    if (rows.hierarchy) {
+      subtotal_key = rows.hierarchy->Key(row_key, -1);
+      row_key = rows.hierarchy->Key(row_key, child_key);
+    }
+    if (rows.field >= 0) rows.observed.insert(row_key);
+    if (cols.field >= 0) cols.observed.insert(col_key);
+    std::set<Group> totals{{row_key, col_key}, {row_key, -1}, {subtotal_key, col_key},
+                           {subtotal_key, -1}, {-1, col_key}, {-1, -1}};
+    if (outer_subtotal >= 0) {
+      totals.emplace(outer_subtotal, col_key);
+      totals.emplace(outer_subtotal, -1);
+    }
+    for (size_t input : operands) {
+      for (const auto& key : totals) {
+        auto& sum = field_sums[key][input];
+        if (sum.error.empty()) sum.error = errors[input];
+        if (const auto* n = std::get_if<double>(&values[input])) sum.value += *n;
+      }
+    }
+    for (size_t i = 0; i < measures.size(); ++i) {
+      const auto measure = measures[i].field;
+      if (calculated.contains(measure)) {
+        for (const auto& key : totals) ++summaries[i][key].count;
+        continue;
+      }
+      const auto& aggregation = measures[i].aggregation;
+      if (errors[measure].empty() && !std::holds_alternative<double>(values[measure]) &&
+          aggregation != "count" && aggregation != "countNums" && aggregation != "average" && !variance(aggregation)) continue;
+      for (const auto& key : totals) add_value(summaries[i][key], aggregation, values[measure], errors[measure]);
+    }
+    return true;
+  };
   std::set<size_t> extended;
   for (size_t r = 0; r < source_rows; ++r) {
     std::vector<SheetOperand> values(columns.size());
@@ -708,6 +1259,7 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
       return true;
     });
     if (!ok) return false;
+    std::array<int, 3> path{-1, -1, -1};
     int row_key = -1, child_key = -1, col_key = -1;
     bool visible = true;
     std::vector<Node*> record;
@@ -717,25 +1269,40 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
       if (record.size() != record_width) return false;
     }
     for (size_t f = 0; f < columns.size(); ++f) {
-      if (unused(f)) continue;
+      if (unused(f) || calculated.contains(f)) continue;
       auto* item = record_part && f < record_width ? record[f] : nullptr;
-      auto group = date_groups.find(f);
+      auto group = range_groups.find(f);
       auto select_member = [&](int key) {
         if (int(f) == rows.field) row_key = key;
+        if (rows.three_levels) for (int level = 0; level < 3; ++level)
+          if (rows.three_levels->fields[level] == int(f)) path[level] = key;
         if (rows.hierarchy && int(f) == rows.hierarchy->inner_field) child_key = key;
         if (int(f) == cols.field) col_key = key;
         visible &= !hidden[f].contains(key) && (!selected_pages.contains(f) || key == selected_pages.at(f));
       };
-      if (group != date_groups.end()) {
+      if (group != range_groups.end()) {
         const auto& dates = group->second;
         const double* serial = std::get_if<double>(&values[dates.source]);
-        if (!serial || !std::isfinite(*serial) || *serial < 0 || *serial >= 2958466) return false;
-        const auto date = ExcelCalendarDate(*serial, model.doc->date1904);
-        const int month = int(unsigned(date.month()));
-        int key = dates.unit == DateGroup::Unit::kYear ? int(date.year()) - dates.first_year + 1 :
-                  dates.unit == DateGroup::Unit::kQuarter ? (month - 1) / 3 + 1 : month;
-        if (*serial < dates.start) key = 0;
-        if (*serial > dates.end) key = static_cast<int>(dates.labels.size()) - 1;
+        if (!serial || !std::isfinite(*serial)) return false;
+        int key;
+        const bool calendar_day = dates.unit == RangeGroup::Unit::kCalendarDay;
+        const double position = (calendar_day || dates.unit == RangeGroup::Unit::kDays) ? std::floor(*serial) : *serial;
+        if (position < dates.start) key = 0;
+        else if (position > dates.end) key = static_cast<int>(dates.labels.size()) - 1;
+        else if (calendar_day) {
+          using namespace std::chrono;
+          const auto date = ExcelCalendarDate(position, model.doc->date1904);
+          const sys_days leap_day(year(2000) / date.month() / date.day());
+          key = !model.doc->date1904 && position == 60 ? 60 : 1 + (leap_day - sys_days(year(2000)/1/1)).count();
+        } else if (dates.unit == RangeGroup::Unit::kRange || dates.unit == RangeGroup::Unit::kDays) {
+          const double offset = BinCoordinate(position - dates.start, dates.interval);
+          key = 1 + std::min(base::ClampFloor(offset), static_cast<int>(dates.labels.size()) - 3);
+        } else {
+          const auto date = ExcelCalendarDate(*serial, model.doc->date1904);
+          const int month = int(unsigned(date.month()));
+          key = dates.unit == RangeGroup::Unit::kYear ? int(date.year()) - dates.first_year + 1 :
+                dates.unit == RangeGroup::Unit::kQuarter ? (month - 1) / 3 + 1 : month;
+        }
         select_member(key);
         if (f >= source_width) {
           if (item && !item->Is(S, "x")) return false;
@@ -803,55 +1370,68 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
           item->SetAttr("v", base::NumberToString(key));
           cache_changed = true;
         }
-        if (group == date_groups.end()) select_member(key);
+        if (group == range_groups.end()) select_member(key);
       }
     }
     if (!visible) continue;
-    int subtotal_key = -1;
-    if (rows.hierarchy) {
-      subtotal_key = rows.hierarchy->Key(row_key, -1);
-      row_key = rows.hierarchy->Key(row_key, child_key);
+    for (const auto& filter : captions) {
+      const int member = filter.field == rows.field ? row_key : col_key;
+      auto alias = filter.captions.find(member);
+      const auto& operand = values[filter.field];
+      std::u16string caption;
+      if (alias != filter.captions.end()) caption = alias->second;
+      else if (auto* text = std::get_if<std::u16string>(&operand)) caption = *text;
+      else if (auto* number = std::get_if<double>(&operand)) caption = base::NumberToString16(*number);
+      else if (auto* flag = std::get_if<bool>(&operand)) caption = *flag ? u"TRUE" : u"FALSE";
+      else caption = base::UTF8ToUTF16(errors[filter.field]);
+      if (!filter.Matches(base::i18n::FoldCase(caption), caption_collator.get())) { visible = false; break; }
     }
-    if (rows.field >= 0) rows.observed.insert(row_key);
-    if (cols.field >= 0) cols.observed.insert(col_key);
-    const std::set<Group> totals{{row_key, col_key}, {row_key, -1}, {subtotal_key, col_key},
-                                 {subtotal_key, -1}, {-1, col_key}, {-1, -1}};
-    for (size_t i = 0; i < measures.size(); ++i) {
-      const auto measure = measures[i].field;
-      const auto& aggregation = measures[i].aggregation;
-      const auto& measure_error = errors[measure];
-      const auto* number = std::get_if<double>(&values[measure]);
-      const bool count = aggregation == "count" || aggregation == "countNums";
-      const bool moments = variance(aggregation);
-      for (const auto& key : totals) {
-        if (!number && !count && !moments && measure_error.empty()) continue;
-        auto& group = summaries[i][key];
-        if (!measure_error.empty() && !count) {
-          if (group.error.empty()) group.error = measure_error;
-          continue;
-        }
-        if (count) {
-          group.value += aggregation == "count" ? !measure_error.empty() || !std::holds_alternative<std::monostate>(values[measure]) : number != nullptr;
-        } else if (aggregation == "max") group.value = group.count ? std::max<long double>(group.value, *number) : *number;
-        else if (aggregation == "min") group.value = group.count ? std::min<long double>(group.value, *number) : *number;
-        else if (aggregation == "product") group.value = group.count ? group.value * *number : *number;
-        else if (moments) {
-          if (!number) continue;
-          const long double delta = *number - group.mean;
-          group.mean += delta / (group.count + 1);
-          group.value += delta * (*number - group.mean);
-        } else group.value += *number;
-        ++group.count;
-      }
-    }
+    if (!visible) continue;
+    if (value_filter) {
+      const int member = value_filter->field == rows.field ? row_key : col_key;
+      auto& total = value_filter->totals[member];
+      const auto f = value_filter->source;
+      add_value(total, value_filter->aggregation, values[f], errors[f]);
+      pending.push_back({row_key, col_key, std::move(values), std::move(errors)});
+    } else if (!accumulate(row_key, col_key, child_key, path, values, errors)) return false;
+  }
+  // The threshold applies to the member total, before computing the visible grand total.
+  std::optional<long double> cutoff;
+  if (value_filter) {
+    for (auto& [member, total] : value_filter->totals) finish_value(total, value_filter->aggregation);
+  }
+  if (value_filter && value_filter->rank_count) {
+    std::vector<long double> values;
+    for (const auto& [member, total] : value_filter->totals)
+      if (total.error.empty()) values.push_back(total.value);
+    if (!values.empty()) {
+      auto nth = values.begin() + std::min(values.size(), size_t(value_filter->rank_count)) - 1;
+      std::nth_element(values.begin(), nth, values.end(),
+          [&](long double a, long double b) { return value_filter->bottom ? a < b : a > b; });
+      cutoff = *nth;
+      value_filter->ranking->SetAttr("filterVal", base::NumberToString(double(*cutoff)));
+    } else std::erase_if(value_filter->ranking->attrs, [](const auto& attr) {
+      return attr.uri.empty() && attr.name == "filterVal";
+    });
+  }
+  for (const auto& row : pending) {
+    const int member = value_filter->field == rows.field ? row.row : row.column;
+    const auto& total = value_filter->totals.at(member);
+    if (!total.error.empty()) continue;
+    const long double value = total.value;
+    const bool selected = value_filter->rank_count ?
+        cutoff && (value_filter->bottom ? value <= *cutoff : value >= *cutoff) :
+        CompareCellNumber(value_filter->comparison, value, value_filter->first, value_filter->second, false);
+    if (selected && !accumulate(row.row, row.column, -1, {}, row.values, row.errors)) return false;
   }
   for (size_t f : extended) UpdateCacheTypes(columns[f]->First(S, "sharedItems"), labels[f].size());
   // Report-item indices refer to groupItems. Cache records for source fields
   // still reference the original dates in sharedItems.
-  for (auto& [f, group] : date_groups) {
+  for (auto& [f, group] : range_groups) {
     labels[f] = std::move(group.labels);
     error_labels[f].clear();
   }
+  bool reindex_subtotals = false;
   // A shared cache can have more members than a report that uses it. Bring the
   // field lists up to date even when another field currently hides the new row.
   for (size_t f = 0; f < fields.size(); ++f) {
@@ -873,6 +1453,7 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
     // Report indices referring to category items remain stable when subtotal
     // entries trail the category list, as required by this simple report layout.
     if (!trailing_subtotals) return false;
+    if (rows.three_levels && rows.three_levels->subtotal_item_fields.contains(f)) reindex_subtotals = true;
     size_t count = items.size();
     for (size_t i = 0; i < labels[f].size(); ++i) if (!known.contains(i)) {
       members->Add("item", subtotal)->SetAttr("x", base::NumberToString(i));
@@ -883,8 +1464,9 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   }
   const auto row_measures = rows.measures, col_measures = cols.measures;
   const auto old_rows = rows.displayed, old_cols = cols.displayed;
+  if (rows.three_levels && !UpdateThreeLevelRows(table, fields, rows, reindex_subtotals)) return false;
   if (rows.hierarchy && !UpdateRowHierarchy(table, fields, rows)) return false;
-  if ((rows.field >= 0 && !rows.hierarchy && !UpdateAxis(table, fields[rows.field], "rowItems", rows)) ||
+  if ((rows.field >= 0 && !rows.hierarchy && !rows.three_levels && !UpdateAxis(table, fields[rows.field], "rowItems", rows)) ||
       (cols.field >= 0 && !UpdateAxis(table, fields[cols.field], "colItems", cols))) return false;
   if (rows.displayed != old_rows || cols.displayed != old_cols) {
     CellRange result{report.result.first, {report.result.first.row + dr + int(rows.displayed.size()) - 1,
@@ -896,9 +1478,44 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
       std::map<std::pair<int, size_t>, int> positions;
       std::map<size_t, int> templates;
       std::map<int, int> row_templates;
+      std::array<int, 3> label_columns{};
+      std::array<bool, 3> repeat_labels{};
+      if (axis.three_levels) {
+        if (header_depth < 1 || header_depth > 3) return std::vector<Model::PivotTrack>();
+        for (int level = 0; level < 3; ++level) {
+          auto* field = fields[axis.three_levels->fields[level]];
+          if (level + 1 < 3) {
+            const auto compact = field->Attr("compact"), outline = field->Attr("outline");
+            const bool separate = header_depth == 3 || compact == "0" || compact == "false" ||
+                                  outline == "0" || outline == "false";
+            label_columns[level + 1] = std::min(label_columns[level] + int(separate), header_depth - 1);
+          }
+          if (auto* list = field->First(S, "extLst")) for (auto* ext : list->All(S, "ext")) {
+            auto fill = Attr(ext->First(Ns::kSheet2010, "pivotField"), "fillDownLabels");
+            repeat_labels[level] = fill == "1" || fill == "true";
+          }
+        }
+      }
+      auto label_members = [&](const std::vector<int>& lines, size_t i) {
+        std::array<int, 3> values{-1, -1, -1}, previous{-1, -1, -1};
+        const auto& tree = *axis.three_levels;
+        if (i) for (int k = tree.MemberKey(lines[i-1]); k >= 0; k = tree.members[k].parent)
+          previous[tree.members[k].level] = k;
+        for (int k = tree.MemberKey(lines[i]); k >= 0; k = tree.members[k].parent) {
+          const int level = tree.members[k].level, col = label_columns[level];
+          if (values[col] < 0 && (k == tree.MemberKey(lines[i]) || previous[level] != k || repeat_labels[level]))
+            values[col] = k;
+        }
+        return values;
+      };
       for (size_t i = 0; i < old.size(); ++i) {
         const size_t measure = measures.empty() ? 0 : measures[i];
         positions.try_emplace({old[i], measure}, prefix + i);
+        if (axis.three_levels && old[i] != -1) {
+          const auto& tree = *axis.three_levels;
+          const int level = tree.members[tree.MemberKey(old[i])].level;
+          row_templates.try_emplace(level * 2 + (old[i] < -1), prefix + i);
+        }
         if (axis.hierarchy && old[i] >= 0) {
           int child = axis.hierarchy->members[old[i]].second;
           row_templates.try_emplace(std::min(0, child), prefix + i);
@@ -915,7 +1532,30 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
         const int group = axis.hierarchy && key >= 0 ? axis.hierarchy->members[key].first :
                           axis.value_slot == 0 ? int(measure) : key;
         auto it = positions.find({key, measure});
-        if (axis.hierarchy && key >= 0) {
+        if (axis.three_levels && key != -1) {
+          const auto& tree = *axis.three_levels;
+          const int member = tree.MemberKey(key);
+          const int level = tree.members[member].level;
+          auto source = row_templates.find(level * 2 + (key < -1));
+          if (source == row_templates.end()) source = row_templates.find(level * 2);
+          if (source == row_templates.end()) source = row_templates.begin();
+          if (it == positions.end() && source == row_templates.end()) return std::vector<Model::PivotTrack>();
+          const int original = it != positions.end() ? it->second : source->second;
+          Model::PivotTrack track{original, {}, {}, 1, level == 0 ? member : tree.members[member].parent};
+          auto old_labels = label_members(old, original - prefix);
+          auto new_labels = label_members(axis.displayed, i);
+          for (int c = 0; c < header_depth; ++c) {
+            if (old_labels[c] == new_labels[c]) continue;
+            if (new_labels[c] < 0) {
+              track.row_labels.emplace(c, std::pair{SheetOperand(std::monostate{}), std::string()});
+              continue;
+            }
+            const auto& m = tree.members[new_labels[c]];
+            const int field = tree.fields[m.level];
+            track.row_labels.emplace(c, std::pair{labels[field][m.value], error_labels[field][m.value]});
+          }
+          tracks.push_back(std::move(track));
+        } else if (axis.hierarchy && key >= 0) {
           auto [parent, child] = axis.hierarchy->members[key];
           auto source = row_templates.find(std::min(0, child));
           if (source == row_templates.end()) return std::vector<Model::PivotTrack>();
@@ -988,24 +1628,42 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
     // Finalize every group once, so subtotals and Show Values As use the same aggregate.
     for (auto& [key, group] : summaries[i]) {
       if (!group.error.empty()) continue;
-      if (variance(measure.aggregation)) {
-        const bool sample = measure.aggregation == "var" || measure.aggregation == "stdDev";
-        if (group.count <= static_cast<size_t>(sample)) {
-          group.error = "#DIV/0!";
-          continue;
+      if (auto it = calculated.find(measure.field); it != calculated.end()) {
+        std::vector<SheetOperand> stack;
+        for (const auto& arg : it->second.formula) {
+          if (const auto* ref = std::get_if<SheetCommand::RangeArgument>(&arg)) {
+            const auto& sum = field_sums.at(key).at(ref->cells.first.column);
+            group.error = sum.error;
+            stack.emplace_back(static_cast<double>(sum.value));
+          } else if (const auto* n = std::get_if<double>(&arg)) stack.emplace_back(*n);
+          else group.error = ApplySheetOperator(std::get<SheetCommand::Operator>(arg), stack);
+          if (!group.error.empty()) break;
         }
-        group.value /= group.count - sample;
-        if (measure.aggregation.starts_with("stdDev")) group.value = std::sqrt(group.value);
-      } else if (measure.aggregation == "average") group.value /= group.count;
-      if (!std::isfinite(static_cast<double>(group.value))) group.error = "#NUM!";
+        if (!group.error.empty()) continue;
+        if (stack.size() != 1 || !std::holds_alternative<double>(stack.back())) return false;
+        group.value = std::get<double>(stack.back());
+        if (!std::isfinite(static_cast<double>(group.value))) group.error = "#NUM!";
+      } else finish_value(group, measure.aggregation);
     }
-    const bool running = measure.display == "runTotal";
+    const bool running_percent = measure.display == "percentOfRunningTotal";
+    const bool running = measure.display == "runTotal" || running_percent;
     const bool percent = measure.display == "percent";
     const bool percent_diff = measure.display == "percentDiff";
-    if (!running && !percent && !percent_diff && measure.display != "difference") continue;
-    const bool by_row = measure.base_field == rows.field;
+    const bool rank = measure.display == "rankAscending" || measure.display == "rankDescending";
+    if (measure.display == "percentOfParent") {
+      if (measure.base_field < 0) return false;
+      if (measure.base_field == cols.field) measure.display = "percentOfParentCol";
+      else if (rows.hierarchy && measure.base_field == rows.field) measure.display = "percentOfRootRow";
+      else if (measure.base_field == rows.field || (rows.hierarchy && measure.base_field == rows.hierarchy->inner_field))
+        measure.display = "percentOfParentRow";
+      else return false;
+    }
+    if (!running && !percent && !percent_diff && !rank && measure.display != "difference") continue;
+    const bool inner = rows.hierarchy && measure.base_field == rows.hierarchy->inner_field;
+    const bool by_row = measure.base_field == rows.field || inner;
     const Axis& axis = by_row ? rows : cols;
-    if (measure.base_field < 0 || axis.field != measure.base_field || axis.hierarchy) return false;
+    if (measure.base_field < 0 || (axis.field != measure.base_field && !inner) ||
+        (axis.hierarchy && !rank && !running_percent)) return false;
     const Axis& other = by_row ? cols : rows;
     auto visible_keys = [&](const Axis& source) {
       std::vector<int> keys;
@@ -1020,7 +1678,7 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
     std::erase(members, -1);
     constexpr int previous = 1048828, next = 1048829;
     int base_key = -1;
-    if (!running && measure.base_item != previous && measure.base_item != next) {
+    if (!rank && !running && measure.base_item != previous && measure.base_item != next) {
       auto* list = fields[axis.field]->First(S, "items");
       if (!list) return false;
       auto items = list->All(S, "item");
@@ -1032,6 +1690,78 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
     auto& output = summaries[i];
     for (int opposite : visible_keys(other)) {
       auto key = [&](int member) { return by_row ? Group{member, opposite} : Group{opposite, member}; };
+      if (rank || running_percent) {
+        std::map<int, std::vector<int>> partitions;
+        std::set<int> seen;
+        for (int member : members) {
+          int partition = -1;
+          if (axis.hierarchy) {
+            const auto [parent, child] = axis.hierarchy->members[member];
+            if (inner && child < 0) continue;
+            if (child == RowHierarchy::kHeader) {
+              auto subtotal = axis.hierarchy->keys.find({parent, RowHierarchy::kSubtotal});
+              if (subtotal == axis.hierarchy->keys.end()) continue;
+              member = subtotal->second;
+            }
+            partition = inner ? parent : std::max(child, RowHierarchy::kSubtotal);
+          }
+          if (seen.insert(member).second) partitions[partition].push_back(member);
+        }
+        for (const auto& [partition, tracks] : partitions) {
+          std::vector<std::pair<long double, int>> items;
+          Summary cumulative;
+          for (int member : tracks) {
+            auto here = raw.find(key(member));
+            if (here != raw.end()) {
+              const auto& summary = here->second;
+              if (rank) {
+                if (!summary.error.empty()) output.emplace(here->first, summary);
+                else items.emplace_back(summary.value, member);
+              } else {
+                if (!summary.error.empty()) cumulative.error = summary.error;
+                cumulative.value += summary.value;
+                cumulative.count = 1;
+              }
+            }
+            if (running_percent && cumulative.count) output.emplace(key(member), cumulative);
+          }
+          if (running_percent) {
+            if (!cumulative.count) continue;
+            auto divide = [&](Summary& value) {
+              if (!cumulative.error.empty()) value.error = cumulative.error;
+              else if (!cumulative.value) value.error = "#DIV/0!";
+              else value.value /= cumulative.value;
+            };
+            for (int member : tracks) {
+              auto it = output.find(key(member));
+              if (it != output.end()) divide(it->second);
+            }
+            if (!axis.hierarchy || inner || partition == RowHierarchy::kSubtotal) {
+              int total = -1;
+              if (inner) {
+                auto subtotal = axis.hierarchy->keys.find({partition, RowHierarchy::kSubtotal});
+                if (subtotal == axis.hierarchy->keys.end()) continue;
+                total = subtotal->second;
+              }
+              auto value = cumulative;
+              divide(value);
+              output.emplace(key(total), std::move(value));
+            }
+            continue;
+          }
+          std::sort(items.begin(), items.end(), [&](const auto& a, const auto& b) {
+            return measure.display == "rankAscending" ? a.first < b.first : a.first > b.first;
+          });
+          size_t position = 0;
+          for (size_t n = 0; n < items.size(); ++n) {
+            if (!n || items[n].first != items[n-1].first) position = n + 1;
+            auto& result = output[key(items[n].second)];
+            result.count = 1;
+            result.value = position;
+          }
+        }
+        continue;
+      }
       Summary cumulative;
       for (size_t n = 0; n < members.size(); ++n) {
         auto here = raw.find(key(members[n]));
@@ -1074,6 +1804,14 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
       const auto& display = measures[index].display;
       int row_group = rows.displayed[r];
       bool heading_only = false;
+      if (rows.three_levels && row_group != -1) {
+        const auto& tree = *rows.three_levels;
+        const int key = tree.MemberKey(row_group);
+        const auto& m = tree.members[key];
+        heading_only = row_group >= 0 && m.level < 2 && !tree.collapsed[m.level].contains(m.value) &&
+                       (m.subtotal || !tree.default_subtotals[m.level]);
+        row_group = key;
+      }
       if (rows.hierarchy && row_group >= 0) {
         auto [parent, child] = rows.hierarchy->members[row_group];
         if (child == RowHierarchy::kHeader) {
@@ -1106,6 +1844,16 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
         } else if (!display.empty() && display != "normal") {
           Group total{display == "percentOfRow" ? row_group : -1,
                       display == "percentOfCol" ? cols.displayed[c] : -1};
+          if (display == "percentOfParentCol") total = {row_group, -1};
+          if (display == "percentOfParentRow" || display == "percentOfRootRow") {
+            total = {-1, cols.displayed[c]};
+            if (display == "percentOfParentRow" && rows.three_levels && row_group >= 0)
+              total.first = rows.three_levels->members[row_group].parent;
+            if (display == "percentOfParentRow" && rows.hierarchy && row_group >= 0) {
+              const auto [parent, child] = rows.hierarchy->members[row_group];
+              if (child >= 0) total.first = rows.hierarchy->Key(parent, RowHierarchy::kSubtotal);
+            }
+          }
           auto denominator = groups.find(total);
           if (denominator == groups.end()) error = "#DIV/0!";
           else if (!denominator->second.error.empty()) error = denominator->second.error;
@@ -1122,6 +1870,94 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
 }
 
 }  // namespace
+
+// Row and column items describe positions in the displayed report. Their x
+// values index pivotField/items, whose x in turn indexes the cache field.
+void ReadPivotResults(Model& model, Node* table, WorksheetStyles::PivotTable& report) {
+  Relationships relations;
+  if (!model.package->ReadLinks(report.part, relations)) return;
+  auto* rel = Related(relations, "pivotCacheDefinition");
+  auto* columns = rel ? First(model.package->Part(rel->target), S, "cacheFields") : nullptr;
+  auto* fields = table->First(S, "pivotFields");
+  auto* data = table->First(S, "dataFields");
+  auto* loc = table->First(S, "location");
+  if (!columns || !fields || !data || !loc) return;
+  int row = Index(loc, "firstDataRow"), col = Index(loc, "firstDataCol");
+  if (row < 0 || row >= report.result.Height() || col < 0 || col >= report.result.Width()) return;
+  report.data_origin = {report.result.first.row + row, report.result.first.column + col};
+  const auto sources = columns->All(S, "cacheField"), definitions = fields->All(S, "pivotField");
+  auto name = [](Node* node, std::string_view key) {
+    return base::i18n::FoldCase(DecodeSheetString(Attr(node, key)));
+  };
+  std::map<int, std::set<int>> visible;
+  for (size_t f = 0; f < std::min(sources.size(), definitions.size()); ++f) {
+    for (auto* node : {sources[f], definitions[f]})
+      if (auto label = name(node, "name"); !label.empty()) report.field_names.emplace(std::move(label), f);
+    auto* items = definitions[f]->First(S, "items");
+    if (!items) continue;
+    auto* shared = First(sources[f]->First(S, "fieldGroup"), S, "groupItems");
+    if (!shared) shared = sources[f]->First(S, "sharedItems");
+    if (!shared) continue;
+    std::vector<Node*> values;
+    for (const auto& value : shared->children)
+      if (Namespace(value->uri) == S && !value->Is(S, "extLst")) values.push_back(value.get());
+    int position = 0;
+    for (auto* item : items->All(S, "item")) {
+      const int pos = position++, index = Index(item, "x");
+      if (size_t(index) >= values.size() || item->Attr("h") == "1" || item->Attr("h") == "true") continue;
+      visible[f].insert(pos);
+      auto& names = report.member_names[f];
+      names.emplace(name(values[index], "v"), pos);
+      if (auto caption = name(item, "n"); !caption.empty()) names.emplace(std::move(caption), pos);
+      if (auto scalar = CacheItem(values[index], model.doc->date1904)) {
+        if (auto* number = std::get_if<double>(&*scalar)) names.emplace(base::NumberToString16(*number), pos);
+        if (auto* flag = std::get_if<bool>(&*scalar)) names.emplace(*flag ? u"true" : u"false", pos);
+      }
+    }
+  }
+  int measure = 0;
+  for (auto* field : data->All(S, "dataField")) {
+    const int index = Index(field, "fld");
+    if (size_t(index) < sources.size()) report.measures.emplace(name(sources[index], "name"), measure);
+    if (auto label = name(field, "name"); !label.empty()) report.measures[std::move(label)] = measure;
+    ++measure;
+  }
+  auto read_axis = [&](std::string_view declaration, std::string_view order, int limit, auto& axis) {
+    auto* dims = table->First(S, declaration);
+    if (!dims) { axis.lines.emplace_back(); return; }
+    auto* list = table->First(S, order);
+    if (!list) return;
+    std::vector<int> slots, path;
+    for (auto* field : dims->All(S, "field")) {
+      int f = Index(field, "x");
+      if (f != -2 && size_t(f) >= definitions.size()) return;
+      slots.push_back(f);
+      if (f >= 0) axis.fields.insert(f);
+    }
+    for (auto* line : list->All(S, "i")) {
+      if (axis.lines.size() >= size_t(limit)) break;
+      auto& entry = axis.lines.emplace_back();
+      int repeat = Index(line, "r", 0);
+      if (size_t(repeat) > path.size()) { axis.lines.clear(); return; }
+      path.resize(repeat);
+      for (auto* member : line->All(S, "x")) path.push_back(Index(member, "v", 0));
+      const auto type = line->Attr("t");
+      entry.visible = type != "blank";
+      for (size_t i = 0; i < slots.size(); ++i) {
+        int f = slots[i];
+        if (f == -2) {
+          entry.measure = Index(line, "i", i < path.size() ? path[i] : 0);
+        } else if (type != "grand" && i < path.size()) {
+          if (visible[f].contains(path[i])) entry.members.emplace(f, path[i]);
+          else if (type.empty() || type == "data") entry.visible = false;
+        }
+      }
+      if ((type.empty() || type == "data") && path.size() < slots.size()) entry.visible = false;
+    }
+  };
+  read_axis("rowFields", "rowItems", report.result.Height() - row, report.row_axis);
+  read_axis("colFields", "colItems", report.result.Width() - col, report.column_axis);
+}
 
 void ReadPageFilters(Model& model, Node* table, WorksheetStyles::PivotTable& report) {
   auto* pages = table->First(S, "pageFields");
@@ -1167,7 +2003,7 @@ void ReadPageFilters(Model& model, Node* table, WorksheetStyles::PivotTable& rep
           int fmt = Index(defs[f], "numFmtId", 0);
           auto custom = model.doc->number_formats.find(fmt);
           if (number && (custom != model.doc->number_formats.end() || fmt == 16))
-            label = OfficeDocument::FormatChartTick(*number, custom == model.doc->number_formats.end() ? "d-mmm" : custom->second,
+            label = OfficeDocument::FormatNumberCode(*number, custom == model.doc->number_formats.end() ? "d-mmm" : custom->second,
                                                     model.doc->date1904).value_or(label);
         }
       }
@@ -1189,6 +2025,12 @@ bool Model::ReadPivotTables(const std::string& path, WorksheetStyles& styles) {
     if (!area) continue;
     auto& pivot = styles.pivots.emplace_back(WorksheetStyles::PivotTable{rel.target, *area});
     ReadPageFilters(*this, table, pivot);
+    ReadPivotResults(*this, table, pivot);
+    if (table->Attr("fieldPrintTitles") == "1" || table->Attr("fieldPrintTitles") == "true") {
+      auto* location = table->First(S, "location");
+      pivot.title_rows = std::clamp(Index(location, "firstDataRow"), 0, area->Height());
+      pivot.title_columns = std::clamp(Index(location, "firstDataCol"), 0, area->Width());
+    }
     if (table->Attr("itemPrintTitles") != "1" && table->Attr("itemPrintTitles") != "true") continue;
     auto* location = table->First(S, "location");
     auto* items = table->First(S, "rowItems");

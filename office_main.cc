@@ -4,14 +4,12 @@
 
 #include "crOffice/office_window.h"
 #include "crOffice/office_settings.h"
-#include "crOffice/qwen_service.h"
 
 #include <clocale>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <unistd.h>
 
 #include "base/at_exit.h"
 #include "base/allocator/partition_alloc_support.h"
@@ -42,6 +40,9 @@
 #include "build/build_config.h"
 #include "components/discardable_memory/service/discardable_shared_memory_manager.h"
 #include "libcr/viz_context_factory.h"
+#include "media/audio/audio_manager.h"
+#include "media/audio/audio_thread_impl.h"
+#include "media/audio/fake_audio_log_factory.h"
 #include "mojo/public/cpp/bindings/binder_map.h"
 #include "mojo/public/cpp/bindings/generic_pending_receiver.h"
 #include "mojo/core/embedder/embedder.h"
@@ -379,6 +380,10 @@ int CrOfficeMain() {
   base::PowerMonitor::GetInstance()->Initialize(
       std::make_unique<base::PowerMonitorDeviceSource>());
 
+  media::AudioManager::SetGlobalAppName("crOffice");
+  media::FakeAudioLogFactory audio_log;
+  auto audio_manager = media::AudioManager::Create(std::make_unique<media::AudioThreadImpl>(), &audio_log);
+
   std::unique_ptr<aura::Env> env = aura::Env::CreateInstance();
   libcr::VizContextFactory context_factory;
   env->set_context_factory(&context_factory);
@@ -394,11 +399,11 @@ int CrOfficeMain() {
 
   croffice::ApplyOfficeTheme();
   croffice::RunOfficeWindow();
-  croffice::ShutdownQwenService();
 
   // The last window quits from WindowClosing(). Drain deferred native widget
   // deletion while Views, input methods, Aura and Viz are still alive.
   base::RunLoop().RunUntilIdle();
+  if (audio_manager) CHECK(audio_manager->Shutdown());
   ui::LinuxUi::SetInstance(previous_linux_ui);
   ui::ShutdownInputMethod();
 
@@ -416,22 +421,6 @@ int main(int argc, char** argv) {
   std::setlocale(LC_ALL, "");
   std::setlocale(LC_NUMERIC, "C");
   base::AtExitManager at_exit;
-
-  if (base::CommandLine::ForCurrentProcess()->HasSwitch(croffice::kAiServiceSwitch)) {
-#if defined(ARCH_CPU_X86_64)
-    // Replace only the service child, before Mojo adopts its inherited endpoint.
-    // execv preserves the PID, the parent's process handle and the endpoint FD.
-    base::FilePath directory;
-    if (__builtin_cpu_supports("x86-64-v3") &&
-        base::PathService::Get(base::DIR_EXE, &directory)) {
-      const auto worker = directory.AppendASCII("croffice_qwen_v3");
-      execv(worker.value().c_str(), argv);
-      PLOG(WARNING) << "Could not start " << worker.value();
-    }
-#endif
-    LOG(INFO) << "Qwen CPU backend: baseline";
-    return croffice::RunQwenService();
-  }
 
   // Keep the registry alive through resources, UI startup and shutdown.
   base::ScopedMemoryConsumerRegistry<base::DummyMemoryConsumerRegistry>

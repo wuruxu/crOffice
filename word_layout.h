@@ -35,7 +35,9 @@ struct WordPiece {
   bool endnote_divider = false;
   bool beneath_text = false;
   bool ellipsis = false;
+  std::optional<size_t> textbox_frame;
   std::optional<gfx::Rect> cell_bounds;
+  std::optional<gfx::Size> drop_cap_source;
   bool operator==(const WordPiece&) const = default;
 };
 
@@ -44,12 +46,17 @@ struct WordPageNumber {
   std::u16string label;
   size_t section_pages = 0;
   size_t section_number = 1;
+  size_t physical_page = SIZE_MAX;
+  std::optional<bool> header;
+  std::u16string chapter_prefix;
   bool operator==(const WordPageNumber&) const = default;
 };
 
 struct WordBookmarkReference {
   WordPageNumber page;
-  std::optional<std::u16string> text;
+  std::pair<size_t, size_t> position;
+  std::optional<std::pair<size_t, size_t>> end_position;
+  std::optional<std::u16string> text, note_mark;
   std::shared_ptr<const WordListNumber> number;
   bool operator==(const WordBookmarkReference&) const = default;
 };
@@ -89,6 +96,7 @@ struct BlockPage {
   };
   std::vector<Picture> pictures;
   bool has_nonoverlapping_picture = false;
+  std::vector<gfx::Rect> floating_table_exclusions;
   std::vector<gfx::Rect> frame_exclusions;  // Column coordinates, relative to the body top.
   int footnote_height = 0;
   int beneath_note_height = 0;
@@ -141,6 +149,7 @@ class WordFieldLayout {
 using TabLeaders = std::map<size_t, ParagraphFormat::TabStop::Leader>;
 gfx::Size LayoutWordMatrix(const WordMatrix& matrix, gfx::Canvas* canvas = nullptr, gfx::Size bounds = {}, int* baseline = nullptr,
                            std::vector<int>* row_bottoms = nullptr, int layout_width = 0);
+void PaintCharacterBorder(gfx::Canvas& canvas, gfx::Rect box, const ParagraphBorder& border);
 void DrawUnderlinePattern(gfx::Canvas& canvas, gfx::Rect box, Run::LinePattern style, bool heavy, SkColor color);
 void DrawWordTabLeader(gfx::Canvas& canvas, ParagraphFormat::TabStop::Leader leader,
                        int left, int right, int baseline, int font_size, SkColor color);
@@ -170,6 +179,7 @@ class WordInlineLayout {
   std::vector<StrikeSpan> double_strikes_;
   struct UnderlineSegment { gfx::Rect bounds; Run::LinePattern pattern; bool heavy; SkColor color; };
   std::vector<UnderlineSegment> underlines_;
+  std::vector<std::pair<gfx::Rect, std::shared_ptr<const ParagraphBorder>>> character_borders_;
   struct EmphasisMark { gfx::Rect bounds; char16_t glyph; gfx::FontList font; SkColor color; };
   std::vector<EmphasisMark> emphasis_;
   std::vector<int> images_;
@@ -205,7 +215,7 @@ void MeasureInlineParagraph(const Block& block, gfx::Insets insets, int width, i
 // Pages below complete_pages() can be displayed while the rest are measured.
 class WordPagination {
  public:
-  using StoryMeasure = base::RepeatingCallback<int(const BlockPage&, size_t, bool)>;
+  using StoryMeasure = base::RepeatingCallback<int(const BlockPage&, size_t, bool, std::vector<gfx::Rect>*)>;
   WordPagination(size_t block_count, StoryMeasure measure_story);
   ~WordPagination();
   bool Advance(const OfficeDocument& doc, std::vector<WordMetrics>& cache,
@@ -231,6 +241,10 @@ class WordPagination {
   };
   // A merged box is ready once the last participating row has a height.
   std::multimap<int, LaidOutCell> cells_;
+  struct TextBoxSlice { size_t block, begin, end; int height; };
+  std::map<size_t, std::vector<TextBoxSlice>> textbox_slices_;
+  bool indexed_textboxes_ = false;
+  void IndexTextBoxes(const OfficeDocument& doc);
   size_t next_block_ = 0;
   size_t section_ = 0;
   size_t page_ = 0;
@@ -240,12 +254,21 @@ class WordPagination {
   // Horizontal table bounds relative to its column, shared by all its rows.
   struct TableBand { int x, width; };
   std::optional<TableBand> wrapped_table_;
+  struct FloatingTable {
+    Flow anchor;
+    size_t end;
+    int left, width, shift, column, column_top;
+    gfx::Insets distance;
+  };
+  std::optional<FloatingTable> floating_table_;
   gfx::Range autofit_blocks_;
   std::pair<int, int> autofit_widths_{};
   std::vector<int> autofit_edges_;
   size_t numbered_page_ = SIZE_MAX, numbered_section_ = SIZE_MAX;
   int64_t line_number_ = 0;
   std::optional<std::pair<int, uint64_t>> numbered_table_;
+  bool indexed_chapters_ = false;
+  std::map<std::pair<size_t, int>, std::vector<size_t>> chapter_headings_;
   size_t complete_pages_ = 0;
   struct TableHeader {
     int table = -1;
@@ -287,6 +310,7 @@ std::map<size_t, float> WordTabWidths(const Block& block, base::span<const Run> 
                                       const std::map<size_t, int>& image_widths = {}, TabLeaders* leaders = nullptr);
 gfx::RenderText::CellSpacing WordCellSpacing(const Block& block, const Run& run, int32_t cp, int32_t next, int font_size,
                                             std::map<std::string_view, bool>& fixed_pitch);
+std::pair<bool, bool> WordLineProhibitions(const Run& run, int32_t codepoint);
 libcr::DocumentBreakOptions ParagraphBreakOptions(const Block& block, base::span<const Run> runs);
 void FitWordCellText(gfx::RenderText& text, int width);
 bool StyleRuns(gfx::RenderText* render, const Block& block, base::span<const Run> runs, TabLeaders* leaders = nullptr);

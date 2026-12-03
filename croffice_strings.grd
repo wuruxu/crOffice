@@ -93,6 +93,7 @@
       <include name="IDR_CROFFICE_TOOL_INCREASE_DECIMALS" file="icons/elementary/numberformatincdecimals.svg" type="BINDATA" />
       <include name="IDR_CROFFICE_TOOL_DECREASE_DECIMALS" file="icons/elementary/numberformatdecdecimals.svg" type="BINDATA" />
       <include name="IDR_CROFFICE_TOOL_ALIGN_TO_SLIDE" file="icons/elementary/objectalignleft.svg" type="BINDATA" />
+      <include name="IDR_CROFFICE_SDK_CATALOG" file="script/sdk.json" type="BINDATA" />
     </includes>
     <messages first_id="31000">
       <message name="IDS_CROFFICE_OPEN" desc="Office editor: open">Open…</message>
@@ -108,6 +109,7 @@
       <message name="IDS_CROFFICE_SLIDE" desc="Office editor: slide">Slide</message>
       <message name="IDS_CROFFICE_OPENING" desc="Office editor: opening">Opening…</message>
       <message name="IDS_CROFFICE_SAVING" desc="Office editor: saving">Saving…</message>
+      <message name="IDS_CROFFICE_OPEN_TOO_DEEP" desc="Document opening error when XML nesting exceeds the parser limit">This document exceeds the supported XML nesting depth.</message>
       <message name="IDS_CROFFICE_OPEN_ERROR" desc="Office editor: open error">Could not open the Office document.</message>
       <message name="IDS_CROFFICE_SAVE_ERROR" desc="Office editor: save error">Could not save the document.</message>
       <message name="IDS_CROFFICE_CONFLICT" desc="Office editor: conflict">The file has changed on disk. Save a copy to keep your edits.</message>
@@ -125,6 +127,9 @@
       <message name="IDS_CROFFICE_NAVIGATION" desc="Page or slide navigation pane">Navigation pane</message>
       <message name="IDS_CROFFICE_FIT_WIDTH" desc="Fit document page width to the viewport">Fit to width</message>
       <message name="IDS_CROFFICE_ACTUAL_SIZE" desc="Display a page at 100 percent zoom">Actual size</message>
+      <message name="IDS_CROFFICE_PAGEREF_ABOVE" meaning="Word PAGEREF field result" desc="Relative page reference in a Word field">above</message>
+      <message name="IDS_CROFFICE_PAGEREF_BELOW" meaning="Word PAGEREF field result" desc="Relative page reference in a Word field">below</message>
+      <message name="IDS_CROFFICE_PAGEREF_ON_PAGE" meaning="Word PAGEREF field result" desc="Relative page reference in a Word field">on page <ph name="number">$1<ex>3</ex></ph></message>
       <message name="IDS_CROFFICE_PAGE_NUMBER" desc="Page number in document navigation">Page <ph name="number">$1<ex>3</ex></ph></message>
       <message name="IDS_CROFFICE_SLIDE_NUMBER" desc="Slide number in presentation navigation">Slide <ph name="number">$1<ex>3</ex></ph></message>
       <message name="IDS_CROFFICE_TOOLBARS" desc="Show or hide the standard and context toolbars">Show toolbars</message>
@@ -223,6 +228,10 @@
       <message name="IDS_CROFFICE_INCREASE_SPACING" desc="Writer toolbar command or dialog label">Increase paragraph spacing</message>
       <message name="IDS_CROFFICE_DECREASE_SPACING" desc="Writer toolbar command or dialog label">Decrease paragraph spacing</message>
       <message name="IDS_CROFFICE_LINE_SPACING" desc="Writer toolbar command or dialog label">Line spacing</message>
+      <message name="IDS_CROFFICE_STYLE_NORMAL" meaning="Word built-in paragraph style" desc="Built-in Word paragraph style name">Normal</message>
+      <message name="IDS_CROFFICE_STYLE_TITLE" meaning="Word built-in paragraph style" desc="Built-in Word paragraph style name">Title</message>
+      <message name="IDS_CROFFICE_STYLE_SUBTITLE" meaning="Word built-in paragraph style" desc="Built-in Word paragraph style name">Subtitle</message>
+      <message name="IDS_CROFFICE_STYLE_HEADING" meaning="Word built-in paragraph style" desc="Built-in Word paragraph style name">Heading <ph name="LEVEL">$1<ex>1</ex></ph></message>
       <message name="IDS_CROFFICE_PARAGRAPH_STYLE" desc="Writer toolbar command or dialog label">Paragraph style</message>
       <message name="IDS_CROFFICE_STYLE_FAILED" desc="Writer toolbar command or dialog label">The paragraph style could not be applied.</message>
       <message name="IDS_CROFFICE_UNDERLINE_SINGLE" desc="Writer underline menu item">Single underline</message>
@@ -241,24 +250,27 @@
       <message name="IDS_CROFFICE_CELL_BACKGROUND" desc="Spreadsheet cell background color">Cell background color</message>
       <message name="IDS_CROFFICE_FIT_SLIDE" desc="Fit and center the whole slide in the editing viewport">Fit slide to window</message>
       <message name="IDS_CROFFICE_PLAY_FROM_SLIDE" desc="Thumbnail context menu action that starts playback at this exact slide">Start slide show from this slide</message>
-      <message name="IDS_CROFFICE_AI_COMMAND" desc="Local Qwen document editing">Edit with Qwen</message>
-      <message name="IDS_CROFFICE_AI_WORD_HINT" desc="Local Qwen document editing">Describe the Word edit</message>
+      <message name="IDS_CROFFICE_CODEX_EDIT" desc="Codex Word editing">Edit with Codex</message>
+      <message name="IDS_CROFFICE_CODEX_FRESH" desc="Codex Word editing">Start a new conversation</message>
+      <message name="IDS_CROFFICE_CODEX_RECOVER" desc="Codex Word editing">Open the draft in a new document?</message>
+      <message name="IDS_CROFFICE_CODEX_MISSING" desc="Codex Word editing">Install Codex CLI to edit with Codex.</message>
+      <message name="IDS_CROFFICE_CODEX_LOGIN" desc="Codex Word editing">Run codex login, then try again.</message>
+      <message name="IDS_CROFFICE_CODEX_RESUME_FAILED" desc="Codex Word editing">Could not resume this conversation. Select “Start a new conversation” to continue.</message>
+      <message name="IDS_CROFFICE_CODEX_FAILED" desc="Codex Word editing">Codex could not complete the request. Try again.</message>
+      <message name="IDS_CROFFICE_AI_WORD_HINT" desc="Document editing">Describe the Word edit</message>
       <message name="IDS_CROFFICE_AI_ENABLE_EVEN" desc="Confirm a Word header or footer edit">Enable different odd and even headers and footers? Other even-page content will keep its current appearance.</message>
       <message name="IDS_CROFFICE_AI_REPLACE_STORY" desc="Confirm a Word header or footer edit">Replace the entire header or footer, including its fields, pictures and layout?</message>
-      <message name="IDS_CROFFICE_AI_PAGE_UNIT" desc="Unit selector for page setup values">Unit for values entered without a unit</message>
       <message name="IDS_CROFFICE_AI_PAGE_INVALID" desc="Page setup rejected by the Word engine">Cannot apply page setup. Check the dimensions and section protection.</message>
-      <message name="IDS_CROFFICE_AI_SHEET_HINT" desc="Local Qwen document editing">Specify the calculation, range and destination cell</message>
-      <message name="IDS_CROFFICE_AI_WORKING" desc="Local Qwen document editing">Interpreting…</message>
-      <message name="IDS_CROFFICE_AI_OFFLINE" desc="Local Qwen document editing">Could not load Qwen3.5. Set --qwen-model to a local text GGUF file.</message>
-      <message name="IDS_CROFFICE_AI_RESPONSE_ERROR" desc="Local Qwen document editing">Local AI inference failed. Try the instruction again.</message>
-      <message name="IDS_CROFFICE_AI_UNSUPPORTED" desc="Local Qwen document editing">This instruction is unsupported or needs more detail.</message>
-      <message name="IDS_CROFFICE_AI_SELECT_TEXT" desc="Local Qwen document editing">Select text in one editable paragraph first.</message>
-      <message name="IDS_CROFFICE_AI_TOO_LONG" desc="Local Qwen document editing">The instruction or resulting edit is too long.</message>
-      <message name="IDS_CROFFICE_AI_STALE" desc="Local Qwen document editing">The editing target changed. Send the instruction again.</message>
-      <message name="IDS_CROFFICE_AI_CELL_REJECTED" desc="Local Qwen document editing">The worksheet rejected the formula at the destination cell.</message>
-      <message name="IDS_CROFFICE_AI_NO_MATCH" desc="Local Qwen document editing">No matching text found.</message>
-      <message name="IDS_CROFFICE_AI_UNCHANGED" desc="Local Qwen document editing">The requested edit is already in place.</message>
-      <message name="IDS_CROFFICE_AI_APPLIED" desc="Local Qwen document editing">Edit applied.</message>
+      <message name="IDS_CROFFICE_CODEX_SLIDE_HINT" desc="Instruction field for editing the selected slide with Codex">Describe the slide edit</message>
+      <message name="IDS_CROFFICE_CODEX_SHEET_HINT" desc="Instruction field for editing spreadsheets with Codex">Describe the spreadsheet edit</message>
+      <message name="IDS_CROFFICE_AI_WORKING" desc="Document editing">Interpreting…</message>
+      <message name="IDS_CROFFICE_AI_UNSUPPORTED" desc="Document editing">This instruction is unsupported or needs more detail.</message>
+      <message name="IDS_CROFFICE_AI_TOO_LONG" desc="Document editing">The instruction or resulting edit is too long.</message>
+      <message name="IDS_CROFFICE_AI_STALE" desc="Document editing">The editing target changed. Send the instruction again.</message>
+      <message name="IDS_CROFFICE_AI_UNCHANGED" desc="Document editing">The requested edit is already in place.</message>
+      <message name="IDS_CROFFICE_SHEET_REPLACEMENTS" desc="Numbers of matching and modified Excel text cells">Matched <ph name="matched">$1<ex>5</ex></ph> · Replaced <ph name="replaced">$2<ex>4</ex></ph></message>
+      <message name="IDS_CROFFICE_PAGE_REPLACEMENTS" desc="Status after a literal replacement on one captured Word page. Count may be zero.">Replacements on page <ph name="page">$1<ex>3</ex></ph>: <ph name="count">$2<ex>4</ex></ph></message>
+      <message name="IDS_CROFFICE_AI_APPLIED" desc="Document editing">Edit applied.</message>
       <message name="IDS_CROFFICE_ACCEPT_ONE" desc="Office editing command or field">Accept a change…</message>
       <message name="IDS_CROFFICE_REJECT_ONE" desc="Office editing command or field">Reject a change…</message>
       <message name="IDS_CROFFICE_REVISION" desc="Office editing command or field">Tracked change</message>
@@ -361,6 +373,17 @@
       <message name="IDS_CROFFICE_TAB_NAME" desc="Document navigation or sheet tab command">Sheet name</message>
       <message name="IDS_CROFFICE_TAB_RGB" desc="Document navigation or sheet tab command">Color (#RRGGBB)</message>
       <message name="IDS_CROFFICE_TAB_FAILED" desc="Document navigation or sheet tab command">Could not update the worksheet. Check the sheet name and workbook protection.</message>
+      <message name="IDS_CROFFICE_RANGE_SIZE" desc="Dimensions of a selected worksheet range">Rows: <ph name="rows">$1<ex>1</ex></ph> × Columns: <ph name="columns">$2<ex>2</ex></ph></message>
+      <message name="IDS_CROFFICE_RANGE_STATS" desc="Statistics for numeric cells in the selected worksheet range">Count: <ph name="count">$1<ex>1</ex></ph> · Sum: <ph name="sum">$2<ex>2</ex></ph> · Average: <ph name="average">$3<ex>3</ex></ph></message>
+      <message name="IDS_CROFFICE_RANGE_COPY_TOO_LARGE" desc="Clipboard size limit for a worksheet range">The selection is too large to copy. Select a smaller range.</message>
+      <message name="IDS_CROFFICE_THEME_COLORS" desc="Toolbar color palette">Theme colors</message>
+      <message name="IDS_CROFFICE_STANDARD_COLORS" desc="Toolbar color palette">Standard colors</message>
+      <message name="IDS_CROFFICE_MORE_COLORS" desc="Toolbar color palette">More colors…</message>
+      <message name="IDS_CROFFICE_BOOKMARK_SELF_REFERENCE" desc="Word field result when a bookmark contains its own relative reference">Error! Not a valid bookmark self-reference.</message>
+      <message name="IDS_CROFFICE_CHART_OTHER" desc="Combined slice in a pie-of-pie or bar-of-pie chart">Other</message>
+      <message name="IDS_CROFFICE_VIEW_NORMAL" desc="Worksheet tab view command">Normal view</message>
+      <message name="IDS_CROFFICE_VIEW_LAYOUT" desc="Worksheet tab view command">Page layout view</message>
+      <message name="IDS_CROFFICE_VIEW_BREAKS" desc="Worksheet tab view command">Page break preview</message>
     </messages>
   </release>
 </grit>

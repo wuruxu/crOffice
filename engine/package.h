@@ -66,6 +66,7 @@ class Package {
   explicit Package(const PackageData& data);
   ~Package();
   bool Load();
+  static std::unique_ptr<Node> EmbeddedWordBody(const std::string& bytes);
   Node* Part(const std::string& path, bool opening_sheet = false);
   bool ReadWorksheetRows(const std::string& path, Node& sheet_data, bool retain, WorksheetRowVisitor visit,
                          std::optional<base::span<const size_t>> selected = std::nullopt);
@@ -78,6 +79,7 @@ class Package {
   const raw_ref<const PackageData> data;
   std::string main;
   bool signed_package = false;
+  bool main_depth_exceeded = false;
   std::map<std::string, std::unique_ptr<XmlPart>> xml;
  private:
   std::map<std::string, std::string> defaults_;

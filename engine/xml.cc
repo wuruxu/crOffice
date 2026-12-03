@@ -68,6 +68,7 @@ void Emit(const Node& node, std::string& out) {
 Ns Namespace(std::string_view uri) {
   if (uri == "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main") return Ns::kSheet2010;
   if (uri == "http://schemas.microsoft.com/office/excel/2006/main") return Ns::kExcel2006;
+  if (uri == "http://schemas.microsoft.com/office/drawing/2012/chart") return Ns::kChart2012;
   if (uri == "http://schemas.microsoft.com/office/drawing/2007/8/2/chart") return Ns::kChart2010;
   constexpr std::string_view trans = "http://schemas.openxmlformats.org/";
   constexpr std::string_view strict = "http://purl.oclc.org/ooxml/";
@@ -381,7 +382,8 @@ class RowSink final : public xml::WorksheetRowSink {
 };
 }  // namespace
 
-std::unique_ptr<XmlPart> XmlPart::Parse(const std::string& input, size_t budget, bool stream_rows, bool opening_sheet) {
+std::unique_ptr<XmlPart> XmlPart::Parse(const std::string& input, size_t budget, bool stream_rows, bool opening_sheet, bool* depth_exceeded) {
+  bool too_deep = false;
   const rust::Slice<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(input.data()), input.size());
   auto part = std::make_unique<XmlPart>();
   rust::Vec<xml::Token> tokens;
@@ -396,8 +398,9 @@ std::unique_ptr<XmlPart> XmlPart::Parse(const std::string& input, size_t budget,
       tokens = xml::worksheet_open(bytes, budget, part->nodes, sink);
     }
   } else {
-    tokens = stream_rows ? xml::worksheet_metadata(bytes, budget, part->nodes) : xml::tokenize(bytes, budget);
+    tokens = stream_rows ? xml::worksheet_metadata(bytes, budget, part->nodes) : xml::tokenize(bytes, budget, too_deep);
   }
+  if (depth_exceeded) *depth_exceeded = too_deep;
   if (tokens.empty()) return nullptr;
   part->streamed_rows = stream_rows;
   if (!stream_rows) part->nodes = tokens.size();

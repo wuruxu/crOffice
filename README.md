@@ -27,35 +27,23 @@ crOffice 是基于 Chromium Views 和 libcr 的 Linux 桌面 OOXML 编辑器。�
 
 包层按 ECMA-376 第二部分处理内容类型和内部关系。三种格式识别 Strict 和 Transitional 的主要命名空间。Word 正文及幻灯片形状遍历支持基本的 `mc:AlternateContent` 分支选择，选中分支中的段落按只读处理。当前实现覆盖上述编辑场景，完整的标记兼容性预处理、Office 扩展和跨应用版式一致性仍需逐项验证。[ECMA-376](https://ecma-international.org/publications-and-standards/standards/ecma-376/) · [微软 ISO/IEC 29500 实现说明](https://learn.microsoft.com/en-us/openspecs/office_standards/ms-oi29500/)
 
-## 用本机 Qwen 编辑
+## Codex 与 JavaScript SDK
 
-crOffice 将 llama.cpp 和 ggml 的 CPU 后端静态链接到可执行文件。准备 Qwen3.5-4B 的 Q4_K_M 文本 GGUF 权重，启动时指定模型文件。例如：
+Word、Excel 和 Slide 状态栏的“使用 Codex 编辑”入口可调用本机已登录的 Codex CLI。Codex 可查询当前文档类型的 SDK 清单，再直接返回 JavaScript 源码。crOffice 在 V8 中对文档快照执行脚本，并在提交前核对原标签和版本。执行期间切换到其他标签，结果会在回到原标签时处理。
 
-```sh
-out/debian/crOffice --qwen-model=/path/to/Qwen3.5-4B-Q4_K_M.gguf
+开发者参考见 `script/API.md`，类型声明见 `script/office.d.ts`。应用随包读取 `script/sdk.json`。更新接口后运行 `python3 script/generate_sdk.py` 同步参考文档和类型声明；使用 `--check` 校验产物，并检查 JS 接口与类型声明是否匹配。
+
+在 Word 中，可用 `page.replaceAll("WTL", "newWTL", {occurrence: "even", wholeWord: true})` 只替换当前页的偶数次整词匹配。在 `doc.sync()` 后读取返回对象的 `matched`、`replaced` 和 `pageNumber`。Excel 区域可以通过 `setFormat({numberFormat: "0.00%", horizontalAlignment: "center", wrapText: true})` 修改显示格式，通过 `summarize(["sum", "average", "count"])` 获取数值汇总。
+
+在 PPTX 中，**Ctrl+Alt+J** 和 Codex 使用同一套 Slide 接口。下面的脚本替换发出指令时选中的幻灯片里的文字，可一次撤销。
+
+```js
+await office.slides.run(deck => {
+  const slide = deck.getSelectedSlide();
+  slide.replaceAll("旧产品名", "新产品名");
+  deck.sync();
+});
 ```
-
-也可以将权重放到可执行文件旁的 `models/croffice-qwen.gguf`，以后直接启动 crOffice。权重单独分发。[Qwen3.5-4B GGUF 模型](https://huggingface.co/ggml-org/Qwen3.5-4B-GGUF/tree/main)
-
-Linux x64 发行包应将 `croffice_qwen_v3` 与 `crOffice` 放在同一目录，并保留可执行权限。AI 子进程在支持 x86-64-v3 的机器上自动执行这个优化版本。较旧的 CPU 或缺少该文件的安装会使用内置通用后端。首次使用 AI 时，日志中的 `Qwen CPU backend` 会显示实际选择。
-
-在 Word 或 Excel 状态栏点击 **用 Qwen 编辑**，输入一条指令，按 Enter。首次打开输入框时，主进程启动同一可执行文件的 `--ai-service` 模式，通过 Mojo 通知子进程预热当前文档类型。子进程复用模型权重，分别缓存 Word 和 Excel 固定系统提示词的推理状态。发送指令后，每条指令在独立上下文中恢复对应前缀并处理用户输入。主进程校验返回的 JSON、编辑目标和文档版本，再调用原生引擎。切换或关闭标签会取消待处理的请求。每次有改动的指令可用 Ctrl+Z 一次撤销，Ctrl+S 保存。
-
-| 场景 | 可试用的指令 | 操作范围 |
-| --- | --- | --- |
-| Word 文字格式 | 把当前段落中的“属性”加粗 | 在选区、当前段落或当前行内开启或取消粗体、斜体、下划线、删除线和黄色高亮，每次一种格式。 |
-| Word 文字替换 | 把当前行中的“第一版”替换为“第二版” | 精确匹配范围内的全部原文，也可以明确要求替换整个范围。 |
-| Word 追加文字 | 在当前段落末尾添加“我的时间” | 在所指范围的末尾插入一次，保留原文。 |
-| Word 当前页替换 | 当前页面中 'Contents' 改成 ‘我的目录' | 在打开指令框时窗口顶部所在的物理页内，替换全部匹配文字。 |
-| Word 页眉页脚文字 | 把文件的页眉修改成 ABCD；把本节偶数页眉中的“草稿”替换为“正式版” | 作用于各节默认页眉、当前节或指定的首页与偶数页版本。“所有页眉”覆盖各节已启用的版本。 |
-| Word 页眉页脚格式 | 第一页页眉加粗；把第一页页脚字体改为 Noto，字号 10 磅 | “第一页”指文件首页，“本节首页”取光标所在节。字体与字号可以一次提交和撤销。 |
-| Word 节页面设置 | 把页边距设为 5pt；本节改成 A4 横向，上下页边距 2 厘米，左右 2.5 厘米 | 默认修改打开指令框时正在浏览的页面所属节。明确写“全文”或“所有节”时修改各节，一条组合指令只需撤销一次。 |
-| Word 页眉页脚距离 | 全文页眉距顶端 12 毫米，页脚距底端 1 厘米 | 修改页眉或页脚与纸张边缘的距离，保留文字、图片和域。 |
-| Excel 汇总 | 将 B2 到 B20 的平均值写入 B21 | 在当前工作表指定数据区域和目标单元格。支持 SUM、AVERAGE、MIN、MAX 和 COUNT，结果以公式写入。 |
-
-页面设置支持 A4、Letter、横向、纵向，以及单边、成对或四边页边距。数值支持 pt（磅）、cm（厘米）、mm（毫米）、in（英寸）。例如 `Set the left margin to 0.5 inches`。省略单位时，选择一次单位后整条指令才会应用，已经写明单位的数值沿用原单位。AI 服务直接解析这些页面设置指令。
-
-操作当前段落或当前行时，将光标放在可编辑段落内即可。当前段落包含跨页部分。当前行取打开指令框时光标所在的视觉行，行末追加会保留手动换行符。未指定范围时使用原选区。
 
 ## Word JavaScript 脚本
 
@@ -86,7 +74,7 @@ await office.word.run(async doc => {
 | `range.font.color`、`highlight`、`strike` | 颜色写成 `"#3366CC"`，删除线使用布尔值。高亮使用 Word 颜色名，例如 `"yellow"` 或 `"darkGreen"`，赋 `null` 或 `"none"` 可清除。读取高亮时，`"none"` 表示没有高亮，`null` 表示选区内格式混合。 |
 | `p.setParagraphFormat({...})` | 支持 `leftIndent`、`rightIndent`、`firstLineIndent`、`hangingIndent`、`spaceBefore`、`spaceAfter`，单位为磅。左右侧也可分别用 `leftIndentCharacters`、`rightIndentCharacters` 按字符设置，同一侧每次选择一种单位。首行和悬挂缩进择一设置。`lineSpacing` 为倍数，`lineSpacingPoints` 为固定磅数，择一设置。`keepWithNext` 和 `pageBreakBefore` 为布尔值。用 `p.paragraphFormat` 读取同步后的值。 |
 | `doc.getCurrentPage()` | 按启动脚本时窗口顶部对应的物理页取范围，`number` 从 1 开始，`sectionIndex` 从 0 开始。`getRanges()` 返回这一页实际排出的段落片段，包括表格文字，跳过续页重复的表头。脚本执行期间沿用这次分页快照。 |
-| `doc.sections[i].getHeader(kind)`、`getFooter(kind)` | `kind` 可为 `"default"`、`"first"` 或 `"even"`，省略时为 `"default"`。用 `getParagraphs()` 访问对应部件，空数组表示没有可访问的段落。直接修改共享部件会影响引用它的各节。调用 `makeIndependent()` 后同步，再获取段落，可创建或分离当前节的部件。分离首页时会启用本节的首页页眉页脚，并保留另一侧原本显示的内容。偶数页的显示遵循文档已有的奇偶页设置。 |
+| `doc.sections[i].getHeader(kind)`、`getFooter(kind)` | `kind` 可为 `"default"`、`"first"` 或 `"even"`，省略时为 `"default"`。用 `getParagraphs()` 访问对应部件，空数组表示没有可访问的段落。直接修改共享部件会影响引用它的各节。调用 `makeIndependent()` 后同步，再获取段落，可创建或分离当前节的部件。分离首页时会启用本节的首页页眉页脚，并保留另一侧原本显示的内容。用 `setText(text)` 替换本节指定页眉或页脚的全部内容。覆盖图片、域等复杂内容，或首次启用奇偶页区分时，编辑器会要求确认。 |
 
 将浏览页内的 Windows 设为黄色高亮和粗体，选区和光标可以在其他页。
 

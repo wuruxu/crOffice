@@ -1,0 +1,16 @@
+Name: eotrs
+URL: https://github.com/reductoai/eotrs
+Version: 0.1.0
+Revision: 74d94f1b3ec267b3b82b02587f4222ff3052fff9
+License: MPL-2.0
+License File: LICENSE
+Shipped: yes
+Security Critical: yes
+
+Description:
+Embedded OpenType and MicroType Express decoding for PowerPoint fonts.
+Copyright Reducto AI. Based on libeot by Brennan T. Vincent and Monotype's LZCOMP.
+
+Local Modifications:
+Limit decompressed blocks, tables and glyphs to the document font budget.
+Validate copy lengths and point counts before allocating or copying.

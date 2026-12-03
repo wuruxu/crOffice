@@ -59,7 +59,7 @@ std::chrono::year_month_day ExcelCalendarDate(double serial, bool date1904);
 std::optional<std::string> ExcelTimestamp(double serial, bool date1904);
 std::optional<double> ExcelDateSerial(std::string_view iso, bool date1904);
 
-enum class Aggregate { kSum, kAverage, kMin, kMax, kCount, kCountA, kCountIf, kSumIf, kCountIfs, kRound, kMod, kLen, kTrim, kHyperlink, kFind, kSearch, kLeft, kRight, kVLookup, kHLookup, kXLookup, kIndex, kMatch, kXMatch, kFilter, kRow, kColumn, kIndirect, kToday, kDate, kDay, kMonth, kYear, kMid, kReplace, kCountBlank, kAverageIf, kAverageIfs, kSumIfs, kSubtotal, kAnd, kOr, kNot, kIsBlank, kIsNumber, kIsText, kIsError, kIsNa, kIf, kIfError, kIfNa, kArithmetic, kUnevaluated };
+enum class Aggregate { kSum, kSumProduct, kAverage, kMin, kMax, kCount, kCountA, kCountIf, kSumIf, kCountIfs, kAbs, kSign, kRound, kRoundUp, kRoundDown, kInt, kTrunc, kMod, kText, kLen, kTrim, kHyperlink, kFind, kSearch, kRegexTest, kRegexExtract, kRegexReplace, kSingle, kLeft, kRight, kVLookup, kHLookup, kXLookup, kIndex, kMatch, kXMatch, kFilter, kUnique, kSort, kSortBy, kSequence, kHStack, kVStack, kTranspose, kGetPivotData, kTake, kDrop, kRows, kColumns, kRow, kColumn, kIndirect, kOffset, kRange, kIndexAreas, kToday, kNow, kWorkday, kNetworkdays, kWorkdayIntl, kNetworkdaysIntl, kDate, kEDate, kEoMonth, kDay, kMonth, kYear, kMid, kReplace, kCountBlank, kAverageIf, kAverageIfs, kSumIfs, kSubtotal, kAggregate, kLet, kLetVariable, kTextSplit, kTextJoin, kAnd, kOr, kNot, kIsBlank, kIsNumber, kIsText, kIsError, kIsNa, kIfs, kSwitch, kIf, kIfError, kIfNa, kArithmetic, kUnevaluated };
 enum class SheetValue { kBlank, kNumber, kText, kDate, kOther, kError, kFormula };
 
 struct FormulaResult;
@@ -96,6 +96,7 @@ struct SheetCommand {
   // Numeric arguments produced by ROW() or ROW(table[@column]).
   std::vector<size_t> current_row_arguments;
   bool needs_reference_origin = false;
+  bool variable_may_spill = false;
   bool MaySpill() const;
   std::string Formula() const;
   std::string StorageFormula() const;
@@ -112,7 +113,11 @@ struct CellBoundReference {
   static std::optional<CellBoundReference> Parse(std::string_view token);
 };
 
+bool CompareCellNumber(std::string_view comparison, long double value, double first, double second, bool fallback);
+
 using SheetOperand = std::variant<std::monostate, double, std::u16string, bool>;
+
+std::string_view ApplySheetOperator(SheetCommand::Operator op, std::vector<SheetOperand>& operands);
 
 // A missing result means this engine cannot evaluate the expression.
 struct FormulaResult {

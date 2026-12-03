@@ -8,6 +8,8 @@
 #include <cmath>
 #include <numbers>
 
+#include <libxml/HTMLparser.h>
+
 #include "third_party/skia/include/core/SkPathBuilder.h"
 #include <tuple>
 
@@ -28,6 +30,11 @@
 
 namespace croffice::ooxml {
 void InheritWordNamespaces(Node& child, const Node& wrapper);
+std::string Model::FormXmlTarget::Value() const {
+  if (attribute.empty()) return element->Value();
+  for (const auto& a : element->attrs) if (a.name == attribute && a.uri == uri) return a.value;
+  return {};
+}
 namespace {
 std::string Val(Node* n, std::string_view key = "val") { return Attr(n, key, W); }
 // Strict documents may express the same distance as "612pt" or "8.5in".
@@ -170,8 +177,21 @@ constexpr WordUnderlinePattern kWordUnderlines[] = {
     {"dotDotDash", LinePattern::kDotDotDash}, {"dashDotDotHeavy", LinePattern::kDotDotDash, true},
     {"wave", LinePattern::kWavy}, {"wavyHeavy", LinePattern::kWavy, true}, {"wavyDouble", LinePattern::kDoubleWave}};
 
+CellBorder ReadWordBorder(Node* line, const WordTheme& theme);
+
+ParagraphBorder ReadTextBorder(Node* node, const WordTheme& theme) {
+  return {ReadWordBorder(node, theme), Units(Val(node, "space"), 1, 0, 0, 31), Val(node),
+          !Val(node, "shadow").empty() && On(Val(node, "shadow")),
+          !Val(node, "frame").empty() && On(Val(node, "frame"))};
+}
+
 void RunProps(Node* props, bool style, Run& run, const WordTheme& theme) {
   if (!props) return;
+  if (auto* node = props->First(W, "bdr")) {
+    auto border = ReadTextBorder(node, theme);
+    if (border.edge.kind == CellBorder::kAbsent || border.edge.kind == CellBorder::kNil) run.character_border.reset();
+    else run.character_border = std::make_shared<ParagraphBorder>(std::move(border));
+  }
   for (auto [tag, flag] : {std::pair{"b", &run.bold}, {"bCs", &run.complex_bold}, {"i", &run.italic}, {"iCs", &run.complex_italic}, {"caps", &run.all_caps}, {"smallCaps", &run.small_caps}, {"vanish", &run.hidden}, {"strike", &run.strike}}) {
     if (auto* value = props->First(W, tag)) {
       bool enable = On(Val(value));
@@ -187,6 +207,11 @@ void RunProps(Node* props, bool style, Run& run, const WordTheme& theme) {
     run.double_strike = On(Val(value));
     if (run.double_strike) run.strike = false;
   } else if (run.strike && props->First(W, "strike")) run.double_strike = false;
+  if (auto* layout = props->First(W, "eastAsianLayout")) {
+    auto flag = Val(layout, "combine");
+    if (!flag.empty() && On(flag)) run.combined.emplace(Val(layout, "id"), Val(layout, "combineBrackets"));
+    else run.combined.reset();
+  }
   if (auto* fit = props->First(W, "fitText")) {
     int id = 0, width;
     const auto raw_id = Val(fit, "id");
@@ -270,7 +295,6 @@ void RunProps(Node* props, bool style, Run& run, const WordTheme& theme) {
       ? run.complex_half_points : run.half_points;
   if (size) run.size = std::clamp((size * 2 + 1) / 3, 1, 512);
 }
-CellBorder ReadWordBorder(Node* line, const WordTheme& theme);
 
 ParagraphFormat::TabStop::Leader ReadTabLeader(Node* tab) {
   using Leader = ParagraphFormat::TabStop::Leader;
@@ -290,6 +314,11 @@ void ParagraphProps(Node* props, Block& block, const WordTheme& theme) {
     for (const auto& attr : node->attrs)
       if (Namespace(attr.uri) == W) frame->properties[attr.name.substr(attr.name.rfind(':') + 1)] = attr.value;
     auto distance = [&](const char* key) { return TwipUnits(Val(node, key), 15, 0, -100000, 100000); };
+    const auto drop = Val(node, "dropCap");
+    if (drop == "drop" || drop == "margin") {
+      frame->drop_lines = Units(Val(node, "lines"), 1, 1, 1, 10);
+      frame->margin_cap = drop == "margin";
+    }
     frame->width = distance("w");
     frame->height = distance("h");
     frame->x = distance("x");
@@ -305,6 +334,7 @@ void ParagraphProps(Node* props, Block& block, const WordTheme& theme) {
     block.frame = std::move(frame);
   }
   if (auto* flag = First(props, W, "suppressAutoHyphens")) block.suppress_hyphens = On(Val(flag));
+  if (auto* flag = First(props, W, "kinsoku")) block.relax_east_asian_breaks = !On(Val(flag));
   if (auto* flag = First(props, W, "overflowPunct")) block.hang_punctuation = On(Val(flag));
   if (auto* wrap = First(props, W, "wordWrap")) block.break_latin_words = !On(Val(wrap));
   if (auto* snap = First(props, W, "snapToGrid")) block.snap_lines = On(Val(snap));
@@ -317,14 +347,7 @@ void ParagraphProps(Node* props, Block& block, const WordTheme& theme) {
     auto edges = block.paragraph_borders ? *block.paragraph_borders : ParagraphBorders{};
     constexpr std::array names{"left", "right", "top", "bottom", "between", "bar"};
     for (size_t side = 0; side < edges.size(); ++side) {
-      if (auto* border = borders->First(W, names[side])) {
-        auto& item = edges[side];
-        item.edge = ReadWordBorder(border, theme);
-        item.space = Units(Val(border, "space"), 1, 0, 0, 31);
-        item.style = Val(border);
-        item.shadow = !Val(border, "shadow").empty() && On(Val(border, "shadow"));
-        item.frame = !Val(border, "frame").empty() && On(Val(border, "frame"));
-      }
+      if (auto* border = borders->First(W, names[side])) edges[side] = ReadTextBorder(border, theme);
     }
     block.paragraph_borders = std::make_shared<ParagraphBorders>(std::move(edges));
   }
@@ -346,7 +369,12 @@ void ParagraphProps(Node* props, Block& block, const WordTheme& theme) {
   if (auto* contextual = First(props, W, "contextualSpacing")) block.contextual_spacing = On(Val(contextual));
   if (auto* adjust = First(props, W, "adjustRightInd")) block.adjust_right_indent = On(Val(adjust));
   if (auto* mirror = First(props, W, "mirrorIndents")) block.mirror_indents = On(Val(mirror));
-  if (auto* align = First(props, W, "textAlignment")) block.baseline_text_alignment = Val(align) == "baseline";
+  if (auto* align = First(props, W, "textAlignment")) {
+    using Align = ParagraphFormat::TextAlignment;
+    const auto value = Val(align);
+    block.text_alignment = value == "top" ? Align::kTop : value == "center" ? Align::kCenter :
+                           value == "bottom" ? Align::kBottom : value == "baseline" ? Align::kBaseline : Align::kAuto;
+  }
   if (auto* bidi = First(props, W, "bidi")) block.bidi = On(Val(bidi));
   if (auto* ind = First(props, W, "ind")) {
     for (bool rtl : {false, true}) {
@@ -428,7 +456,42 @@ std::u16string StyleKey(std::string_view name) {
   return base::i18n::FoldCase(base::UTF8ToUTF16(name));
 }
 
+using WordProperties = std::map<std::u16string, std::shared_ptr<const std::u16string>>;
+
+WordProperties ReadWordProperties(Package& package) {
+  Relationships links;
+  WordProperties properties;
+  if (!package.ReadLinks("", links)) return properties;
+  for (const auto& [id, link] : links) {
+    if (link.external) continue;
+    const bool core = link.type == "http://schemas.openxmlformats.org/package/2006/relationships/metadata/core-properties";
+    const bool custom = link.Is("custom-properties");
+    if (!core && !custom && !link.Is("extended-properties")) continue;
+    auto* part = package.Part(link.target);
+    if (!part) continue;
+    for (const auto& item : part->children) {
+      if (item->name.empty()) continue;
+      auto name = custom ? item->Attr("name") : std::string(item->Local());
+      Node* value = item.get();
+      if (custom) {
+        if (item->Local() != "property") continue;
+        value = nullptr;
+        for (const auto& v : item->children) if (!v->name.empty()) { value = v.get(); break; }
+      } else if (core) {
+        if (name == "creator") name = "Author";
+        else if (name == "description") name = "Comments";
+        else if (name == "lastModifiedBy") name = "LastSavedBy";
+        else if (name == "revision") name = "RevisionNumber";
+      }
+      if (value && !name.empty() && std::ranges::none_of(value->children, [](const auto& v) { return !v->name.empty(); }))
+        properties[StyleKey(name)] = std::make_shared<const std::u16string>(base::UTF8ToUTF16(value->Value()));
+    }
+  }
+  return properties;
+}
+
 struct Styles {
+  mutable std::optional<WordFieldLocale> formula_locale;
   Styles(Node* root, WordTheme fonts, Node* numbering, Node* font_table) : theme(std::move(fonts)) {
     if (font_table) {
       for (auto* font : font_table->All(W, "font")) {
@@ -479,10 +542,14 @@ struct Styles {
       RunProps((*it)->First(W, "rPr"), true, run, theme);
       if (block) {
         ParagraphProps((*it)->First(W, "pPr"), *block, theme);
+        if (First((*it)->First(W, "pPr"), W, "outlineLvl")) block->style_outline = block->outline;
         auto name = base::ToLowerASCII(Val((*it)->First(W, "name")));
+        if (name == "title" || base::EqualsCaseInsensitiveASCII(Val(*it, "styleId"), "Title"))
+          block->title_style = true;
         if (name.size() == 9 && name.starts_with("heading ") && name[8] >= '1' && name[8] <= '9') {
           block->heading_style = true;
-          if (block->outline == 9) block->outline = name[8] - '1';
+          if (!First((*it)->First(W, "pPr"), W, "outlineLvl") && block->style_outline == 9)
+            block->style_outline = block->outline = name[8] - '1';
         }
       }
     }
@@ -500,7 +567,10 @@ struct Styles {
       block.hang_punctuation = true;
       block.default_tab = default_tab;
       block.compression = compression;
+      block.page_rgb = page_rgb;
+      block.yen_for_backslash = yen_for_backslash;
       block.space_for_underline = space_for_underline;
+      block.split_page_break_mark = split_page_break_mark;
       block.trim_underlined_spaces = trim_underlined_spaces;
       block.justify_soft_breaks = justify_soft_breaks;
       block.balance_space_width = balance_space_width;
@@ -586,9 +656,14 @@ struct Styles {
   std::map<std::string, Node*> abstracts;
   std::map<int, Node*> numbers;
   std::shared_ptr<WordFonts> embedded_fonts;
+  mutable std::optional<WordProperties> properties;
+  std::map<std::string, std::shared_ptr<std::pair<std::u16string, std::u16string>>> prohibited;
+  bool strict_japanese = false;
   WordTheme theme;
   std::string integral_limits, nary_limits;
   std::string math_family = "Cambria Math", math_alignment = "centerGroup", break_binary, break_subtraction;
+  bool display_math_defaults = true;
+  int math_left_margin = 0, math_right_margin = 0;
   int math_wrap_indent = 96;
   bool math_wrap_right = false, small_fractions = false;
   mutable std::map<std::string, std::string> math_fonts;
@@ -599,7 +674,9 @@ struct Styles {
   }
   Run base;
   ParagraphFormat::Compression compression = ParagraphFormat::Compression::kNone;
-  bool space_for_underline = false;
+  uint32_t page_rgb = 0xffffff;
+  bool yen_for_backslash = false;
+  bool space_for_underline = false, split_page_break_mark = false;
   bool trim_underlined_spaces = true;
   bool justify_soft_breaks = true, balance_space_width = false;
   int default_tab = 48;
@@ -631,6 +708,10 @@ void CollectWordObjects(Node* node, InlineObjects& objects) {
   if ((node->uri == "urn:schemas-microsoft-com:vml" && node->Local() == "shape") ||
       (node->uri == kWps && node->Local() == "wsp"))
     objects.shapes.push_back(node);
+  if (node->uri == kWps && node->Local() == "linkedTxbx") {
+    objects.boxes.push_back(node);
+    return;
+  }
   if (node->Is(W, "txbxContent")) {
     Node* parent = node->parent;
     if (parent && ((parent->uri == "urn:schemas-microsoft-com:vml" && parent->Local() == "textbox") ||
@@ -687,6 +768,40 @@ void ReadObjectPreview(Model& model, Node* object, const Run& run, Block& block)
 
 std::optional<uint32_t> ShapePaint(Node* props, Node* ref, const WordTheme& theme);
 
+std::optional<uint32_t> WordDrawingColor(Node* color, const WordTheme& theme) {
+  if (!color) return {};
+  std::optional<uint32_t> rgb;
+  if (color->Is(A, "srgbClr")) rgb = ReadRgb(color->Attr("val"));
+  else if (color->Is(A, "prstClr")) rgb = PresetColor(color->Attr("val"));
+  else if (color->Is(A, "sysClr")) rgb = ReadRgb(color->Attr("lastClr"));
+  else if (color->Is(A, "schemeClr")) {
+    auto key = Attr(color, "val");
+    if (key == "tx1") key = "text1";
+    if (key == "tx2") key = "text2";
+    if (key == "bg1") key = "background1";
+    if (key == "bg2") key = "background2";
+    if (key == "lt1") key = "light1";
+    if (key == "dk1") key = "dark1";
+    if (key == "lt2") key = "light2";
+    if (key == "dk2") key = "dark2";
+    auto found = theme.colors.find(key);
+    if (found == theme.colors.end()) return {};
+    rgb = found->second;
+  } else rgb = DrawingComponentColor(color);
+  if (!rgb) return {};
+  return ApplyDrawingColorTransforms(color, SK_ColorBLACK | *rgb);
+}
+
+WordRelativeSize ReadRelativeSize(Node* anchor) {
+  constexpr std::string_view ns = "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing";
+  auto read = [&](const char* container, const char* field) {
+    auto* node = DrawingChild(anchor, container, ns);
+    return WordRelativeSize::Axis{Attr(node, "relativeFrom"),
+        DrawingPercent(Value(DrawingChild(node, field, ns)), 0, 0, 1000)};
+  };
+  return {read("sizeRelH", "pctWidth"), read("sizeRelV", "pctHeight")};
+}
+
 void ReadPicture(Model& model, Node* drawing, size_t before_run, Block& block, int position, const WordTheme& theme) {
   Node* shape = DrawingChild(drawing, "inline",
       "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
@@ -722,9 +837,16 @@ void ReadPicture(Model& model, Node* drawing, size_t before_run, Block& block, i
   Node* extent = DrawingChild(shape, "extent", shape->uri);
   gfx::Size size(Units(Attr(extent, "cx"), 9525, 0, 0, 8192),
                  Units(Attr(extent, "cy"), 9525, 0, 0, 8192));
+  auto relative = floating ? ReadRelativeSize(shape) : WordRelativeSize{};
+  if (floating && size.IsEmpty()) {
+    const auto fallback = relative.Resolve(WordSection{}, 1, size);
+    if (!size.width()) size.set_width(fallback.width());
+    if (!size.height()) size.set_height(fallback.height());
+  }
   if (size.IsEmpty()) return;
   InlinePicture image{target, size, base::UTF8ToUTF16(Attr(DrawingChild(shape, "docPr", shape->uri), "descr")),
                       before_run, PictureSource(fill)};
+  ReadPictureEffects(image, blip, [&](Node* node) { return WordDrawingColor(node, theme); });
   image.svg_part = std::move(svg);
   image.chart = std::move(chart);
   if (diagram_ids) {
@@ -747,6 +869,7 @@ void ReadPicture(Model& model, Node* drawing, size_t before_run, Block& block, i
   auto& object = block.floating_pictures.emplace_back();
   object.allow_overlap = shape->Attr("allowOverlap").empty() || On(shape->Attr("allowOverlap"));
   object.layout_in_cell = !shape->Attr("layoutInCell").empty() && On(shape->Attr("layoutInCell"));
+  object.relative_size = std::move(relative);
   object.image = std::move(image);
   auto axis = [&](const char* tag, FloatingPicture::Axis& axis) {
     auto* pos = child(shape, tag);
@@ -913,6 +1036,7 @@ struct WordField {
   std::shared_ptr<WordFormChoices> text_input;
   bool has_cached_text = false;
   std::shared_ptr<size_t> reference_length;
+  std::shared_ptr<WordPropertyField> property;
   std::string button_target;
   bool button_displayed = false, macro_button = false, suppress_button = false;
   std::vector<std::pair<size_t, size_t>> hidden_instruction;
@@ -922,6 +1046,8 @@ struct WordField {
   raw_ptr<Node> instruction_run = nullptr;
   Bookmark position{};
   raw_ptr<Node> separator = nullptr;
+  std::map<size_t, std::string> condition_refs;
+  bool unsupported_condition = false;
 };
 
 std::vector<std::string_view> FieldTokens(std::string_view code) {
@@ -942,15 +1068,55 @@ std::vector<std::string_view> FieldTokens(std::string_view code) {
   return tokens;
 }
 
-void CollectIndexField(Model& model, const WordField& field, Node* end) {
+bool ReadingCondition(const WordField& field) {
+  auto code = base::TrimWhitespaceASCII(std::string_view(field.instruction), base::TRIM_LEADING);
+  return !field.result && base::EqualsCaseInsensitiveASCII(code.substr(0, code.find_first_of(base::kWhitespaceASCII)), "IF");
+}
+
+// Keep the nested field in the package. Its bookmark is resolved when Word
+// fields are refreshed, including when the existing result spans several runs.
+void FinishConditionOperand(WordField& parent, WordField& nested) {
+  const auto words = FieldTokens(nested.instruction);
+  bool valid = !nested.locked && words.size() >= 2 && base::EqualsCaseInsensitiveASCII(words[0], "REF");
+  for (size_t i = 2; valid && i < words.size(); ++i) {
+    if (base::EqualsCaseInsensitiveASCII(words[i], "\\h")) continue;
+    valid = words[i] == "\\*" && ++i < words.size() && base::EqualsCaseInsensitiveASCII(words[i], "MERGEFORMAT");
+  }
+  if (valid) parent.condition_refs.emplace(parent.instruction.size(), words[1]);
+  else parent.unsupported_condition = true;
+  parent.instruction += '@';
+  nested.emitted = true;
+}
+
+void CollectEntryField(Model& model, const WordField& field, Node* end) {
   if (model.page_story || !field.start) return;
   const auto tokens = FieldTokens(field.instruction);
   if (tokens.empty()) return;
   const bool entry = base::EqualsCaseInsensitiveASCII(tokens[0], "XE");
-  if (!entry && !base::EqualsCaseInsensitiveASCII(tokens[0], "INDEX")) return;
+  const bool contents = base::EqualsCaseInsensitiveASCII(tokens[0], "TC");
+  if (!entry && !contents && !base::EqualsCaseInsensitiveASCII(tokens[0], "INDEX")) return;
   Node* owner = field.start;
   while (owner && !owner->Is(W, "body") && !owner->Is(W, "txbxContent")) owner = owner->parent;
   if (!owner || !owner->Is(W, "body")) return;
+  if (contents) {
+    if (tokens.size() < 2 || tokens[1].empty()) return;
+    Model::ContentsEntry item{field.start, field.position, std::string(tokens[1]), "C"};
+    for (size_t i = 2; i < tokens.size(); ++i) {
+      const auto option = base::ToLowerASCII(tokens[i]);
+      if (option == "\\n") item.omit_page = true;
+      else if (option == "\\f" && i + 1 < tokens.size()) item.type = tokens[++i];
+      else if (option == "\\l" && i + 1 < tokens.size()) {
+        if (!base::StringToInt(tokens[++i], &item.level) || item.level < 1 || item.level > 9) return;
+      } else return;
+    }
+    Node* paragraph = field.start;
+    while (paragraph && !paragraph->Is(W, "p")) paragraph = paragraph->parent;
+    if (paragraph) {
+      model.doc->contents_entry_positions.push_back(field.position);
+      model.contents_entries[paragraph].push_back(std::move(item));
+    }
+    return;
+  }
   if (!entry) {
     auto* separator = field.start->Is(W, "fldSimple") ? field.start.get() : field.separator.get();
     if (field.locked || !separator) model.unsupported_index = true;
@@ -960,6 +1126,7 @@ void CollectIndexField(Model& model, const WordField& field, Node* end) {
   if (tokens.size() < 2 || tokens[1].empty()) return;
   bool bold = false, italic = false;
   std::string cross_reference, range_bookmark;
+  std::optional<std::string> type;
   for (size_t i = 2; i < tokens.size(); ++i) {
     const auto option = tokens[i];
     if (base::EqualsCaseInsensitiveASCII(option, "\\b")) bold = true;
@@ -968,6 +1135,8 @@ void CollectIndexField(Model& model, const WordField& field, Node* end) {
       cross_reference = tokens[++i];
     else if (base::EqualsCaseInsensitiveASCII(option, "\\r") && i + 1 < tokens.size())
       range_bookmark = tokens[++i];
+    else if (base::EqualsCaseInsensitiveASCII(option, "\\f") && i + 1 < tokens.size())
+      type = tokens[++i];
     else { model.unsupported_index = true; return; }
   }
   auto levels = base::SplitString(tokens[1], ":", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
@@ -975,7 +1144,8 @@ void CollectIndexField(Model& model, const WordField& field, Node* end) {
     model.unsupported_index = true;
     return;
   }
-  model.doc->index_entries.push_back({std::move(levels), field.position, bold, italic, std::move(cross_reference), std::move(range_bookmark)});
+  model.index_entry_fields.push_back(field.start);
+  model.doc->index_entries.push_back({std::move(levels), field.position, bold, italic, std::move(cross_reference), std::move(range_bookmark), std::move(type)});
 }
 
 void SetWordLink(Block& block, Run& run, std::string target, std::string_view tooltip = {}) {
@@ -1135,28 +1305,209 @@ void BindCaptionField(const WordField& field, Run& run) {
   }
 }
 
-void AddMissingCaptionResult(Model& model, const WordField& field, Node* anchor, Block& block, Binding& binding, const Run& style) {
-  if (!field.caption || field.emitted || style.hidden) return;
-  auto& run = block.runs.emplace_back(style);
-  run.text.clear();
-  BindCaptionField(field, run);
-  run.field_content = true;
-  run.missing_field_separator = !field.result;
-  if (model.page_story && field.caption->style_ref && !field.locked)
-    model.story_section_fields.emplace(anchor, field.start.get());
-  binding.leaves.push_back(anchor);
-  block.editable = false;
+Node* Word15Child(Node* properties, std::string_view name) {
+  if (properties) for (const auto& child : properties->children)
+    if (child->uri == "http://schemas.microsoft.com/office/word/2012/wordml" && child->Local() == name) return child.get();
+  return nullptr;
 }
 
-bool WritableForm(Model& model, Node* node) {
+Node* FormMapping(Node* properties) {
+  auto* binding = First(properties, W, "dataBinding");
+  return binding ? binding : Word15Child(properties, "dataBinding");
+}
+
+std::string MappingAttribute(Node* binding, std::string_view key) {
+  auto value = Val(binding, key);
+  if (value.empty() && binding && Namespace(binding->uri) != W) return ExtensionAttribute(binding, binding->uri, key);
+  return value;
+}
+
+struct RepeatPath {
+  const std::set<Node*>& records;
+  std::vector<std::string> steps;
+  std::string suffix;
+  bool relative = false;
+};
+
+// Resolve child paths with positional or value predicates and a final element or attribute.
+std::optional<Model::FormXmlTarget> ResolveFormMapping(Model& model, Node* binding,
+    std::vector<Node*>* elements = nullptr, RepeatPath* repeat = nullptr) {
+  if (!binding) return {};
+  if (!model.custom_xml_parts) {
+    auto& parts = model.custom_xml_parts.emplace();
+    for (const auto& [id, rel] : model.links) {
+      if (!rel.Is("customXml")) continue;
+      Relationships props;
+      if (!model.package->ReadLinks(rel.target, props)) continue;
+      const auto* metadata = Related(props, "customXmlProps");
+      if (!metadata) continue;
+      auto* item = model.package->Part(metadata->target);
+      if (!item || item->Local() != "datastoreItem") continue;
+      for (const auto& attr : item->attrs) {
+        if (attr.uri != item->uri || attr.name.substr(attr.name.rfind(':') + 1) != "itemID") continue;
+        auto [it, unique] = parts.emplace(base::ToLowerASCII(attr.value), rel.target);
+        if (!unique) it->second.clear();
+      }
+    }
+  }
+  const auto& parts = *model.custom_xml_parts;
+  auto part = parts.find(base::ToLowerASCII(MappingAttribute(binding, "storeItemID")));
+  if (part == parts.end() || part->second.empty()) return {};
+  auto* root = model.package->Part(part->second);
+  if (!root) return {};
+  std::map<std::string, std::string, std::less<>> namespaces;
+  const auto declarations = MappingAttribute(binding, "prefixMappings");
+  std::string_view mappings = base::TrimWhitespaceASCII(declarations, base::TRIM_ALL);
+  while (!mappings.empty()) {
+    if (!mappings.starts_with("xmlns:")) return {};
+    mappings.remove_prefix(6);
+    auto eq = mappings.find('=');
+    if (eq == mappings.npos) return {};
+    const auto prefix = base::TrimWhitespaceASCII(mappings.substr(0, eq), base::TRIM_ALL);
+    mappings = base::TrimWhitespaceASCII(mappings.substr(eq + 1), base::TRIM_LEADING);
+    if (mappings.empty() || (mappings.front() != '\'' && mappings.front() != '"')) return {};
+    auto end = mappings.find(mappings.front(), 1);
+    if (end == mappings.npos || !namespaces.emplace(prefix, mappings.substr(1, end - 1)).second) return {};
+    mappings = base::TrimWhitespaceASCII(mappings.substr(end + 1), base::TRIM_LEADING);
+  }
+  const auto xpath = MappingAttribute(binding, "xpath");
+  if (!xpath.starts_with('/') || xpath.ends_with('/')) return {};
+  auto namespace_uri = [&](std::string_view& name) -> std::optional<std::string_view> {
+    if (name.empty()) return {};
+    const auto colon = name.find(':');
+    if (colon == name.npos) return std::string_view();
+    auto ns = namespaces.find(name.substr(0, colon));
+    name.remove_prefix(colon + 1);
+    if (ns == namespaces.end() || name.empty()) return {};
+    return ns->second;
+  };
+  auto attribute = [](Node* node, std::string_view uri, std::string_view name) -> const Attribute* {
+    for (const auto& a : node->attrs) {
+      const auto qualified = std::string_view(a.name);
+      if (a.uri == uri && qualified.substr(qualified.rfind(':') + 1) == name) return &a;
+    }
+    return nullptr;
+  };
+  auto string_value_equals = [](const Node& element, std::string_view literal) {
+    // XPath compares the concatenation of all descendant text in document order.
+    auto consume = [&](auto& self, const Node& node) -> bool {
+      for (const auto& child : node.children) {
+        if (child->name.empty()) {
+          if (!literal.starts_with(child->text)) return false;
+          literal.remove_prefix(child->text.size());
+        } else if (!self(self, *child)) return false;
+      }
+      return true;
+    };
+    return consume(consume, element) && literal.empty();
+  };
+  std::vector<Node*> parents;
+  std::string_view path(xpath);
+  while (!path.empty()) {
+    path.remove_prefix(1);
+    size_t end = 0;
+    char quote = 0;
+    for (; end < path.size(); ++end) {
+      char c = path[end];
+      if (quote) { if (c == quote) quote = 0; }
+      else if (c == '\'' || c == '"') quote = c;
+      else if (c == '/') break;
+    }
+    if (quote || !end) return {};
+    auto step = path.substr(0, end);
+    path.remove_prefix(end);
+    if (step.starts_with('@')) {
+      if (!path.empty()) return {};
+      step.remove_prefix(1);
+      auto uri = namespace_uri(step);
+      if (!uri) return {};
+      for (auto* candidate : parents) if (auto* a = attribute(candidate, *uri, step))
+        return Model::FormXmlTarget{candidate, part->second, a->name, a->uri};
+      return {};
+    }
+    size_t index = 0;
+    std::string_view key, expected;
+    bool attribute_key = false;
+    std::optional<std::string_view> key_uri;
+    if (auto bracket = step.find('['); bracket != step.npos) {
+      if (!step.ends_with(']')) return {};
+      auto predicate = base::TrimWhitespaceASCII(step.substr(bracket + 1, step.size() - bracket - 2), base::TRIM_ALL);
+      step = step.substr(0, bracket);
+      if (const auto equal = predicate.find('='); equal != predicate.npos) {
+        key = base::TrimWhitespaceASCII(predicate.substr(0, equal), base::TRIM_ALL);
+        attribute_key = key.starts_with('@');
+        if (attribute_key) key.remove_prefix(1);
+        key_uri = namespace_uri(key);
+        auto literal = base::TrimWhitespaceASCII(predicate.substr(equal + 1), base::TRIM_ALL);
+        if (!key_uri || literal.size() < 2 || (literal.front() != '\'' && literal.front() != '"') ||
+            literal.find(literal.front(), 1) != literal.size() - 1) return {};
+        expected = literal.substr(1, literal.size() - 2);
+      } else if (!base::StringToSizeT(predicate, &index) || !index) return {};
+    }
+    if (repeat) repeat->steps.emplace_back(step);
+    const auto uri = namespace_uri(step);
+    if (!uri) return {};
+    auto matches = [&](Node* child) {
+      if (child->name.empty() || child->uri != *uri || child->Local() != step) return false;
+      if (!key_uri) return true;
+      if (attribute_key) {
+        const auto* a = attribute(child, *key_uri, key);
+        return a && a->value == expected;
+      }
+      return std::ranges::any_of(child->children, [&](const auto& element) {
+        return !element->name.empty() && element->Local() == key && element->uri == *key_uri &&
+               string_value_equals(*element, expected);
+      });
+    };
+    if (parents.empty()) {
+      if (index > 1 || !matches(root)) return {};
+      parents.push_back(root);
+    } else {
+      std::vector<Node*> next;
+      for (auto* parent : parents) {
+        if (index && parent->children.size() > 64) {
+          auto [group, fresh] = model.indexed_xml_children.try_emplace(parent);
+          if (fresh) for (const auto& child : parent->children)
+            if (!child->name.empty()) group->second[{child->uri, child->Local()}].push_back(child.get());
+          auto siblings = group->second.find({*uri, step});
+          if (siblings != group->second.end() && index <= siblings->second.size()) next.push_back(siblings->second[index - 1]);
+          continue;
+        }
+        size_t position = 0;
+        for (const auto& child : parent->children) {
+          if (matches(child.get()) && (!index || ++position == index)) {
+            next.push_back(child.get());
+            if (index) break;
+          }
+        }
+      }
+      if (next.empty()) return {};
+      parents.swap(next);
+    }
+    if (repeat && std::ranges::any_of(parents, [&](Node* element) { return repeat->records.contains(element); })) {
+      repeat->relative = true;
+      repeat->suffix = path;
+      return {};
+    }
+  }
+  if (elements) { *elements = std::move(parents); return {}; }
+  Node* node = parents.front();
+  if (!node || std::ranges::any_of(node->children, [](const auto& c) { return !c->name.empty(); })) return {};
+  return Model::FormXmlTarget{node, part->second, {}, {}};
+}
+
+bool WritableForm(Model& model, Node* node, Node* resolved_binding = nullptr, bool* content_locked = nullptr) {
   if (!model.bind_form_fields || !model.move_ranges.empty()) return false;
   for (; node; node = node->parent) {
     if (node->Is(W, "body")) return true;
     if (node->Is(W, "sdt")) {
       auto* pr = node->First(W, "sdtPr");
       auto lock = Val(First(pr, W, "lock"));
-      if (lock == "sdtContentLocked" || lock == "contentLocked") return false;
-      if (pr && std::ranges::any_of(pr->children, [](const auto& child) { return child->Local() == "dataBinding"; })) return false;
+      if (lock == "sdtContentLocked" || lock == "contentLocked") {
+        if (!resolved_binding || !content_locked) return false;
+        *content_locked = true;
+      }
+      if (pr && !model.bound_repeating_sections.contains(node) && std::ranges::any_of(pr->children, [&](const auto& child) { return child->Local() == "dataBinding" && child.get() != resolved_binding; })) return false;
     }
     if (node->Is(W, "ins") || node->Is(W, "del") || node->Is(W, "moveTo") ||
         node->Is(W, "moveFrom") || node->Is(W, "txbxContent")) return false;
@@ -1172,13 +1523,60 @@ size_t BindForm(Model& model, InlinePicture& object, Node* properties, WordCheck
   return object.checkbox_id;
 }
 
+std::u16string FormPlaceholder(Model& model, Node* properties, std::u16string_view cached = {}) {
+  const auto name = Val(First(First(properties, W, "placeholder"), W, "docPart"));
+  if (!name.empty()) {
+    if (!model.glossary_placeholders) {
+      auto& parts = model.glossary_placeholders.emplace();
+      Relationships main_links;
+      model.package->ReadLinks(model.package->main, main_links);
+      const auto* link = Related(main_links, "glossaryDocument");
+      auto* root = link ? model.package->Part(link->target) : nullptr;
+      if (auto* entries = First(root, W, "docParts")) for (auto* entry : entries->All(W, "docPart")) {
+        auto* part_properties = First(entry, W, "docPartPr");
+        if (auto* types = First(part_properties, W, "types"); types &&
+            std::ranges::none_of(types->All(W, "type"), [](Node* type) { return Val(type) == "bbPlcHdr"; })) continue;
+        auto key = Val(First(part_properties, W, "name"));
+        auto* body = First(entry, W, "docPartBody");
+        if (!body || key.empty()) continue;
+        std::u16string text;
+        bool paragraph = false;
+        auto collect = [&](auto& self, Node* n) -> void {
+          if (n->Is(W, "p")) {
+            if (paragraph) text += u'\n';
+            paragraph = true;
+          }
+          if (n->Is(W, "t")) text += base::UTF8ToUTF16(n->Value());
+          else if (n->Is(W, "tab")) text += u'\t';
+          else if (n->Is(W, "br") || n->Is(W, "cr")) text += u'\n';
+          else if (IsAlternate(*n)) {
+            if (auto* branch = SelectBranch(*n)) self(self, branch);
+          } else for (const auto& child : n->children) if (!child->name.empty()) self(self, child.get());
+        };
+        collect(collect, body);
+        if (!text.empty()) parts.try_emplace(std::move(key), std::move(text));
+      }
+    }
+    auto it = model.glossary_placeholders->find(name);
+    if (it != model.glossary_placeholders->end() && model.AccountText(it->second.size())) return it->second;
+  }
+  return name.empty() || cached.empty() ? std::u16string(5, u'\u00a0') : std::u16string(cached);
+}
+
 bool ReadContentControl(Model& model, Node* control, Block& block, const Run& style, const Styles& styles,
                          Node* paragraph = nullptr) {
   auto* pr = control->First(W, "sdtPr");
   auto* box = Word14Child(pr, "checkbox");
   auto* list = First(pr, W, "dropDownList");
   if (!list) list = First(pr, W, "comboBox");
-  if (!box && !list) return false;
+  auto* date = First(pr, W, "date");
+  const auto calendar = Val(First(date, W, "calendar"));
+  if (date && !calendar.empty() && calendar != "japan" && calendar != "taiwan" && !calendar.starts_with("gregorian")) return false;
+  auto* plain = First(pr, W, "text");
+  const auto multi = Val(plain, "multiLine");
+  const bool multiline = !multi.empty() && On(multi);
+  const bool text_control = list || date || plain;
+  if (!box && !text_control) return false;
   auto* content = control->First(W, "sdtContent");
   if (!content) return false;
   if (paragraph) {
@@ -1200,14 +1598,16 @@ bool ReadContentControl(Model& model, Node* control, Block& block, const Run& st
     if (!child->Is(W, "r")) return false;
     for (const auto& leaf : child->children) {
       if (leaf->name.empty() || leaf->Is(W, "rPr")) continue;
-      if (list) {
-        if (!leaf->Is(W, "t")) return false;
+      if (text_control) {
+        const auto type = Val(leaf.get(), "type");
+        const bool soft_break = multiline && (leaf->Is(W, "cr") || (leaf->Is(W, "br") && (type.empty() || type == "textWrapping")));
+        if (!leaf->Is(W, "t") && !soft_break) return false;
         leaves.push_back(leaf.get());
       } else if (glyph || (!leaf->Is(W, "t") && !leaf->Is(W, "sym"))) return false;
       if (!glyph) glyph = leaf.get();
     }
   }
-  if (!glyph && !list) return false;
+  if (!glyph && !text_control) return false;
   Run appearance = style;
   auto* props = glyph ? glyph->parent->First(W, "rPr") : First(pr, W, "rPr");
   styles.Apply(Val(First(props, W, "rStyle")), appearance, nullptr);
@@ -1216,20 +1616,62 @@ bool ReadContentControl(Model& model, Node* control, Block& block, const Run& st
   if (appearance.hidden) return true;
   auto choices = std::make_shared<WordFormChoices>();
   choices->size = appearance.size > 0 ? appearance.size : 16;
-  if (list) {
-    choices->content_list = choices->dropdown = true;
-    choices->text_input = list->Is(W, "comboBox");
+  auto* mapping = FormMapping(pr);
+  auto target = ResolveFormMapping(model, mapping);
+  bool refresh_cache = false;
+  auto register_mapping = [&](InlinePicture& object) {
+    if (!target) return;
+    const auto group = model.form_xml_groups.try_emplace({target->element.get(), target->attribute},
+                                                         model.form_xml_groups.size()).first->second;
+    choices->mapping_group = group;
+    model.doc->mapped_forms[group].push_back(object.checkbox_id);
+    model.form_bindings.back().mapped = std::move(target);
+    if (refresh_cache) {
+      for (Node* ancestor = control->parent.get(); ancestor; ancestor = ancestor->parent.get()) {
+        if (!model.bound_repeating_sections.contains(ancestor)) continue;
+        model.stale_repeat_fields.insert(object.checkbox_id);
+        model.doc->refresh_bound_controls = true;
+        break;
+      }
+    }
+  };
+  if (text_control) {
+    choices->content_list = true;
+    choices->multiline = multiline;
+    auto* temporary = First(pr, W, "temporary");
+    const auto lock = Val(First(pr, W, "lock"));
+    choices->temporary = plain && temporary && On(Val(temporary)) && lock != "sdtLocked" && lock != "sdtContentLocked";
+    choices->dropdown = list != nullptr;
+    choices->date_picker = date != nullptr;
+    choices->text_input = plain || date || list->Is(W, "comboBox");
+    if (date) {
+      if (calendar == "japan") choices->calendar = WordFormChoices::Calendar::kJapanese;
+      if (calendar == "taiwan") choices->calendar = WordFormChoices::Calendar::kTaiwan;
+      choices->input = WordFormChoices::Input::kDate;
+      choices->format = Val(First(date, W, "dateFormat"));
+      choices->language = Val(First(date, W, "lid"));
+    }
     choices->fonts[0] = appearance.family;
     WordCheckboxValue value;
     for (auto* leaf : leaves) {
-      value.text += base::UTF8ToUTF16(leaf->Value());
+      value.text += leaf->Is(W, "t") ? base::UTF8ToUTF16(leaf->Value()) : u"\n";
       value.run_ends.push_back(value.text.size());
     }
     const auto saved = Val(list, "lastValue");
     auto* showing = First(pr, W, "showingPlcHdr");
     const bool placeholder = showing && On(Val(showing));
     size_t selected = SIZE_MAX;
-    for (auto* item : list->All(W, "listItem")) {
+    if (date && !placeholder) {
+      value.iso_date = Val(date, "fullDate").substr(0, 10);
+      if (!value.iso_date.empty()) {
+        auto displayed = choices->FormatInput(base::UTF8ToUTF16(value.iso_date));
+        if (displayed && *displayed != value.text) {
+          value.text = *displayed;
+          std::ranges::fill(value.run_ends, value.text.size());
+        }
+      }
+    }
+    if (list) for (auto* item : list->All(W, "listItem")) {
       auto key = Val(item, "value");
       auto label = Val(item, "displayText");
       auto text = base::UTF8ToUTF16(label.empty() ? key : label);
@@ -1238,13 +1680,23 @@ bool ReadContentControl(Model& model, Node* control, Block& block, const Run& st
       choices->item_values.push_back(std::move(key));
       choices->labels.push_back(std::move(text));
     }
-    if (placeholder) choices->placeholder = value.text;
+    choices->placeholder = FormPlaceholder(model, pr, placeholder ? std::u16string_view(value.text) : std::u16string_view());
+    if (placeholder) value.text = choices->placeholder;
     // Retain a placeholder or a producer's custom display without offering it as a list item.
     value.selection = selected == SIZE_MAX ? choices->labels.size() : selected;
-    choices->labels.push_back(value.text);
-    if (placeholder && choices->text_input) {
+    choices->labels.push_back(value.text.empty() ? choices->placeholder : value.text);
+    if (placeholder) {
       value.text.clear();
       std::ranges::fill(value.run_ends, 0);
+    }
+    if (target) {
+      choices->date_storage = Val(First(date, W, "storeMappedDataAs"));
+      auto mapped = value;
+      if (choices->ReadMappedText(target->Value(), mapped)) {
+        refresh_cache = mapped.text != value.text || mapped.selection != value.selection || mapped.iso_date != value.iso_date;
+        value = std::move(mapped);
+        choices->labels.back() = value.text.empty() ? choices->placeholder : value.text;
+      } else target.reset();
     }
     auto& object = block.pictures.emplace_back();
     object.before_run = block.runs.size();
@@ -1253,8 +1705,9 @@ bool ReadContentControl(Model& model, Node* control, Block& block, const Run& st
     object.form_choices = choices;
     object.rule_rgb = appearance.rgb.value_or(0);
     object.description = base::UTF8ToUTF16(Val(First(pr, W, "alias")));
-    if (WritableForm(model, control)) {
-      BindForm(model, object, list, std::move(value));
+    if (WritableForm(model, control, target ? mapping : nullptr, &choices->content_locked)) {
+      BindForm(model, object, date ? date : list ? list : plain, std::move(value));
+      register_mapping(object);
       auto& binding = model.form_bindings.back();
       binding.text = std::move(leaves);
       binding.end = content;
@@ -1274,6 +1727,10 @@ bool ReadContentControl(Model& model, Node* control, Block& block, const Run& st
   WordCheckboxValue value;
   auto* state = Word14Child(box, "checked");
   value.checked = state && On(ExtensionAttribute(state, kWord14, "val"));
+  choices->checkbox_control = true;
+  const bool cached_check = value.value();
+  if (target && !choices->ReadMappedText(target->Value(), value)) target.reset();
+  refresh_cache = cached_check != value.value();
   auto& object = block.pictures.emplace_back();
   object.before_run = block.runs.size();
   object.checkbox = value.value();
@@ -1281,8 +1738,9 @@ bool ReadContentControl(Model& model, Node* control, Block& block, const Run& st
   object.form_choices = choices;
   object.rule_rgb = appearance.rgb.value_or(0);
   object.description = base::UTF8ToUTF16(Val(First(pr, W, "alias")));
-  if (WritableForm(model, control)) {
+  if (WritableForm(model, control, target ? mapping : nullptr, &choices->content_locked)) {
     BindForm(model, object, box, value);
+    register_mapping(object);
     model.form_bindings.back().text.push_back(glyph);
   }
   return true;
@@ -1374,8 +1832,9 @@ void FinishFormText(Model& model, WordField& field) {
   form.original.run_ends = form.current.run_ends;
 }
 
-void ApplyField(WordField& field, Run& run, Block& block) {
+void ApplyField(WordField& field, Run& run, Block& block, const Styles& styles, Package& package) {
   if (!field.result) return;
+  run.field_marked_dirty = field.dirty;
   if (field.caption) {
     BindCaptionField(field, run);
     field.emitted = true;
@@ -1398,14 +1857,129 @@ void ApplyField(WordField& field, Run& run, Block& block) {
   if (field.locked) return;
   const auto& words = tokens;
   if (words.empty()) return;
+  if (words.front().starts_with('=')) {
+    std::string formula;
+    size_t j = 0;
+    while (j < words.size() && !words[j].starts_with('\\')) formula += base::ToUpperASCII(words[j++]);
+    const size_t open = formula.find('(');
+    if (open == formula.npos || !formula.ends_with(')')) return;
+    auto aggregate = std::make_shared<WordTableAggregate>();
+    const auto name = std::string_view(formula).substr(1, open - 1);
+    if (name == "COUNT") aggregate->kind = WordTableAggregate::kCount;
+    else if (name == "AVERAGE") aggregate->kind = WordTableAggregate::kAverage;
+    else if (name == "MIN") aggregate->kind = WordTableAggregate::kMin;
+    else if (name == "PRODUCT") aggregate->kind = WordTableAggregate::kProduct;
+    else if (name == "MAX") aggregate->kind = WordTableAggregate::kMax;
+    else if (name != "SUM") return;
+    constexpr std::array<std::string_view, 4> directions = {"LEFT", "RIGHT", "ABOVE", "BELOW"};
+    auto terms = std::string_view(formula).substr(open + 1, formula.size() - open - 2);
+    if (!styles.formula_locale) styles.formula_locale.emplace();
+    const auto& locale = *styles.formula_locale;
+    for (;;) {
+      const auto separator = terms.find(locale.separator);
+      const auto term = terms.substr(0, separator);
+      auto direction = std::ranges::find(directions, term);
+      if (direction != directions.end()) aggregate->directions.push_back(direction - directions.begin());
+      else if (auto number = locale.Parse(term)) aggregate->literals.push_back(*number);
+      else if (auto range = CellRange::Parse(term)) aggregate->ranges.push_back(*range);
+      else return;
+      if (separator == terms.npos) break;
+      terms.remove_prefix(separator + locale.separator.size());
+    }
+    std::string picture;
+    while (j < words.size()) {
+      const auto key = words[j++];
+      if (j == words.size()) return;
+      if (key == "\\#") picture = words[j++];
+      else if (key == "\\*" && base::EqualsCaseInsensitiveASCII(words[j++], "MERGEFORMAT")) continue;
+      else return;
+    }
+    run.field_code = field.emitted ? "AGGREGATE_CONTINUATION" : formula;
+    if (!field.emitted) run.table_aggregate = std::move(aggregate);
+    run.table_number_format = std::move(picture);
+    run.sequence_result = run.text;
+    field.emitted = true;
+    return;
+  }
   auto code = base::ToUpperASCII(words.front());
-  if (code != "PAGE" && code != "NUMPAGES" && code != "SECTIONPAGES" && code != "SECTION" && code != "PAGEREF" && code != "REF") return;
-  const bool reference = code == "PAGEREF" || code == "REF";
+  const bool clock = code == "DATE" || code == "TIME";
+  if (code == "IF" || clock || (code == "DOCPROPERTY" && words.size() >= 2)) {
+    if (!field.property && code == "IF") {
+      size_t arguments = words.size();
+      if (arguments >= 2 && words[arguments-2] == "\\*" && base::EqualsCaseInsensitiveASCII(words.back(), "MERGEFORMAT"))
+        arguments -= 2;
+      if (field.unsupported_condition || (arguments != 5 && arguments != 6)) return;
+      constexpr std::array<std::string_view, 6> operators = {"=", "<>", "<", "<=", ">", ">="};
+      if (std::ranges::find(operators, words[2]) == operators.end()) return;
+      WordPropertyField::Condition condition;
+      size_t used = 0;
+      auto operand = [&](std::string_view token) -> WordPropertyField::Condition::Operand {
+        const auto ref = field.condition_refs.find(token.data() - field.instruction.data());
+        if (token == "@" && ref != field.condition_refs.end()) { ++used; return {ref->second, true}; }
+        const size_t start = token.data() - field.instruction.data();
+        return {std::string(token), false, start && field.instruction[start-1] == '"'};
+      };
+      condition.left = operand(words[1]);
+      condition.right = operand(words[3]);
+      if (used != field.condition_refs.size()) return;
+      condition.comparison = words[2];
+      condition.yes = base::UTF8ToUTF16(words[4]);
+      if (arguments == 6) condition.no = base::UTF8ToUTF16(words[5]);
+      field.property = std::make_shared<WordPropertyField>();
+      field.property->condition = std::move(condition);
+    } else if (!field.property && clock) {
+      auto result = std::make_shared<WordPropertyField>();
+      result->clock = code == "DATE" ? WordPropertyField::Clock::kDate : WordPropertyField::Clock::kTime;
+      result->language = field.instruction_style ? field.instruction_style->language : run.language;
+      for (size_t i = 1; i < words.size(); ++i) {
+        const auto token = words[i];
+        if (token == "\\@" && i + 1 < words.size() && words[i+1].size() <= 256) result->picture = words[++i];
+        else if (token == "\\*" && i + 1 < words.size() && base::EqualsCaseInsensitiveASCII(words[i+1], "MERGEFORMAT")) ++i;
+        else if (code == "DATE" && (token == "\\h" || token == "\\s")) result->calendar = token.substr(1);
+        else if (code != "DATE" || token != "\\l") return;
+      }
+      field.property = std::move(result);
+    } else if (!field.property) {
+      if (!styles.properties) styles.properties = ReadWordProperties(package);
+      auto it = styles.properties->find(StyleKey(words[1]));
+      if (it == styles.properties->end()) return;
+      auto value = it->second;
+      for (size_t i = 2; i < words.size(); ++i) {
+        if (words[i] != "\\*" || ++i == words.size()) return;
+        if (base::EqualsCaseInsensitiveASCII(words[i], "MERGEFORMAT")) continue;
+        if (base::EqualsCaseInsensitiveASCII(words[i], "Upper"))
+          value = std::make_shared<const std::u16string>(base::i18n::ToUpper(*value));
+        else if (base::EqualsCaseInsensitiveASCII(words[i], "Lower"))
+          value = std::make_shared<const std::u16string>(base::i18n::ToLower(*value));
+        else return;
+      }
+      field.property = std::make_shared<WordPropertyField>();
+      field.property->value = std::move(value);
+    }
+    run.property_result = field.property;
+    run.reference_offset = field.property->cached_length;
+    field.property->cached_length += run.text.size();
+    run.field_code = field.emitted ? "continuation" : code;
+    run.sequence_result = run.text;
+    field.emitted = true;
+    return;
+  }
+  if (code != "PAGE" && code != "NUMPAGES" && code != "SECTIONPAGES" && code != "SECTION" && code != "PAGEREF" && code != "REF" && code != "NOTEREF") return;
+  const bool note_ref = code == "NOTEREF";
+  const bool reference = code == "PAGEREF" || code == "REF" || note_ref;
   if (reference && words.size() < 2) return;
-  bool hyperlink = false, char_format = false;
+  bool hyperlink = false, char_format = false, relative_page = false;
   for (size_t i = reference ? 2 : 1; i < words.size(); ++i) {
     if (reference && base::EqualsCaseInsensitiveASCII(words[i], "\\h")) {
       hyperlink = true;
+      continue;
+    }
+    if (reference && base::EqualsCaseInsensitiveASCII(words[i], "\\p")) {
+      relative_page = true;
+      continue;
+    }
+    if (note_ref && base::EqualsCaseInsensitiveASCII(words[i], "\\f")) {
+      run.baseline = Run::Baseline::kSuperscript;
       continue;
     }
     if (code == "REF") {
@@ -1436,7 +2010,8 @@ void ApplyField(WordField& field, Run& run, Block& block) {
   if (code == "SECTION") run.section_field = Run::SectionField::kNumber;
   if (code == "SECTIONPAGES") run.section_field = Run::SectionField::kPages;
   run.dirty_page_field = field.dirty && (code == "PAGE" || code == "NUMPAGES" || run.section_field != Run::SectionField::kNone);
-  if (code == "REF") {
+  if (code == "REF" || note_ref) {
+    run.note_reference = note_ref;
     if (char_format && field.instruction_style) {
       auto text = std::move(run.text);
       const int link = run.bookmark_link;
@@ -1455,6 +2030,7 @@ void ApplyField(WordField& field, Run& run, Block& block) {
     run.reference_offset = *field.reference_length;
     *field.reference_length += run.text.size();
   }
+  if (relative_page) run.relative_page_source = {field.position.block, field.position.first_run};
   run.field_code = field.emitted ? "continuation" : code;
   if (reference) {
     auto target = words[1];
@@ -1465,6 +2041,33 @@ void ApplyField(WordField& field, Run& run, Block& block) {
       SetWordLink(block, run, std::string(target));
   }
   field.emitted = true;
+}
+
+void AddMissingFieldResult(Model& model, WordField& field, Node* anchor, Block& block, Binding& binding, const Run& style, const Styles& styles) {
+  if (field.emitted || style.hidden) return;
+  Run run = style;
+  run.text.clear();
+  run.missing_field_separator = !field.result;
+  run.field_marked_dirty = field.dirty;
+  if (field.caption) {
+    BindCaptionField(field, run);
+  } else {
+    const auto words = FieldTokens(field.instruction);
+    if (field.locked || words.empty()) return;
+    const auto code = base::ToUpperASCII(words.front());
+    if (!code.starts_with('=') && code != "PAGE" && code != "NUMPAGES" && code != "SECTION" &&
+        code != "IF" && code != "DOCPROPERTY" && code != "DATE" && code != "TIME" && code != "SECTIONPAGES" && code != "REF" && code != "PAGEREF" && code != "NOTEREF") return;
+    const bool had_separator = std::exchange(field.result, true);
+    ApplyField(field, run, block, styles, *model.package);
+    field.result = had_separator;
+    if (run.field_code.empty()) return;
+  }
+  run.field_content = true;
+  if (model.page_story && !field.locked && !run.field_code.empty())
+    model.story_section_fields.emplace(anchor, field.start.get());
+  block.runs.push_back(std::move(run));
+  binding.leaves.push_back(anchor);
+  block.editable = false;
 }
 
 bool MoveBoundary(Model& model, Node* node) {
@@ -1533,6 +2136,30 @@ bool ReadFraction(Node* node, WordMatrix::Term& term, std::u16string& descriptio
 
 bool TryReadMathObject(Node* node, WordMatrix::Term& term, std::u16string& description, const Styles& styles) {
   constexpr auto math = Ns::kMath;
+  if (node->Is(math, "phant")) {
+    term.kind = WordMatrix::Term::kPhantom;
+    auto* props = node->First(math, "phantPr");
+    auto flag = [&](const char* name, bool absent = false) {
+      auto* child = First(props, math, name);
+      return child ? On(child->Attr("val", math)) : absent;
+    };
+    term.phantom_visible = flag("show", true);
+    term.zero_width = flag("zeroWid");
+    term.zero_ascent = flag("zeroAsc");
+    term.zero_descent = flag("zeroDesc");
+    std::u16string hidden;
+    return ReadMatrixCell(node->First(math, "e"), term.base, term.phantom_visible ? description : hidden, styles);
+  }
+  if (node->Is(math, "borderBox")) {
+    term.kind = WordMatrix::Term::kBorderBox;
+    auto* props = node->First(math, "borderBoxPr");
+    constexpr std::array names{"hideLeft", "hideTop", "hideRight", "hideBot", "strikeH", "strikeV", "strikeBLTR", "strikeTLBR"};
+    for (size_t i = 0; i < names.size(); ++i) {
+      auto* option = First(props, math, names[i]);
+      term.border_rules[i] = (i < 4) != (option && On(option->Attr("val", math)));
+    }
+    return ReadMatrixCell(node->First(math, "e"), term.base, description, styles);
+  }
   if (node->Is(math, "bar")) {
     term.kind = WordMatrix::Term::kOverUnderBar;
     auto* position = First(node->First(math, "barPr"), math, "pos");
@@ -1600,6 +2227,7 @@ bool TryReadMathObject(Node* node, WordMatrix::Term& term, std::u16string& descr
         return Units(Attr(matrix_props->First(math, name), "val", math), 1, 0, 0, limit);
       };
       term.base_justification = Attr(matrix_props->First(math, "baseJc"), "val", math);
+      if (auto* hide = matrix_props->First(math, "plcHide")) term.hide_placeholders = On(hide->Attr("val", math));
       term.row_rule = number("rSpRule", 4);
       if (equations) {
         if (auto* flag = matrix_props->First(math, "maxDist")) term.max_distribution = On(flag->Attr("val", math));
@@ -1706,29 +2334,49 @@ bool TryReadMathObject(Node* node, WordMatrix::Term& term, std::u16string& descr
 std::u16string MathAlphabet(std::u16string_view text, Node* properties) {
   auto* normal = First(properties, Ns::kMath, "nor");
   const auto style = Attr(First(properties, Ns::kMath, "sty"), "val", Ns::kMath);
-  if ((normal && On(normal->Attr("val", Ns::kMath))) || style == "p") return std::u16string(text);
+  if (normal && On(normal->Attr("val", Ns::kMath))) return std::u16string(text);
+  const auto script = Attr(First(properties, Ns::kMath, "scr"), "val", Ns::kMath);
   const bool bold = style == "b" || style == "bi";
   const bool italic = style != "b";
-  const uint32_t latin = bold ? (italic ? 0x1d468 : 0x1d400) : 0x1d434;
-  const uint32_t greek = bold ? (italic ? 0x1d71c : 0x1d6a8) : 0x1d6e2;
+  uint32_t latin = bold ? (italic ? 0x1d468 : 0x1d400) : 0x1d434;
+  uint32_t greek = bold ? (italic ? 0x1d71c : 0x1d6a8) : 0x1d6e2;
+  uint32_t digits = bold ? 0x1d7ce : 0;
+  if (script == "double-struck") { latin = 0x1d538; greek = 0; digits = 0x1d7d8; }
+  else if (script == "fraktur") { latin = bold ? 0x1d56c : 0x1d504; greek = digits = 0; }
+  else if (script == "script") { latin = bold ? 0x1d4d0 : 0x1d49c; greek = digits = 0; }
+  else if (script == "monospace") { latin = 0x1d670; greek = 0; digits = 0x1d7f6; }
+  else if (script == "sans-serif") {
+    latin = bold ? (style == "bi" ? 0x1d63c : 0x1d5d4) : (style == "i" ? 0x1d608 : 0x1d5a0);
+    greek = bold ? (style == "bi" ? 0x1d790 : 0x1d756) : 0;
+    digits = bold ? 0x1d7ec : 0x1d7e2;
+  } else if (style == "p") return std::u16string(text);
   std::u16string out;
   for (char16_t ch : text) {
     uint32_t mapped = ch;
     if (ch >= u'A' && ch <= u'Z') mapped = latin + ch - u'A';
     else if (ch >= u'a' && ch <= u'z') mapped = latin + 26 + ch - u'a';
-    else if (ch >= u'Α' && ch <= u'Ω' && ch != 0x3a2) mapped = greek + ch - u'Α';
-    else if (ch >= u'α' && ch <= u'ω') mapped = greek + 26 + ch - u'α';
-    else if (bold && ch >= u'0' && ch <= u'9') mapped = 0x1d7ce + ch - u'0';
-    else {
+    else if (greek && ch >= u'Α' && ch <= u'Ω' && ch != 0x3a2) mapped = greek + ch - u'Α';
+    else if (greek && ch >= u'α' && ch <= u'ω') mapped = greek + 26 + ch - u'α';
+    else if (digits && ch >= u'0' && ch <= u'9') mapped = digits + ch - u'0';
+    else if (greek) {
       constexpr std::u16string_view variants = u"∂ϵϑϰϕϱϖ";
       auto index = variants.find(ch);
       if (index != variants.npos) mapped = greek + 51 + index;
       else if (ch == u'ϴ') mapped = greek + 17;
       else if (ch == u'∇') mapped = greek + 25;
     }
-    if (!bold && ch == u'h') mapped = 0x210e;
-    if (!bold && ch == u'ı') mapped = 0x1d6a4;
-    if (!bold && ch == u'ȷ') mapped = 0x1d6a5;
+    // Unicode assigns the historical letterlike symbols outside the math blocks.
+    static constexpr std::pair<uint32_t, char16_t> exceptions[] = {
+        {0x1d455, u'ℎ'}, {0x1d49d, u'ℬ'}, {0x1d4a0, u'ℰ'}, {0x1d4a1, u'ℱ'},
+        {0x1d4a3, u'ℋ'}, {0x1d4a4, u'ℐ'}, {0x1d4a7, u'ℒ'}, {0x1d4a8, u'ℳ'},
+        {0x1d4ad, u'ℛ'}, {0x1d4ba, u'ℯ'}, {0x1d4bc, u'ℊ'}, {0x1d4c4, u'ℴ'},
+        {0x1d506, u'ℭ'}, {0x1d50b, u'ℌ'}, {0x1d50c, u'ℑ'}, {0x1d515, u'ℜ'},
+        {0x1d51d, u'ℨ'}, {0x1d53a, u'ℂ'}, {0x1d53f, u'ℍ'}, {0x1d545, u'ℕ'},
+        {0x1d547, u'ℙ'}, {0x1d548, u'ℚ'}, {0x1d549, u'ℝ'}, {0x1d551, u'ℤ'}};
+    if (auto it = std::ranges::lower_bound(exceptions, mapped, {}, &std::pair<uint32_t, char16_t>::first);
+        it != std::end(exceptions) && it->first == mapped) mapped = it->second;
+    if (latin == 0x1d434 && ch == u'ı') mapped = 0x1d6a4;
+    if (latin == 0x1d434 && ch == u'ȷ') mapped = 0x1d6a5;
     if (mapped <= 0xffff) out.push_back(static_cast<char16_t>(mapped));
     else {
       out.push_back(0xd800 + ((mapped - 0x10000) >> 10));
@@ -1777,7 +2425,7 @@ bool ReadMatrixCell(Node* entry, WordMatrix::Cell& cell, std::u16string& descrip
       for (auto* leaf : child->All(math, "t")) term.text += base::UTF8ToUTF16(leaf->Value());
       description += term.text;
       auto* props = child->First(math, "rPr");
-      if (!entry->Is(math, "fName") || First(props, math, "sty")) term.text = MathAlphabet(term.text, props);
+      if (!entry->Is(math, "fName") || First(props, math, "sty") || First(props, math, "scr")) term.text = MathAlphabet(term.text, props);
       continue;
     }
     if (!ReadMathObject(child.get(), term, description, styles)) cell.pop_back();
@@ -1817,22 +2465,28 @@ void ReadMath(Node* equation, const Run& inherited, const Styles& styles, Block&
   if (equation->Is(math, "oMathPara")) {
     auto* local = First(equation->First(math, "oMathParaPr"), math, "jc");
     auto align = local ? local->Attr("val", math) : styles.math_alignment;
-    block.alignment = block.WordAlignment(align == "left" || align == "right" ? align : "center");
+    if (local || styles.display_math_defaults)
+      block.alignment = block.WordAlignment(align == "left" || align == "right" ? align : "center");
+    else align = std::string(block.DisplayAlignment());
     auto lines = equation->All(math, "oMath");
     if (!lines.empty()) {
       auto value = make_object();
       value->justification = align;
       value->break_binary = styles.break_binary;
       value->break_subtraction = styles.break_subtraction;
-      value->wrap_indent = styles.math_wrap_indent;
-      value->wrap_right = styles.math_wrap_right;
+      if (styles.display_math_defaults) {
+        value->left_margin = styles.math_left_margin;
+        value->right_margin = styles.math_right_margin;
+        value->wrap_indent = styles.math_wrap_indent;
+        value->wrap_right = styles.math_wrap_right;
+      } else value->wrap_indent = 0;
       std::u16string description;
       bool valid = true;
       for (auto* line : lines) {
         if (!description.empty()) description += u'\n';
         if (!ReadMatrixCell(line, value->display_lines.emplace_back(), description, styles)) { valid = false; break; }
       }
-      const bool needs_layout = lines.size() > 1 || std::ranges::any_of(value->display_lines.front(), [](const auto& term) {
+      const bool needs_layout = value->left_margin || value->right_margin || lines.size() > 1 || std::ranges::any_of(value->display_lines.front(), [](const auto& term) {
         return term.manual_break || term.text.find_first_of(WordMatrix::kBreakOperators) != term.text.npos;
       });
       if (valid && needs_layout) {
@@ -1843,6 +2497,16 @@ void ReadMath(Node* equation, const Run& inherited, const Styles& styles, Block&
           for (auto* run : line->All(math, "r")) add_run(run, true);
         return;
       }
+    }
+  }
+  // Place zero-advance phantoms and their neighbours in a single math coordinate system.
+  if (equation->Is(math, "oMath") && equation->First(math, "phant")) {
+    auto value = make_object();
+    std::u16string description;
+    if (ReadMatrixCell(equation, value->expression, description, styles)) {
+      add(std::move(value), std::move(description));
+      for (auto* run : equation->All(math, "r")) add_run(run, true);
+      return;
     }
   }
   for (const auto& child : equation->children) {
@@ -1975,7 +2639,7 @@ void ReadInline(Model& model, Node* node, const Styles& styles, const Run& inher
       read_guide(read_guide, rt);
       if (!ruby->guides.empty()) {
         for (size_t i = first; i < block.runs.size(); ++i) block.runs[i].ruby = ruby;
-        block.has_word_ruby = true;
+        block.has_inline_text = true;
         block.editable = false;
       }
       continue;
@@ -2006,6 +2670,7 @@ void ReadInline(Model& model, Node* node, const Styles& styles, const Run& inher
     // in either t or instrText. Keep it in order with the surrounding literals.
     if ((tag == "t" || tag == "instrText") && fields.size() > 1 && fields.back().result) {
       auto& parent = fields[fields.size() - 2];
+      if (ReadingCondition(parent)) continue;
       if (parent.macro_button && !parent.result) {
         AppendFieldInstruction(parent, child->Value(), inherited.hidden);
         fields.back().emitted = true;
@@ -2066,17 +2731,19 @@ void ReadInline(Model& model, Node* node, const Styles& styles, const Run& inher
           const auto words = FieldTokens(field.instruction);
           run.form_shading = !words.empty() && base::EqualsCaseInsensitiveASCII(words.front(), "FORMTEXT");
         }
-        ApplyField(fields.back(), run, block);
+        ApplyField(fields.back(), run, block, styles, *model.package);
         if (run.ref_char_format) model.ref_format_sources.emplace(child.get(), field.instruction_run.get());
         run.toc_page = !run.field_target.empty() && !run.text_reference &&
             std::ranges::any_of(fields, [](const WordField& f) { return f.toc_separator != nullptr; });
-        if (model.page_story && (run.text_reference || run.section_field != Run::SectionField::kNone || (run.caption && run.caption->style_ref && !run.caption->locked)))
+        if (model.page_story && !run.field_code.empty())
           model.story_section_fields.emplace(child.get(), fields.back().start.get());
       }
       if (button != fields.rend() && (button->result || nested_label || (&*button != &fields.back() && fields.back().result))) {
         SetWordLink(block, run, button->button_target);
         button->button_displayed = true;
       }
+      if (tag != "t" || run.text.empty() || run.math_source) run.combined.reset();
+      if (run.combined) block.has_inline_text = true;
       binding.leaves.push_back(child.get());
       block.runs.push_back(std::move(run));
     } else if (node->Is(W, "r") && tag == "ptab") {
@@ -2129,6 +2796,10 @@ void ReadInline(Model& model, Node* node, const Styles& styles, const Run& inher
         fields.back().position = {objects.start.block, objects.start.first_run + block.runs.size()};
         ReadFieldButton(fields.back(), fields.size() > 1);
         if (fields.back().suppress_button) { fields.pop_back(); continue; }
+        const auto words = FieldTokens(fields.back().instruction);
+        if (!model.page_story && !fields.back().locked && !words.empty() && child->parent && child->parent->Is(W, "p") &&
+            base::EqualsCaseInsensitiveASCII(words[0], "TOC"))
+          fields.back().toc_separator = child.get();
         ReadCaptionField(styles, fields.back());
         EmitCheckbox(model, fields.back(), block, inherited);
         if (fields.back().form_result_id != SIZE_MAX) model.form_bindings[fields.back().form_result_id].end = child.get();
@@ -2137,9 +2808,13 @@ void ReadInline(Model& model, Node* node, const Styles& styles, const Run& inher
       ReadInline(model, child.get(), styles, inherited, block, binding, fields, objects);
       if (tag == "ins") LocateRevision(model, child.get(), WordRevision::kInsert, objects.start, first, block.runs.size());
       if (tag == "fldSimple" && !fields.empty()) {
-        CollectIndexField(model, fields.back(), child.get());
+        CollectEntryField(model, fields.back(), child.get());
+        if (fields.back().toc_separator)
+          model.contents.push_back({child.get(), child.get(), fields.back().instruction});
         FinishFieldButton(model, fields.back(), block, binding, inherited, objects.start.first_run);
-        AddMissingCaptionResult(model, fields.back(), child.get(), block, binding, inherited);
+        if (fields.size() > 1 && ReadingCondition(fields[fields.size()-2]))
+          FinishConditionOperand(fields[fields.size()-2], fields.back());
+        AddMissingFieldResult(model, fields.back(), child.get(), block, binding, inherited, styles);
         FinishFormText(model, fields.back());
         fields.pop_back();
       }
@@ -2177,12 +2852,14 @@ void ReadInline(Model& model, Node* node, const Styles& styles, const Run& inher
         ReadCaptionField(styles, fields.back());
         EmitCheckbox(model, fields.back(), block, inherited);
       } else if (type == "end" && !fields.empty()) {
-        CollectIndexField(model, fields.back(), child.get());
+        CollectEntryField(model, fields.back(), child.get());
         FinishFieldButton(model, fields.back(), block, binding, inherited, objects.start.first_run);
         if (fields.back().toc_separator)
           model.contents.push_back({fields.back().toc_separator, child.get(), fields.back().instruction});
         if (!fields.back().result) ReadCaptionField(styles, fields.back());
-        AddMissingCaptionResult(model, fields.back(), child.get(), block, binding, inherited);
+        if (fields.size() > 1 && ReadingCondition(fields[fields.size()-2]))
+          FinishConditionOperand(fields[fields.size()-2], fields.back());
+        AddMissingFieldResult(model, fields.back(), child.get(), block, binding, inherited, styles);
         EmitCheckbox(model, fields.back(), block, inherited);
         if (fields.back().form_result_id != SIZE_MAX) {
           auto& form = model.form_bindings[fields.back().form_result_id];
@@ -2198,7 +2875,7 @@ void ReadInline(Model& model, Node* node, const Styles& styles, const Run& inher
       const auto fragment = child->Value();
       if (!field.result && !field.instruction_run && field.instruction.find_first_not_of(base::kWhitespaceASCII) == std::string::npos) {
         auto first = fragment.find_first_not_of(base::kWhitespaceASCII);
-        if (first != fragment.npos && (fragment[first] == 'R' || fragment[first] == 'r')) {
+        if (first != fragment.npos && std::string_view("RrDdTt").contains(fragment[first])) {
           field.instruction_style = std::make_shared<Run>(inherited);
           field.instruction_run = node;
         }
@@ -2292,9 +2969,16 @@ gfx::Rect NativeShapeBounds(Node* shape, bool& bottom, WordShapeAnchor& placemen
   double x = offset(hor), y = offset(ver);
   auto* extent = DrawingChild(anchor, "extent", anchor->uri);
   double w = number(extent, "cx") / 9525., h = number(extent, "cy") / 9525.;
+  placement.relative_size = ReadRelativeSize(anchor);
+  if ((!w && placement.relative_size.width.fraction > 0) || (!h && placement.relative_size.height.fraction > 0)) {
+    // Supply a coordinate space for group members until the anchor's section is laid out.
+    const auto fallback = placement.relative_size.Resolve(WordSection{}, 1, {});
+    if (!w) w = fallback.width();
+    if (!h) h = fallback.height();
+  }
+  placement.cell_drawing = gfx::Rect(base::ClampRound(x), base::ClampRound(y),
+      base::ClampRound(std::clamp(w, 0., 32768.)), base::ClampRound(std::clamp(h, 0., 32768.)));
   if (placement.layout_in_cell) {
-    placement.cell_drawing = gfx::Rect(base::ClampRound(x), base::ClampRound(y),
-        base::ClampRound(std::clamp(w, 0., 32768.)), base::ClampRound(std::clamp(h, 0., 32768.)));
     placement.cell_x_align = Value(DrawingChild(hor, "align", anchor->uri));
     placement.cell_y_align = Value(DrawingChild(ver, "align", anchor->uri));
   }
@@ -2322,26 +3006,9 @@ std::optional<uint32_t> ShapePaint(Node* props, Node* ref, const WordTheme& them
   if (First(props, A, "noFill")) return {};
   auto* source = First(props, A, "solidFill");
   if (!source && Attr(ref, "idx") != "0") source = ref;
-  auto* color = First(source, A, "srgbClr");
-  auto rgb = ReadRgb(Attr(color, "val"));
-  if (!rgb && (color = First(source, A, "prstClr"))) rgb = PresetColor(color->Attr("val"));
-  if (!rgb && (color = First(source, A, "sysClr"))) rgb = ReadRgb(color->Attr("lastClr"));
-  if (!rgb) {
-    color = First(source, A, "schemeClr");
-    auto key = Attr(color, "val");
-    if (key == "tx1") key = "text1";
-    if (key == "tx2") key = "text2";
-    if (key == "bg1") key = "background1";
-    if (key == "bg2") key = "background2";
-    if (key == "lt1") key = "light1";
-    if (key == "dk1") key = "dark1";
-    if (key == "lt2") key = "light2";
-    if (key == "dk2") key = "dark2";
-    auto found = theme.colors.find(key);
-    if (found == theme.colors.end()) return {};
-    rgb = found->second;
-  }
-  return ApplyDrawingColorTransforms(color, SK_ColorBLACK | *rgb);
+  if (source) for (const auto& node : source->children)
+    if (auto color = WordDrawingColor(node.get(), theme)) return color;
+  return {};
 }
 
 std::optional<WordPolygon> NativeShape(Node* shape, const WordTheme& theme) {
@@ -2606,29 +3273,56 @@ struct TableContext {
     }
   }
 
+  static bool Condition(Node* flags, std::string_view name, size_t bit, bool fallback) {
+    const auto value = Val(flags, name);
+    if (!value.empty()) return On(value);
+    const auto bits = Val(flags);
+    if (bits.size() != 12 || bits.find_first_not_of("01") != bits.npos) return fallback;
+    static constexpr std::array names{"firstRow", "lastRow", "firstColumn", "lastColumn",
+        "oddVBand", "evenVBand", "oddHBand", "evenHBand", "firstRowFirstColumn",
+        "firstRowLastColumn", "lastRowFirstColumn", "lastRowLastColumn"};
+    if (std::ranges::any_of(names, [&](auto key) { return !Val(flags, key).empty(); })) return fallback;
+    return bits[bit] == '1';
+  }
+
+  static constexpr std::array corner_flags{"firstRowFirstColumn", "firstRowLastColumn",
+                                            "lastRowFirstColumn", "lastRowLastColumn"};
+  static constexpr std::array corner_regions{"nwCell", "neCell", "swCell", "seCell"};
+
+  std::pair<Block, Run> Paragraph(Styles& styles, const std::string& id, Node* flags) {
+    if (row_styles.empty()) return styles.Paragraph(id);
+    auto corners = cell_corners;
+    if (flags) for (size_t i = 0; i < corners.size(); ++i)
+      corners[i] = allowed_corners[i] && Condition(flags, corner_flags[i], 8 + i, corners[i]);
+    if (corners == cell_corners) return styles.Paragraph(id, row_styles, &paragraphs);
+    std::vector<Node*> selected(row_styles.begin(), row_styles.begin() + before_corners);
+    for (size_t i = 0; i < corners.size(); ++i) {
+      auto it = regions.find(corner_regions[i]);
+      if (corners[i] && it != regions.end()) selected.insert(selected.end(), it->second.begin(), it->second.end());
+    }
+    Styles::ParagraphCache local;
+    return styles.Paragraph(id, selected, &local);
+  }
+
   void SelectStyles(Node* row, Node* row_flags, Node* cell_flags, int column, int span) {
     if (cell_styles.empty()) return;
     Node* look = Property("tblLook");
     unsigned mask = 0;
-    base::HexStringToUInt(Val(look), &mask);
+    static constexpr std::array look_names{"firstRow", "lastRow", "firstColumn", "lastColumn", "noHBand", "noVBand"};
+    if (!std::ranges::any_of(look_names, [&](auto key) { return !Val(look, key).empty(); }))
+      base::HexStringToUInt(Val(look), &mask);
     auto enabled = [&](std::string_view name, unsigned bit) {
       auto value = Val(look, name);
       return value.empty() ? (mask & bit) != 0 : On(value);
     };
-    auto flag = [](Node* flags, std::string_view name, size_t index, bool fallback) {
-      auto value = Val(flags, name);
-      if (!value.empty()) return On(value);
-      auto bits = Val(flags);
-      return bits.size() == 12 ? bits[index] == '1' : fallback;
-    };
     const bool is_cell = column >= 0;
     bool use_first_row = enabled("firstRow", 0x20), use_first_col = enabled("firstColumn", 0x80);
-    bool top = (use_first_row || !look) && flag(row_flags, "firstRow", 0, use_first_row && row_index == 0);
+    bool top = (use_first_row || !look) && Condition(row_flags, "firstRow", 0, use_first_row && row_index == 0);
     bool bottom = (enabled("lastRow", 0x40) || !look) &&
-        flag(row_flags, "lastRow", 1, enabled("lastRow", 0x40) && row == last_row);
-    bool left = is_cell && (use_first_col || !look) && flag(cell_flags, "firstColumn", 2, use_first_col && column == 0);
+        Condition(row_flags, "lastRow", 1, enabled("lastRow", 0x40) && row == last_row);
+    bool left = is_cell && (use_first_col || !look) && Condition(cell_flags, "firstColumn", 2, use_first_col && column == 0);
     bool right = is_cell && (enabled("lastColumn", 0x100) || !look) &&
-        flag(cell_flags, "lastColumn", 3, enabled("lastColumn", 0x100) && column + span == logical_columns);
+        Condition(cell_flags, "lastColumn", 3, enabled("lastColumn", 0x100) && column + span == logical_columns);
     std::vector<Node*> selected(cell_styles.rbegin(), cell_styles.rend());
     auto apply = [&](std::string_view region) {
       auto it = regions.find(region);
@@ -2638,23 +3332,29 @@ struct TableContext {
     if (!top && !bottom && !enabled("noHBand", 0x200)) {
       int size = Units(Val(Property("tblStyleRowBandSize")), 1, 1, 1, 65535);
       bool odd = std::max(0, row_index - int(use_first_row)) / size % 2 == 0;
-      if (flag(row_flags, "oddHBand", 6, odd)) apply("band1Horz");
-      if (flag(row_flags, "evenHBand", 7, !odd)) apply("band2Horz");
+      if (Condition(row_flags, "oddHBand", 6, odd)) apply("band1Horz");
+      if (Condition(row_flags, "evenHBand", 7, !odd)) apply("band2Horz");
     }
     if (is_cell && !left && !right && !enabled("noVBand", 0x400)) {
       int size = Units(Val(Property("tblStyleColBandSize")), 1, 1, 1, 65535);
       bool odd = std::max(0, column - int(use_first_col)) / size % 2 == 0;
-      if (flag(cell_flags, "oddVBand", 4, odd)) apply("band1Vert");
-      if (flag(cell_flags, "evenVBand", 5, !odd)) apply("band2Vert");
+      if (Condition(cell_flags, "oddVBand", 4, odd)) apply("band1Vert");
+      if (Condition(cell_flags, "evenVBand", 5, !odd)) apply("band2Vert");
     }
     if (left) apply("firstCol");
     if (right) apply("lastCol");
     if (top) apply("firstRow");
     if (bottom) apply("lastRow");
-    if (top && left) apply("nwCell");
-    if (top && right) apply("neCell");
-    if (bottom && left) apply("swCell");
-    if (bottom && right) apply("seCell");
+    before_corners = selected.size();
+    cell_corners = {top && left, top && right, bottom && left, bottom && right};
+    const bool use_last_row = enabled("lastRow", 0x40), use_last_col = enabled("lastColumn", 0x100);
+    allowed_corners = look ? std::array{use_first_row && use_first_col, use_first_row && use_last_col,
+        use_last_row && use_first_col, use_last_row && use_last_col} : cell_corners;
+    if (is_cell) for (size_t i = 0; i < cell_corners.size(); ++i) {
+      const auto name = corner_flags[i];
+      cell_corners[i] = allowed_corners[i] && Condition(cell_flags, name, 8 + i, Condition(row_flags, name, 8 + i, cell_corners[i]));
+      if (cell_corners[i]) apply(corner_regions[i]);
+    }
     if (selected != row_styles) {
       row_styles = std::move(selected);
       paragraphs.clear();
@@ -2783,6 +3483,8 @@ struct TableContext {
   std::map<int, Node*> row_exceptions;
   std::vector<Node*> cell_styles;
   std::vector<Node*> row_styles;
+  size_t before_corners = 0;
+  std::array<bool, 4> cell_corners{}, allowed_corners{};
   std::map<std::string, std::vector<Node*>, std::less<>> regions;
   raw_ptr<Node> last_row = nullptr;
   int logical_columns = 0;
@@ -2832,6 +3534,249 @@ void JoinDeletedMark(Model& model, size_t head) {
   blocks.pop_back();
 }
 
+// Bound rich text is stored as escaped XML in a custom XML leaf or attribute.
+constexpr std::string_view kFlatPackage = "http://schemas.microsoft.com/office/2006/xmlPackage";
+
+Node* RichDocumentBody(XmlPart& xml) {
+  auto* doc = xml.root.get();
+  if (doc && doc->uri == kFlatPackage && doc->Local() == "package") {
+    for (const auto& part : doc->children) {
+      if (part->uri != kFlatPackage || part->Local() != "part" ||
+          ExtensionAttribute(part.get(), kFlatPackage, "contentType") !=
+              "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml") continue;
+      for (const auto& data : part->children)
+        if (data->uri == kFlatPackage && data->Local() == "xmlData")
+          return First(data->First(W, "document"), W, "body");
+    }
+    return nullptr;
+  }
+  return doc && doc->Is(W, "document") ? doc->First(W, "body") : nullptr;
+}
+
+// Separate package relationships cannot be transplanted with a paragraph.
+// Leave such payloads (and their cached controls) intact.
+bool RichParagraphs(Node* container, bool document_body) {
+  if (!container) return false;
+  auto formatting = [](auto& self, const Node& n) -> bool {
+    if (n.name.empty()) return true;
+    if (Namespace(n.uri) != W || n.Local().ends_with("Change") || n.Is(W, "sectPr") ||
+        n.Is(W, "ins") || n.Is(W, "del") || n.Is(W, "moveFrom") || n.Is(W, "moveTo")) return false;
+    for (const auto& a : n.attrs) if (Namespace(a.uri) == Ns::kOfficeRel) return false;
+    return std::ranges::all_of(n.children, [&](const auto& child) { return self(self, *child); });
+  };
+  for (const auto& p : container->children) {
+    if (p->name.empty() || (document_body && p->Is(W, "sectPr"))) continue;
+    if (!p->Is(W, "p")) return false;
+    for (const auto& run : p->children) {
+      if (run->name.empty()) continue;
+      if (run->Is(W, "pPr") && formatting(formatting, *run)) continue;
+      if (!run->Is(W, "r")) return false;
+      for (const auto& child : run->children)
+        if (!child->name.empty() && !child->Is(W, "t") && !child->Is(W, "br") && !child->Is(W, "cr") &&
+            !child->Is(W, "tab") && !(child->Is(W, "rPr") && formatting(formatting, *child))) return false;
+    }
+  }
+  return true;
+}
+
+bool SameRichNode(const Node& a, const Node& b) {
+  if (a.uri != b.uri || a.Local() != b.Local() || a.text != b.text) return false;
+  auto relevant = [](const Attribute& attr) { return attr.uri != "http://www.w3.org/2000/xmlns/"; };
+  if (std::ranges::count_if(a.attrs, relevant) != std::ranges::count_if(b.attrs, relevant)) return false;
+  for (const auto& attr : a.attrs) {
+    if (!relevant(attr)) continue;
+    if (std::ranges::none_of(b.attrs, [&](const auto& other) {
+          return attr.uri == other.uri && attr.value == other.value &&
+              std::string_view(attr.name).substr(attr.name.rfind(':') + 1) ==
+              std::string_view(other.name).substr(other.name.rfind(':') + 1);
+        })) return false;
+  }
+  auto visible = [&](const auto& child) {
+    return !child->name.empty() || a.Is(W, "t") || !base::TrimWhitespaceASCII(child->text, base::TRIM_ALL).empty();
+  };
+  auto left = a.children.begin(), right = b.children.begin();
+  for (;;) {
+    left = std::find_if(left, a.children.end(), visible);
+    right = std::find_if(right, b.children.end(), visible);
+    if (left == a.children.end() || right == b.children.end())
+      return left == a.children.end() && right == b.children.end();
+    if (!SameRichNode(**left++, **right++)) return false;
+  }
+}
+
+bool CopyRichParagraphs(Node* from, Node* to, std::vector<std::unique_ptr<Node>>* retired = nullptr) {
+  const auto paragraphs = from->All(W, "p");
+  const auto previous = to->All(W, "p");
+  if (!paragraphs.empty() && std::ranges::equal(paragraphs, previous,
+      [](Node* a, Node* b) { return SameRichNode(*a, *b); })) return false;
+  for (auto* old : previous) {
+    auto removed = to->Take(old);
+    if (retired) retired->push_back(std::move(removed));
+  }
+  auto* section = to->First(W, "sectPr");
+  for (auto* paragraph : paragraphs) {
+    auto copy = paragraph->Clone();
+    for (Node* parent = from; parent; parent = parent->parent) InheritWordNamespaces(*copy, *parent);
+    to->Insert(std::move(copy), section);
+  }
+  if (paragraphs.empty()) to->Add("p", section);
+  return true;
+}
+
+bool ReadBoundRichText(Model& model, Node* control) {
+  auto* properties = control->First(W, "sdtPr");
+  auto* mapping = FormMapping(properties);
+  if (!mapping) return false;
+  if (!First(properties, W, "richText") && !First(properties, W, "docPartObj") && !First(properties, W, "docPartList")) {
+    // richText is the default when no other content-control type is present.
+    constexpr std::string_view common = " alias tag id lock placeholder showingPlcHdr rPr temporary dataBinding ";
+    for (const auto& child : properties->children)
+      if (!child->name.empty() && !common.contains(" " + std::string(child->Local()) + " ")) return false;
+  }
+  auto* content = control->First(W, "sdtContent");
+  if (!RichParagraphs(content, false)) return false;
+  auto target = ResolveFormMapping(model, mapping);
+  if (!target) return false;
+  const auto value = target->Value();
+  if (!model.AccountText(value.size())) return false;
+  std::unique_ptr<XmlPart> payload;
+  const auto trimmed = base::TrimWhitespaceASCII(value, base::TRIM_LEADING);
+  const bool markup = trimmed.starts_with('<');
+  if (markup) payload = XmlPart::Parse(value, kMaxDocumentBlocks);
+  else {
+    const std::string envelope = "<pkg:package xmlns:pkg=\"" + std::string(kFlatPackage) +
+        "\"><pkg:part pkg:name=\"/_rels/.rels\" pkg:contentType=\"application/vnd.openxmlformats-package.relationships+xml\">"
+        "<pkg:xmlData><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">"
+        "<Relationship Id=\"rId1\" Type=\"" +
+        (content->uri.starts_with("http://purl.") ? std::string("http://purl.oclc.org/ooxml/officeDocument/relationships") :
+                                                 std::string("http://schemas.openxmlformats.org/officeDocument/2006/relationships")) +
+        "/officeDocument\" Target=\"word/document.xml\"/></Relationships></pkg:xmlData></pkg:part>"
+        "<pkg:part pkg:name=\"/word/document.xml\" pkg:contentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\">"
+        "<pkg:xmlData><w:document xmlns:w=\"" + content->uri +
+        "\"><w:body/></w:document></pkg:xmlData></pkg:part></pkg:package>";
+    payload = XmlPart::Parse(envelope, 128);
+  }
+  Node* body = payload ? RichDocumentBody(*payload) : nullptr;
+  if (!body || body->uri != content->uri || !RichParagraphs(body, true)) return false;
+  if (!markup) body->Add("p")->Add("r")->Add("t")->SetText(value, true);
+  else if (!body->First(W, "p")) body->Add("p", body->First(W, "sectPr"));
+  bool refreshed = CopyRichParagraphs(body, content);
+  if (auto* showing = properties->First(W, "showingPlcHdr"); showing && !value.empty()) {
+    properties->Take(showing);
+    refreshed = true;
+  }
+  model.rich_controls.emplace(control, Model::RichBinding{std::move(*target), std::move(payload), body});
+  if (refreshed && !model.package->signed_package) {
+    model.doc->refresh_bound_controls = true;
+    if (model.saving) model.modified.insert(model.package->main);
+  }
+  return WritableForm(model, control, mapping);
+}
+
+// Project the import into a separate tree. Saving the host retains its original
+// relationship and package part, including content outside the display subset.
+std::unique_ptr<Node> ReadWordChunk(Model& model, Node& anchor) {
+  auto link = model.links.find(anchor.Attr("id", Ns::kOfficeRel));
+  if (link == model.links.end() || !(link->second.Is("aFChunk") || link->second.Is("afChunk"))) return {};
+  const auto& path = link->second.target;
+  const auto type = model.package->Type(path);
+  const bool html = type == "text/html" || type == "application/xhtml+xml";
+  if (!html && type != "application/vnd.openxmlformats-officedocument.wordprocessingml.document") return {};
+  const size_t size = model.package->data->PartSize(path);
+  if (model.imported_word_nodes >= kMaxDocumentBlocks * 4 || !size || size > (32u << 20) || size > (64u << 20) - model.imported_word_bytes) return {};
+  model.imported_word_bytes += size;
+  std::string storage;
+  const auto* bytes = model.package->data->ReadPart(path, storage);
+  if (!bytes) return {};
+  auto body = std::make_unique<Node>();
+  body->name = "w:body";
+  body->uri = anchor.uri;
+  if (!html) {
+    auto imported = Package::EmbeddedWordBody(*bytes);
+    if (!imported) return {};
+    // Keep structural and direct formatting. Package-local identifiers and fields
+    // from another document must not bind to similarly named host objects.
+    auto copy = [&](auto& self, const Node& in, Node& out) -> bool {
+      for (const auto& child : in.children) {
+        if (++model.imported_word_nodes > kMaxDocumentBlocks * 4) return false;
+        if (Namespace(child->uri) != W) continue;
+        const auto name = child->Local();
+        constexpr std::string_view elements = " p r t br tab tbl tr tc pPr rPr tblPr tblGrid gridCol trPr tcPr b bCs i iCs color sz szCs rFonts u highlight strike vertAlign jc spacing ind tblW tcW tblBorders top bottom left right insideH insideV gridSpan vMerge ";
+        if (name == "hyperlink" || name == "sdt" || name == "sdtContent" || name == "ins") {
+          if (!self(self, *child, out)) return false;
+        } else if (elements.contains(" " + std::string(name) + " ")) {
+          auto* node = out.Add(name);
+          node->attrs = child->attrs;
+          if (name == "t") node->SetText(child->Value(), true);
+          else if (!self(self, *child, *node)) return false;
+        }
+      }
+      return true;
+    };
+    if (!copy(copy, *imported, *body)) return {};
+    return body;
+  }
+  const bool utf8 = base::IsStringUTF8(*bytes);
+  const char* encoding = utf8 ? "UTF-8" : nullptr;
+  xmlDoc* parsed = type == "application/xhtml+xml" ?
+      xmlReadMemory(bytes->data(), bytes->size(), nullptr, encoding, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING) :
+      htmlReadMemory(bytes->data(), bytes->size(), nullptr, encoding, HTML_PARSE_NONET | HTML_PARSE_NOERROR | HTML_PARSE_NOWARNING);
+  std::unique_ptr<xmlDoc, decltype(&xmlFreeDoc)> document(parsed, xmlFreeDoc);
+  if (!document) return {};
+  struct Font { bool bold = false, italic = false, underline = false; };
+  auto html_nodes = [&](auto& self, xmlNode* source, Node* container, Node*& paragraph, Font font) -> bool {
+    for (; source; source = source->next) {
+      if (++model.imported_word_nodes > kMaxDocumentBlocks * 4) return false;
+      if (source->type == XML_TEXT_NODE && source->content) {
+        std::string_view value(reinterpret_cast<const char*>(source->content));
+        if (!paragraph && base::TrimWhitespaceASCII(value, base::TRIM_ALL).empty()) continue;
+        if (!paragraph) paragraph = container->Add("p");
+        std::string text;
+        for (char c : value) {
+          if (base::IsAsciiWhitespace(c)) {
+            if ((text.empty() ? !paragraph->children.empty() : text.back() != ' ')) text += ' ';
+          } else text += c;
+        }
+        if (text.empty()) continue;
+        auto* run = paragraph->Add("r");
+        if (font.bold || font.italic || font.underline) {
+          auto* props = run->Add("rPr");
+          if (font.bold) props->Add("b");
+          if (font.italic) props->Add("i");
+          if (font.underline) props->Add("u")->SetAttr("w:val", "single", body->uri);
+        }
+        run->Add("t")->SetText(std::move(text), true);
+        continue;
+      }
+      if (source->type != XML_ELEMENT_NODE) continue;
+      std::string_view tag(reinterpret_cast<const char*>(source->name));
+      if (tag == "script" || tag == "style" || tag == "head" || tag == "template") continue;
+      if (tag == "table" || tag == "tr" || tag == "td" || tag == "th") {
+        paragraph = nullptr;
+        Node* local = nullptr;
+        auto* target = container->Add(tag == "table" ? "tbl" : tag == "tr" ? "tr" : "tc");
+        if (!self(self, source->children, target, local, font)) return false;
+        if (target->Is(W, "tc") && !target->First(W, "p")) target->Add("p");
+      } else if (tag == "br") {
+        if (!paragraph) paragraph = container->Add("p");
+        paragraph->Add("r")->Add("br");
+      } else {
+        const bool heading = tag.size() == 2 && tag.front() == 'h' && tag.back() >= '1' && tag.back() <= '6';
+        const bool block = heading || tag == "p" || tag == "div" || tag == "li" || tag == "section";
+        if (block) paragraph = tag == "p" || heading ? container->Add("p") : nullptr;
+        const Font next{font.bold || heading || tag == "b" || tag == "strong",
+                        font.italic || tag == "i" || tag == "em", font.underline || tag == "u"};
+        if (!self(self, source->children, container, paragraph, next)) return false;
+        if (block) paragraph = nullptr;
+      }
+    }
+    return true;
+  };
+  Node* paragraph = nullptr;
+  if (!html_nodes(html_nodes, xmlDocGetRootElement(document.get()), body.get(), paragraph, {})) return {};
+  return body;
+}
+
 bool Body(Model& model, Node* node, Styles& styles, int& next_row, int row, int col,
           bool editable, std::vector<WordField>& fields, std::optional<WordShading> cell_fill = std::nullopt,
           TableContext* table = nullptr, std::optional<size_t>* pending_mark = nullptr,
@@ -2852,6 +3797,15 @@ bool Body(Model& model, Node* node, Styles& styles, int& next_row, int row, int 
     auto tag = child->Local();
     if (tag == "moveFrom" || tag == "moveTo") model.doc->reliable_page_fields = false;
     if (tag == "tbl" || tag == "tr" || tag == "sectPr" || tag == "altChunk") deleted_mark.reset();
+    if (tag == "altChunk") {
+      if (auto imported = ReadWordChunk(model, *child)) {
+        auto* content = imported.get();
+        model.imported_word_content.push_back(std::move(imported));
+        std::vector<WordField> imported_fields;
+        if (!Body(model, content, styles, next_row, row, col, false, imported_fields, cell_fill, table)) return false;
+      }
+      continue;
+    }
     if (MoveBoundary(model, child.get())) continue;
     const Bookmark start = deleted_mark ? Bookmark{*deleted_mark, model.doc->blocks[*deleted_mark].runs.size()} :
                                           Bookmark{model.doc->blocks.size(), 0};
@@ -2860,8 +3814,8 @@ bool Body(Model& model, Node* node, Styles& styles, int& next_row, int row, int 
     } else if (tag == "p") {
       auto* props = child->First(W, "pPr");
       const auto style_id = Val(First(props, W, "pStyle"));
-      auto [block, base] = table && !table->row_styles.empty() ?
-          styles.Paragraph(style_id, table->row_styles, &table->paragraphs) : styles.Paragraph(style_id);
+      auto [block, base] = table ? table->Paragraph(styles, style_id, First(props, W, "cnfStyle")) :
+                                  styles.Paragraph(style_id);
       block.word_grid = model.doc->word_sections.at(model.word_section).GridFor(table != nullptr);
       block.body_paragraph = node->Is(W, "body");
       block.ends_section = model.section_ends.contains(child.get());
@@ -2893,6 +3847,19 @@ bool Body(Model& model, Node* node, Styles& styles, int& next_row, int row, int 
       if (!control || !control->Is(W, "sdt") || !fields.empty() ||
           !ReadContentControl(model, control, block, base, styles, child.get()))
         ReadInline(model, child.get(), styles, base, block, binding, fields, objects);
+      if (!block.relax_east_asian_breaks && (styles.strict_japanese || !styles.prohibited.empty())) {
+        for (auto& run : block.runs) {
+          auto lang = base::ToLowerASCII(run.east_asian_language.empty() ? run.language : run.east_asian_language);
+          if (lang.empty()) lang = base::ToLowerASCII(base.east_asian_language);
+          if (styles.strict_japanese && (lang == "ja" || lang.starts_with("ja-"))) run.strict_japanese_breaks = true;
+          else {
+            auto rule = styles.prohibited.find(lang);
+            if (rule == styles.prohibited.end()) rule = styles.prohibited.find(lang.substr(0, lang.find('-')));
+            if (rule == styles.prohibited.end()) rule = styles.prohibited.find("");
+            if (rule != styles.prohibited.end()) run.word_kinsoku = rule->second;
+          }
+        }
+      }
       LocateRevision(model, First(props, W, "pPrChange"), WordRevision::kParagraphFormat, start, 0, block.runs.size());
       LocateRevision(model, First(First(props, W, "sectPr"), W, "sectPrChange"), WordRevision::kSectionFormat, start, block.runs.size(), block.runs.size());
       for (auto [name, kind] : {std::pair{"del", WordRevision::kDelete}, {"ins", WordRevision::kInsert},
@@ -2928,15 +3895,32 @@ bool Body(Model& model, Node* node, Styles& styles, int& next_row, int row, int 
       for (Node* box : objects.boxes) {
         std::vector<WordField> box_fields;
         const size_t first = model.doc->blocks.size();
-        auto outer_moves = std::exchange(model.move_ranges, {});
-        if (!Body(model, box, styles, next_row, row, col, false, box_fields)) return false;
-        model.move_ranges = std::move(outer_moves);
+        const bool continuation = box->uri == kWps;
+        Node* owner = continuation ? box : box->parent.get();
+        Node* shape = owner->parent;
+        unsigned id = 0, seq = 0;
+        const auto story_id = owner->Attr("id");
+        const bool linked = owner->uri == kWps &&
+            ((!continuation && story_id.empty()) || (base::StringToUint(story_id, &id) && id <= 65535)) &&
+            (!continuation || (base::StringToUint(owner->Attr("seq"), &seq) && seq && seq <= 65535));
         bool bottom = false;
         WordShapeAnchor placement;
-        auto bounds = ShapeBounds(box->parent->parent, model.doc->word_sections[model.word_section], bottom, placement);
+        auto bounds = ShapeBounds(shape, model.doc->word_sections[model.word_section], bottom, placement);
+        if (continuation) {
+          if (!linked || bounds.IsEmpty()) continue;
+          Block frame;
+          frame.editable = false;
+          frame.row = row;
+          frame.column = col;
+          if (!model.Add(std::move(frame), {})) return false;
+        } else {
+          auto outer_moves = std::exchange(model.move_ranges, {});
+          if (!Body(model, box, styles, next_row, row, col, linked && editable && !section_locked &&
+                    outer_moves.empty() && fields.empty(), box_fields)) return false;
+          model.move_ranges = std::move(outer_moves);
+        }
         if (!bounds.IsEmpty()) {
           // VML textbox insets are physical lengths in left, top, right, bottom order.
-          Node* shape = box->parent->parent;
           auto* body_props = DrawingChild(shape, "bodyPr", kWps);
           const bool autofit = First(body_props, A, "spAutoFit") &&
               Attr(First(ShapeProperties(shape), A, "prstGeom"), "prst") == "rect";
@@ -2949,7 +3933,7 @@ bool Body(Model& model, Node* node, Styles& styles, int& next_row, int row, int 
             if (name == "ellipse") bounds.Inset(gfx::Insets::VH(base::ClampRound(.146447 * bounds.height()), base::ClampRound(.146447 * bounds.width())));
             if (name == "triangle") bounds.Inset(gfx::Insets::TLBR(bounds.height() / 2, bounds.width() / 4, 0, bounds.width() / 4));
           }
-          const auto inset = Attr(box->parent, "inset");
+          const auto inset = Attr(owner, "inset");
           auto values = base::SplitStringPiece(inset, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
           auto side = [&](size_t i, double fallback) {
             constexpr auto names = std::to_array({"lIns", "tIns", "rIns", "bIns"});
@@ -2961,6 +3945,7 @@ bool Body(Model& model, Node* node, Styles& styles, int& next_row, int row, int 
             auto& text = model.doc->blocks[i];
             text.bounds = bounds;
             text.floating_text = true;
+            if (linked) text.linked_textbox.emplace(id, seq);
             text.autofit_text_box = autofit;
             if (body_props) {
               const auto horizontal = body_props->Attr("horzOverflow");
@@ -2983,6 +3968,7 @@ bool Body(Model& model, Node* node, Styles& styles, int& next_row, int row, int 
     } else if (tag == "tbl") {
       const bool continued = child.get() == continuing_table;
       if (!continued) layout_table_id = next_row;
+      const size_t formula_table = ++model.word_table_serial;
       const size_t first = model.doc->blocks.size();
       TableContext context(child.get(), styles);
       context.header_prefix = !continued || header_prefix;
@@ -3026,6 +4012,33 @@ bool Body(Model& model, Node* node, Styles& styles, int& next_row, int row, int 
       auto* indent = context.Property("tblInd");
       auto* bidi = context.Property("bidiVisual");
       const bool rtl = bidi && On(Val(bidi));
+      auto* position = context.Property("tblpPr");
+      bool floating = position && !position->attrs.empty() && !table;
+      for (Node* parent = child->parent; floating && parent; parent = parent->parent) {
+        if (parent->Is(W, "txbxContent") || parent->Is(W, "footnote") || parent->Is(W, "endnote") || parent->Is(W, "comment"))
+          floating = false;
+      }
+      if (floating) {
+        auto placement = std::make_shared<WordTablePosition>();
+        auto distance = [&](const char* key) { return TwipUnits(Val(position, key), 15, 0, -65536, 65536); };
+        placement->horizontal = Val(position, "horzAnchor");
+        placement->vertical = Val(position, "vertAnchor");
+        placement->x_align = Val(position, "tblpXSpec");
+        placement->y_align = Val(position, "tblpYSpec");
+        auto coordinate = [&](const char* key) {
+          return TwipUnits(Val(position, key), 1, 0, 0, 32767);
+        };
+        const int x = coordinate("tblpX"), y = coordinate("tblpY");
+        // Word stores a zero offset as one twip to distinguish a floating table.
+        placement->x = base::ClampRound(std::max(0, x - 1) / 15.);
+        placement->y = base::ClampRound(std::max(0, y - 1) / 15.);
+        placement->distance = gfx::Insets::TLBR(std::max(0, distance("topFromText")), std::max(0, distance("leftFromText")),
+            std::max(0, distance("bottomFromText")), std::max(0, distance("rightFromText")));
+        const bool ignored = !x && !y && placement->x_align.empty() && placement->y_align.empty() &&
+            (placement->horizontal.empty() || placement->horizontal == "text") && placement->vertical != "text";
+        if (!ignored)
+          for (size_t j = first; j < model.doc->blocks.size(); ++j) model.doc->blocks[j].table_position = placement;
+      }
       const int spacing = TwipUnits(Val(context.Property("tblCellSpacing"), "w"), 15, 0, 0, 32000);
       int first_row = INT_MAX, last_row = -1, columns = std::max(context.logical_columns, static_cast<int>(edges.size()) - 1);
       for (size_t i = first; i < model.doc->blocks.size(); ++i) {
@@ -3047,6 +4060,7 @@ bool Body(Model& model, Node* node, Styles& styles, int& next_row, int row, int 
         if (b.table_depth_set || b.column < 0) continue;
         b.table_depth_set = true;
         b.table_id = layout_table_id;
+        b.formula_table = formula_table;
         b.rtl_table = rtl;
         b.table_columns = columns;
         b.fixed_table_layout = context.fixed;
@@ -3247,6 +4261,7 @@ bool Body(Model& model, Node* node, Styles& styles, int& next_row, int row, int 
         for (size_t i = first; i < model.doc->blocks.size(); ++i) {
           auto& b = model.doc->blocks[i];
           if (b.row != r) continue;
+          b.formula_row = table ? table->row_index + 1 : 0;
           b.table_alignment = table ? table->row_alignment : WordTableAlignment::kStart;
           b.cell_fit_text = !b.floating_text && std::exchange(fit_first, false);
           b.grid_span = span;
@@ -3275,7 +4290,9 @@ bool Body(Model& model, Node* node, Styles& styles, int& next_row, int row, int 
         table->logical_columns = std::max(table->logical_columns, c + after);
       }
     } else if (tag == "sdt" || tag == "sdtContent" || tag == "customXml" || tag == "ins" || tag == "moveTo") {
-      if (!Body(model, child.get(), styles, next_row, row, col, editable && tag != "sdt" && tag != "ins" && tag != "moveTo", fields, cell_fill, table, &deleted_mark, finish_section))
+      const bool rich = tag == "sdt" && ReadBoundRichText(model, child.get());
+      if (!Body(model, child.get(), styles, next_row, row, col, editable && (tag != "sdt" || rich) &&
+                tag != "ins" && tag != "moveTo", fields, cell_fill, table, &deleted_mark, finish_section))
         return false;
     }
   }
@@ -3305,6 +4322,295 @@ void SetWordAttribute(Node* node, std::string_view name, std::string value) {
     node->SetAttr("xmlns:crofficeWord", node->uri, "http://www.w3.org/2000/xmlns/");
   }
   node->SetAttr(prefix + std::string(name), std::move(value), node->uri);
+}
+
+Node* Property(Node* props, std::string_view tag, std::string_view successors);
+void WriteControlText(Node* leaf, std::string_view text, bool multiline);
+
+void WriteContentCheckbox(Node* data, Node* glyph, bool state, char16_t symbol, const std::string& font) {
+  auto* checked = Word14Child(data, "checked");
+  if (!checked) checked = data->Add("checked", data->children.empty() ? nullptr : data->children.front().get());
+  SetWordAttribute(checked, "val", state ? "1" : "0");
+  if (glyph->Is(W, "sym")) {
+    SetWordAttribute(glyph, "font", font);
+    SetWordAttribute(glyph, "char", base::StringPrintf("%04X", static_cast<unsigned>(symbol)));
+  } else glyph->SetText(base::UTF16ToUTF8(std::u16string(1, symbol)));
+  auto* run = glyph->parent.get();
+  auto* props = run->First(W, "rPr");
+  if (!props) props = run->Add("rPr", glyph);
+  auto* fonts = props->First(W, "rFonts");
+  if (!fonts) {
+    Node* before = nullptr;
+    for (const auto& child : props->children)
+      if (!child->name.empty() && !child->Is(W, "rStyle")) { before = child.get(); break; }
+    fonts = props->Add("rFonts", before);
+  }
+  std::erase_if(fonts->attrs, [&](const Attribute& a) {
+    return Namespace(a.uri) == W && base::EndsWith(a.name, "theme", base::CompareCase::INSENSITIVE_ASCII);
+  });
+  for (const char* attr : {"ascii", "hAnsi", "eastAsia", "cs"}) SetWordAttribute(fonts, attr, font);
+}
+
+// Reset the value of a simple unbound control while retaining the item layout.
+size_t ResetRepeatedValue(Model& model, Node* control) {
+  if (!control->Is(W, "sdt")) return 0;
+  auto* pr = control->First(W, "sdtPr");
+  auto* content = control->First(W, "sdtContent");
+  if (!content || !pr || FormMapping(pr) || Word15Child(pr, "repeatingSectionItem") ||
+      Word15Child(pr, "repeatingSection")) return 0;
+  auto* date = First(pr, W, "date");
+  auto* list = First(pr, W, "comboBox");
+  if (!list) list = First(pr, W, "dropDownList");
+  auto* box = Word14Child(pr, "checkbox");
+  if (!box && !date && !list && !First(pr, W, "text") && !First(pr, W, "richText")) {
+    // With no type element, an SDT defaults to rich text.
+    constexpr std::string_view common = " alias tag id lock placeholder showingPlcHdr rPr temporary ";
+    for (const auto& child : pr->children)
+      if (!child->name.empty() && (!child->Is(W, child->Local()) ||
+          !common.contains(" " + std::string(child->Local()) + " "))) return 0;
+  }
+  if (auto* showing = First(pr, W, "showingPlcHdr"); showing && On(Val(showing))) return 0;
+  Node* container = content;
+  if (auto* cell = container->First(W, "tc")) {
+    for (const auto& child : container->children) if (!child->name.empty() && child.get() != cell) return 0;
+    container = cell;
+  }
+  auto paragraphs = container->All(W, "p");
+  if (!paragraphs.empty()) {
+    for (const auto& child : container->children)
+      if (!child->name.empty() && !child->Is(W, "tcPr") && !child->Is(W, "p")) return 0;
+  } else paragraphs.push_back(container);
+  std::vector<Node*> leaves;
+  for (auto* paragraph : paragraphs) {
+    for (const auto& child : paragraph->children) {
+      if (child->name.empty() || child->Is(W, "pPr")) continue;
+      if (!child->Is(W, "r")) return 0;
+      for (const auto& leaf : child->children) {
+        if (leaf->name.empty() || leaf->Is(W, "rPr")) continue;
+        if (!leaf->Is(W, "t") && !leaf->Is(W, "br") && !leaf->Is(W, "cr") &&
+            !leaf->Is(W, "tab") && !(box && leaf->Is(W, "sym"))) return 0;
+        if (paragraph == paragraphs.front()) leaves.push_back(leaf.get());
+      }
+    }
+  }
+  if (box) {
+    if (leaves.size() != 1 || (!leaves[0]->Is(W, "t") && !leaves[0]->Is(W, "sym"))) return 0;
+    auto* checked = Word14Child(box, "checked");
+    const bool was_checked = checked && On(ExtensionAttribute(checked, kWord14, "val"));
+    auto* state = Word14Child(box, "uncheckedState");
+    auto hex = ExtensionAttribute(state, kWord14, "val");
+    auto font = ExtensionAttribute(state, kWord14, "font");
+    unsigned symbol = 0x2610;
+    if (!hex.empty() && (hex.size() != 4 || !base::HexStringToUInt(hex, &symbol) ||
+        symbol < 32 || (symbol >= 0xd800 && symbol <= 0xdfff) || symbol >= 0xfffe)) return 0;
+    auto* glyph = leaves.front();
+    if (!was_checked) {
+      unsigned displayed = 0;
+      if (glyph->Is(W, "sym") ? base::HexStringToUInt(Val(glyph, "char"), &displayed) && displayed == symbol :
+          glyph->Value() == base::UTF16ToUTF8(std::u16string(1, static_cast<char16_t>(symbol)))) return 0;
+    }
+    WriteContentCheckbox(box, glyph, false, static_cast<char16_t>(symbol), font.empty() ? "MS Gothic" : font);
+    return 1;
+  }
+  const auto text = base::UTF16ToUTF8(FormPlaceholder(model, pr));
+  for (size_t n = 1; n < paragraphs.size(); ++n) container->Take(paragraphs[n]);
+  if (leaves.empty()) leaves.push_back(paragraphs.front()->Add("r")->Add("t"));
+  for (auto* leaf : leaves) WriteControlText(leaf, leaf == leaves.front() ? text : "", true);
+  SetWordAttribute(Property(pr, "showingPlcHdr", " dataBinding temporary id tag comboBox date dropDownList richText text "), "val", "1");
+  if (auto* type = date ? date : list) std::erase_if(type->attrs, [&](const Attribute& attr) {
+    return Namespace(attr.uri) == W && std::string_view(attr.name).substr(attr.name.rfind(':') + 1) ==
+        (date ? "fullDate" : "lastValue");
+  });
+  return text.size();
+}
+
+size_t ResetRepeatedChildren(Model& model, Node* node, size_t budget) {
+  size_t changed = 0;
+  if (node->Is(W, "sdt")) {
+    auto* props = node->First(W, "sdtPr");
+    if (Word15Child(props, "repeatingSection") || FormMapping(props)) return 0;
+    changed += ResetRepeatedValue(model, node);
+  }
+  for (const auto& child : node->children) {
+    if (changed >= budget) break;
+    if (!child->name.empty()) changed += ResetRepeatedChildren(model, child.get(), budget - changed);
+  }
+  return changed;
+}
+
+bool IsPictureDrawingId(const Node& node) {
+  return ((node.uri == kWp || node.uri == kStrictWp) && node.Local() == "docPr") ||
+      ((node.uri == "http://schemas.openxmlformats.org/drawingml/2006/picture" ||
+        node.uri == "http://purl.oclc.org/ooxml/drawingml/picture") && node.Local() == "cNvPr");
+}
+
+bool RepeatablePicture(Model& model, Node* drawing) {
+  auto* shape = DrawingChild(drawing, "inline", kWp, kStrictWp);
+  if (!shape || !DrawingChild(shape, "docPr", shape->uri)) return false;
+  auto* data = First(First(shape, A, "graphic"), A, "graphicData");
+  auto* pic = DrawingChild(data, "pic", "http://schemas.openxmlformats.org/drawingml/2006/picture",
+                           "http://purl.oclc.org/ooxml/drawingml/picture");
+  auto* blip = pic ? First(DrawingChild(pic, "blipFill", pic->uri), A, "blip") : nullptr;
+  return blip && (!EmbeddedImage(*model.package, model.links, blip, false).empty() ||
+                  !EmbeddedSvg(*model.package, model.links, blip).empty());
+}
+
+// Rebuild the cached Word items before collecting paragraph, table and form bindings.
+// Each relative mapping retains its original namespace prefixes and suffix.
+void RestoreRepeatingSections(Model& model, Node* body) {
+  if (std::ranges::none_of(model.links, [](const auto& entry) { return entry.second.Is("customXml"); })) return;
+  auto walk = [](auto& self, Node* node, auto&& visit, bool all_branches = false) -> void {
+    visit(node);
+    if (!all_branches && IsAlternate(*node)) {
+      if (auto* branch = SelectBranch(*node)) self(self, branch, visit);
+      return;
+    }
+    for (const auto& child : node->children)
+      if (!child->name.empty()) self(self, child.get(), visit, all_branches);
+  };
+  std::set<int> ids;
+  std::set<unsigned> drawing_ids;
+  unsigned next_drawing = 1;
+  bool scanned_other_stories = false;
+  auto reserve_drawing_id = [&](Node* node) {
+    if (IsPictureDrawingId(*node)) {
+      unsigned id;
+      if (base::StringToUint(node->Attr("id"), &id)) drawing_ids.insert(id);
+    }
+  };
+  bool has_sections = false;
+  walk(walk, body, [&](Node* node) {
+    reserve_drawing_id(node);
+    if (!node->Is(W, "sdtPr")) return;
+    int id;
+    if (base::StringToInt(Val(node->First(W, "id")), &id)) ids.insert(id);
+    has_sections |= Word15Child(node, "repeatingSection") != nullptr;
+  }, true);
+  if (!has_sections) return;
+  size_t remaining = kMaxDocumentBlocks, remaining_bytes = 32u << 20;
+  int next_id = 1;
+  std::map<Node*, size_t> positions;
+  auto position = [&](Node* element) {
+    Node* parent = element->parent.get();
+    if (!parent || parent->name.empty()) return size_t{1};
+    if (!positions.contains(element)) {
+      std::map<std::pair<std::string_view, std::string_view>, size_t> counts;
+      for (const auto& child : parent->children) if (!child->name.empty())
+        positions[child.get()] = ++counts[{child->uri, child->Local()}];
+    }
+    return positions.at(element);
+  };
+  walk(walk, body, [&](Node* control) {
+    if (!control->Is(W, "sdt")) return;
+    auto* pr = control->First(W, "sdtPr");
+    if (!Word15Child(pr, "repeatingSection")) return;
+    auto* content = control->First(W, "sdtContent");
+    if (!content) return;
+    std::vector<Node*> items;
+    for (const auto& child : content->children) {
+      if (child->name.empty()) continue;
+      if (!child->Is(W, "sdt") || !Word15Child(child->First(W, "sdtPr"), "repeatingSectionItem")) return;
+      items.push_back(child.get());
+    }
+    if (items.empty()) return;
+    std::vector<Node*> records;
+    ResolveFormMapping(model, FormMapping(pr), &records);
+    if (records.empty() || records.size() > kMaxDocumentBlocks) return;
+    const size_t cached_items = std::min(records.size(), items.size());
+    for (size_t i = 0; i < cached_items && remaining_bytes; ++i) {
+      const size_t changed = ResetRepeatedChildren(model, items[i], remaining_bytes);
+      if (changed) model.modified.insert(model.package->main);
+      remaining_bytes -= std::min(changed, remaining_bytes);
+    }
+    if (records.size() > items.size()) {
+      size_t nodes = 0, bytes = 0;
+      bool shared_identity = false;
+      walk(walk, items.front(), [&](Node* node) {
+        nodes += 1 + node->children.size();
+        bytes += node->name.size() + node->uri.size();
+        for (const auto& attr : node->attrs) bytes += attr.name.size() + attr.value.size() + attr.uri.size();
+        for (const auto& child : node->children) if (child->name.empty()) bytes += child->text.size();
+        // Review ranges and drawings may also have IDs referenced outside the item.
+        if ((node->Is(W, "drawing") && !RepeatablePicture(model, node)) || node->Is(W, "pict") || node->Is(W, "bookmarkStart") || node->Is(W, "bookmarkEnd") ||
+            node->Is(W, "commentReference") || node->Is(W, "commentRangeStart") || node->Is(W, "commentRangeEnd") ||
+            node->Is(W, "ins") || node->Is(W, "del") || node->Is(W, "moveFrom") || node->Is(W, "moveTo")) shared_identity = true;
+      }, true);
+      const size_t extra = records.size() - items.size();
+      if (shared_identity || extra > remaining / nodes || extra > remaining_bytes / std::max<size_t>(1, bytes)) return;
+      if (!scanned_other_stories && !drawing_ids.empty()) {
+        for (const auto& [id, link] : model.links) {
+          if (link.Is("header") || link.Is("footer") || link.Is("footnotes") || link.Is("endnotes") || link.Is("comments"))
+            if (auto* story = model.package->Part(link.target)) walk(walk, story, reserve_drawing_id, true);
+        }
+        scanned_other_stories = true;
+      }
+      remaining -= extra * nodes;
+      remaining_bytes -= extra * bytes;
+      while (items.size() < records.size()) {
+        auto copy = items.front()->Clone();
+        walk(walk, copy.get(), [&](Node* node) {
+          if (IsPictureDrawingId(*node)) {
+            while (drawing_ids.contains(next_drawing)) ++next_drawing;
+            node->SetAttr("id", base::NumberToString(next_drawing++));
+          }
+          if ((node->uri == kWp || node->uri == kStrictWp) && node->Local() == "inline")
+            std::erase_if(node->attrs, [](const Attribute& attr) {
+              return attr.uri == "http://schemas.microsoft.com/office/word/2010/wordprocessingDrawing" &&
+                  (attr.name.ends_with(":anchorId") || attr.name.ends_with(":editId"));
+            });
+          if (node->Is(W, "sdtPr")) if (auto* id = node->First(W, "id")) {
+            while (ids.contains(next_id)) ++next_id;
+            SetWordAttribute(id, "val", base::NumberToString(next_id++));
+          }
+          if (node->Is(W, "p")) std::erase_if(node->attrs, [](const Attribute& attr) {
+            auto name = std::string_view(attr.name);
+            const auto local = name.substr(name.rfind(':') + 1);
+            return attr.uri == kWord14 && (local == "paraId" || local == "textId");
+          });
+        }, true);
+        items.push_back(content->Insert(std::move(copy)));
+      }
+      model.modified.insert(model.package->main);
+    }
+    if (items.size() > records.size()) {
+      std::set<Node*> surplus(items.begin() + records.size(), items.end());
+      std::erase_if(content->children, [&](const auto& child) { return surplus.contains(child.get()); });
+      items.resize(records.size());
+      model.modified.insert(model.package->main);
+    }
+    model.bound_repeating_sections.insert(control);
+    const std::set<Node*> members(records.begin(), records.end());
+    std::map<std::tuple<std::string, std::string, std::string>, RepeatPath> paths;
+    for (size_t i = 0; i < items.size(); ++i) {
+      std::vector<size_t> indices;
+      for (Node* xml = records[i]; xml && !xml->name.empty(); xml = xml->parent.get())
+        indices.push_back(position(xml));
+      walk(walk, items[i], [&](Node* node) {
+        if (!node->Is(W, "sdtPr")) return;
+        auto* binding = FormMapping(node);
+        if (!binding) return;
+        const auto original = MappingAttribute(binding, "xpath");
+        auto [entry, fresh] = paths.try_emplace({MappingAttribute(binding, "storeItemID"), MappingAttribute(binding, "prefixMappings"), original},
+                                                RepeatPath{members, {}, {}});
+        auto& plan = entry->second;
+        if (fresh) ResolveFormMapping(model, binding, nullptr, &plan);
+        if (!plan.relative || plan.steps.size() != indices.size()) return;
+        std::string xpath;
+        for (size_t n = 0; n < indices.size(); ++n)
+          xpath += "/" + plan.steps[n] + "[" + base::NumberToString(indices[indices.size() - 1 - n]) + "]";
+        xpath += plan.suffix;
+        if (xpath == original) return;
+        for (auto& attr : binding->attrs) {
+          if ((Namespace(attr.uri) == W || attr.uri == binding->uri) &&
+              std::string_view(attr.name).substr(attr.name.rfind(':') + 1) == "xpath") {
+            attr.value = std::move(xpath);
+            model.modified.insert(model.package->main);
+            break;
+          }
+        }
+      });
+    }
+  });
 }
 
 void SetWordValue(Node* node, std::string value) {
@@ -3708,6 +5014,15 @@ void WriteText(Node* run, Node* before, std::u16string_view text) {
 }
 
 void WriteRunFormatting(Node* formatting, const Run& run, const Run& inherited) {
+  if (run.character_style != inherited.character_style) {
+    auto* style = formatting->First(W, "rStyle");
+    if (run.character_style.empty()) {
+      if (style) formatting->Take(style);
+    } else {
+      if (!style) style = formatting->Add("rStyle", formatting->children.empty() ? nullptr : formatting->children.front().get());
+      SetWordValue(style, run.character_style);
+    }
+  }
   if (run.emphasis != inherited.emphasis) {
     constexpr std::array names{"none", "dot", "circle", "comma", "underDot"};
     SetWordValue(Property(formatting, "em", " lang eastAsianLayout specVanish oMath rPrChange "),
@@ -3816,7 +5131,7 @@ bool WriteStoryEdit(Model& model, Binding& binding, const Block& block, const Bl
 }
 
 bool ChangedFormatting(const Run& run, const Run& original) {
-  return run.emphasis != original.emphasis || run.fit_text != original.fit_text || run.all_caps != original.all_caps || run.small_caps != original.small_caps || run.tracking != original.tracking || run.word_position != original.word_position || run.double_strike != original.double_strike || run.snap_to_grid != original.snap_to_grid || run.underline != original.underline ||
+  return run.character_style != original.character_style || run.emphasis != original.emphasis || run.fit_text != original.fit_text || run.all_caps != original.all_caps || run.small_caps != original.small_caps || run.tracking != original.tracking || run.word_position != original.word_position || run.double_strike != original.double_strike || run.snap_to_grid != original.snap_to_grid || run.underline != original.underline ||
          run.slide_underline != original.slide_underline || run.heavy_underline != original.heavy_underline ||
          run.underline_color != original.underline_color || run.strike != original.strike || run.highlight != original.highlight || run.baseline != original.baseline || run.rgb != original.rgb || run.bold != original.bold || run.italic != original.italic || run.complex_bold != original.complex_bold ||
          run.complex_italic != original.complex_italic || FontChanged(run, original) ||
@@ -4037,12 +5352,45 @@ bool ContainsTocAnnotation(const Node& node) {
   return std::ranges::any_of(node.children, [](const auto& child) { return ContainsTocAnnotation(*child); });
 }
 
-// Rewrite only a heading-based TOC result, keeping both boundary runs, the
+// Field instructions do not necessarily produce a visible run. Use XML order so
+// adjacent XE fields on opposite sides of a bookmark remain distinguishable.
+struct FieldBookmarkScope {
+  std::set<const Node*> paragraphs, fields;
+
+  bool Read(Node* body, std::string_view name) {
+    bool started = false, finished = false;
+    std::string id;
+    auto visit = [&](auto& self, Node* node, Node* paragraph) -> void {
+      if (finished || node->Is(W, "txbxContent")) return;
+      if (!started && node->Is(W, "bookmarkStart") &&
+          base::EqualsCaseInsensitiveASCII(Val(node, "name"), name)) {
+        id = Val(node, "id");
+        started = !id.empty();
+      } else if (started && node->Is(W, "bookmarkEnd") && Val(node, "id") == id) {
+        finished = true;
+        return;
+      } else if (node->Is(W, "p")) paragraph = node;
+      else if (started) {
+        if (node->Is(W, "fldSimple") || node->Is(W, "fldChar")) fields.insert(node);
+        if (paragraph && (node->Is(W, "t") || node->Is(W, "tab") || node->Is(W, "drawing")))
+          paragraphs.insert(paragraph);
+      }
+      for (const auto& child : node->children) self(self, child.get(), paragraph);
+    };
+    visit(visit, body, nullptr);
+    return finished;
+  }
+};
+
+// Rewrite the TOC result, keeping both boundary runs, the
 // containing content control and everything outside the outer field.
-bool UpdateContentsField(Model& model, const Model::ContentsField& field, const TocUpdate& update,
+bool UpdateContentsField(Model& model, Node* body, const Model::ContentsField& field, const TocUpdate& update, const Styles& styles,
                          std::set<int>& ids, int& next_id) {
-  Node* begin_run = field.separate->parent, *end_run = field.end->parent;
-  if (!begin_run || !end_run || begin_run == end_run || !begin_run->Is(W, "r") || !end_run->Is(W, "r")) return false;
+  Node* simple = field.separate->Is(W, "fldSimple") ? field.separate.get() : nullptr;
+  Node* begin_run = simple ? simple : field.separate->parent.get();
+  Node* end_run = simple ? simple : field.end->parent.get();
+  if (!begin_run || !end_run || (!simple && (begin_run == end_run || !begin_run->Is(W, "r") || !end_run->Is(W, "r"))))
+    return false;
   Node* first = begin_run->parent, *last = end_run->parent;
   if (!first || !last || !first->Is(W, "p") || !last->Is(W, "p") || first->parent != last->parent) return false;
   Node* container = first->parent;
@@ -4052,36 +5400,136 @@ bool UpdateContentsField(Model& model, const Model::ContentsField& field, const 
   if (!positions.contains(first) || !positions.contains(last)) return false;
   size_t start = positions[first], finish = positions[last];
   if (start > finish || finish >= update.pages.size()) return false;
+  const auto tokens = FieldTokens(field.instruction);
+  std::u16string chapter_id;
+  std::string chapter_delimiter = "-";
+  std::optional<std::string> entry_separator;
+  for (size_t j = 1; j + 1 < tokens.size(); ++j) {
+    if (base::EqualsCaseInsensitiveASCII(tokens[j], "\\s")) chapter_id = StyleKey(tokens[++j]);
+    else if (base::EqualsCaseInsensitiveASCII(tokens[j], "\\d")) chapter_delimiter = tokens[++j];
+    else if (base::EqualsCaseInsensitiveASCII(tokens[j], "\\p")) entry_separator = tokens[++j];
+  }
+  std::map<size_t, std::string> chapters;
+  if (!chapter_id.empty()) {
+    model.doc->RefreshCaptionFields();
+    for (size_t n = 0; n < model.doc->blocks.size(); ++n) {
+      const auto& block = model.doc->blocks[n];
+      if (block.floating_text || block.endnote_paragraph || (n >= start && n <= finish)) continue;
+      for (const auto& run : block.runs)
+        if (run.caption && !run.caption_continuation && !run.caption->style_ref && StyleKey(run.caption->target) == chapter_id) {
+          auto number = base::UTF16ToUTF8(run.caption->hide && run.hidden_sequence_number ?
+              WordNumber(*run.hidden_sequence_number, run.caption->format) : run.sequence_result.value_or(run.text));
+          if (!number.empty()) chapters[n] = number + chapter_delimiter;
+        }
+    }
+  }
+  auto chapter_prefix = [&](size_t target) -> std::string {
+    auto it = chapters.upper_bound(target);
+    return it == chapters.begin() ? std::string() : std::prev(it)->second;
+  };
   if (!update.entire) {
     for (size_t n = start; n <= finish; ++n) {
       const auto& block = model.doc->blocks[n];
       for (size_t r = 0; r < block.runs.size(); ++r) {
         const auto& run = block.runs[r];
         if (!run.toc_page || r >= model.bindings[n].leaves.size()) continue;
-        auto label = update.bookmark_pages.find({run.field_target, run.field_number});
-        if (label == update.bookmark_pages.end()) continue;
+        auto label = update.page_results.find({block.source_index, run.origin});
+        if (label == update.page_results.end()) continue;
         auto* leaf = model.bindings[n].leaves[r];
-        auto page = run.field_code == "continuation" ? "" : base::UTF16ToUTF8(label->second);
-        if (leaf->Is(W, "t") && leaf->Value() != page) {
-          leaf->SetText(std::move(page), true);
-          model.modified.insert(model.package->main);
+        if (!chapter_id.empty() && run.field_code == "PAGEREF") {
+          auto target = model.doc->bookmarks.find(run.field_target);
+          if (target != model.doc->bookmarks.end()) {
+            // The prefix belongs outside PAGEREF so live pagination preserves it.
+            auto prefix = chapter_prefix(target->second.block);
+            Node* tab = nullptr;
+            for (size_t k = r; k > 0; --k) {
+              auto* previous = model.bindings[n].leaves[k - 1];
+              if (previous->Is(W, "tab") || (entry_separator && previous->Is(W, "t") && previous->Value() == *entry_separator)) {
+                tab = previous->parent;
+                break;
+              }
+            }
+            if (tab && tab->parent) {
+              std::vector<Node*> prefix_text;
+              Node* boundary = tab->Next();
+              for (; boundary; boundary = boundary->Next()) {
+                if (boundary->name.starts_with('#')) continue;
+                if (!boundary->Is(W, "r") || boundary->First(W, "fldChar") || boundary->First(W, "instrText")) break;
+                if (std::ranges::any_of(boundary->children, [](const auto& child) {
+                      return !child->name.starts_with('#') && !child->Is(W, "rPr") && !child->Is(W, "t");
+                    })) break;
+                for (auto* text : boundary->All(W, "t")) prefix_text.push_back(text);
+              }
+              if (boundary && (boundary->Is(W, "fldSimple") || Val(First(boundary, W, "fldChar"), "fldCharType") == "begin")) {
+                if (prefix_text.empty() && !prefix.empty()) prefix_text.push_back(tab->parent->Add("r", boundary)->Add("t"));
+                for (size_t k = 0; k < prefix_text.size(); ++k) {
+                  const std::string desired = k ? std::string() : prefix;
+                  if (prefix_text[k]->Value() == desired) continue;
+                  prefix_text[k]->SetText(desired, true);
+                  model.modified.insert(model.package->main);
+                }
+              }
+            }
+          }
         }
+        if (leaf->Is(W, "t") ? leaf->Value() == base::UTF16ToUTF8(label->second) : label->second.empty()) continue;
+        if (!model.WriteWordField(leaf, run, label->second)) return false;
+        model.modified.insert(model.package->main);
       }
     }
     return true;
   }
-  int low = 1, high = 3;
-  bool links = false, outline = false;
-  const auto tokens = FieldTokens(field.instruction);
+  if (simple && ContainsTocAnnotation(*simple)) return false;
+  int low = 1, high = 3, omit_low = 0, omit_high = 0;
+  std::optional<FieldBookmarkScope> scope;
+  bool links = false, outline = false, headings_requested = false, custom_requested = false;
+  std::optional<std::string> tc_type;
+  int tc_low = 1, tc_high = 9;
+  std::u16string caption_sequence;
+  bool caption_text_only = false;
+  std::map<std::string, int> style_levels;
   for (size_t j = 1; j < tokens.size(); ++j) {
     auto key = base::ToLowerASCII(tokens[j]);
+    if ((key == "\\s" || key == "\\d" || key == "\\p") && j + 1 < tokens.size()) { ++j; continue; }
     if (key == "\\h") links = true;
     else if (key == "\\u") outline = true;
     else if (key == "\\z") continue;
-    else if (key == "\\o" && ++j < tokens.size()) {
-      auto range = base::SplitStringPiece(tokens[j], "-", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
-      if (range.size() != 2 || !base::StringToInt(range[0], &low) || !base::StringToInt(range[1], &high) ||
-          low < 1 || high > 9 || low > high) return false;
+    else if ((key == "\\c" || key == "\\a") && ++j < tokens.size() && !tokens[j].empty()) {
+      caption_sequence = StyleKey(tokens[j]);
+      caption_text_only = key == "\\a";
+    } else if (key == "\\t" && ++j < tokens.size()) {
+      custom_requested = true;
+      const auto list = tokens[j];
+      auto pairs = base::SplitStringPiece(list, list.contains(';') ? ";" : ",",
+                                          base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
+      if (pairs.empty() || pairs.size() % 2) return false;
+      for (size_t i = 0; i < pairs.size(); i += 2) {
+        int level;
+        if (pairs[i].empty() || !base::StringToInt(pairs[i + 1], &level) || level < 1 || level > 9) return false;
+        auto it = styles.paragraph_names.find(StyleKey(pairs[i]));
+        if (it != styles.paragraph_names.end()) style_levels[it->second] = level;
+      }
+    } else if (key == "\\b" && j + 1 < tokens.size()) {
+      if (!scope.emplace().Read(body, tokens[++j])) return false;
+    } else if (key == "\\f") {
+      tc_type = "";
+      if (j + 1 < tokens.size() && !tokens[j + 1].starts_with('\\')) tc_type = tokens[++j];
+    } else if (key == "\\o" || key == "\\n" || key == "\\l") {
+      const bool headings = key == "\\o";
+      headings_requested |= headings;
+      int first_level = 1, last_level = 9;
+      if (j + 1 < tokens.size() && !tokens[j + 1].starts_with('\\')) {
+        auto range = base::SplitStringPiece(tokens[++j], "-", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
+        if (range.size() != 2 || !base::StringToInt(range[0], &first_level) ||
+            !base::StringToInt(range[1], &last_level) || first_level < 1 || last_level > 9 ||
+            first_level > last_level) return false;
+      }
+      if (key == "\\l") {
+        if (!tc_type) tc_type = "";
+        tc_low = first_level;
+        tc_high = last_level;
+      } else if (headings) { low = first_level; high = last_level; }
+      else { omit_low = first_level; omit_high = last_level; }
     } else return false;
   }
   // Deal with paragraph-contained boundaries only. In particular, never
@@ -4100,55 +5548,151 @@ bool UpdateContentsField(Model& model, const Model::ContentsField& field, const 
       if (child.get() == begin_run) result = true;
     }
   }
-  struct Heading { int level; std::string title, bookmark, page; };
+  struct Heading {
+    int level;
+    std::string title, bookmark, page;
+    bool caption, omit_page;
+    Node* mark_before = nullptr;
+    std::string chapter;
+  };
   std::vector<Heading> headings;
+  if (!caption_sequence.empty()) model.doc->RefreshCaptionFields();
   for (size_t n = 0; n < model.doc->blocks.size(); ++n) {
     const auto& block = model.doc->blocks[n];
     if ((n >= start && n <= finish) || block.floating_text || block.endnote_paragraph) continue;
-    const int level = block.outline + 1;
-    if (level < low || level > high || (!outline && !block.heading_style) || block.Text().empty()) continue;
     Node* p = model.bindings[n].container;
     if (!p || !p->Is(W, "p")) continue;
+    std::vector<Heading> entries;
+    if (!scope || scope->paragraphs.contains(p)) {
+      int level = block.outline + 1;
+      const auto sequence = caption_sequence.empty() ? block.runs.end() : std::ranges::find_if(block.runs, [&](const Run& run) {
+        return run.caption && !run.caption->style_ref && !run.caption_continuation &&
+               StyleKey(run.caption->target) == caption_sequence;
+      });
+      const bool caption = sequence != block.runs.end();
+      if (caption) level = 1;
+      else if (auto it = style_levels.find(block.style); it != style_levels.end()) level = it->second;
+      else if (!outline || level < low || level > high) {
+        const bool use_styles = headings_requested || (!outline && !custom_requested && caption_sequence.empty() && !tc_type);
+        level = use_styles ? block.style_outline + 1 : 0;
+        if (level < low || level > high) level = 0;
+      }
+      if (level > 0) {
+        std::u16string label;
+        if (caption) {
+          auto caption_begin = block.runs.begin();
+          if (caption_text_only) {
+            caption_begin = sequence + 1;
+            while (caption_begin != block.runs.end() && caption_begin->caption == sequence->caption &&
+                   caption_begin->caption_continuation) ++caption_begin;
+          }
+          for (auto it = caption_begin; it != block.runs.end(); ++it)
+            if (!it->hidden) label += it->sequence_result ? *it->sequence_result : it->text;
+          if (caption_text_only) {
+            auto text = base::TrimWhitespace(label, base::TRIM_LEADING);
+            if (!text.empty()) {
+              const auto rest = text.substr(1);
+              const auto trimmed = base::TrimWhitespace(rest, base::TRIM_LEADING);
+              if (text.front() == u':' || text.front() == u'：' ||
+                  (trimmed.size() != rest.size() && std::u16string_view(u".．-–—").contains(text.front())))
+                text = trimmed;
+            }
+            label = std::u16string(text);
+          }
+        } else label = block.Text();
+        if (!label.empty()) {
+          if (!(caption && caption_text_only) && !block.list_marker.text.empty()) label = block.list_marker.text + u" " + label;
+          entries.push_back({level, base::UTF16ToUTF8(label), {}, {}, caption, false});
+        }
+      }
+    }
+    if (tc_type) {
+      auto marked = model.contents_entries.find(p);
+      if (marked != model.contents_entries.end()) for (const auto& entry : marked->second) {
+        if (entry.level < tc_low || entry.level > tc_high || (scope && !scope->fields.contains(entry.field)) ||
+            (!tc_type->empty() && !base::EqualsCaseInsensitiveASCII(*tc_type, entry.type))) continue;
+        auto page = update.contents_entry_pages.find({entry.position.block, entry.position.first_run});
+        Node* anchor = entry.field;
+        if (anchor->Is(W, "fldChar")) anchor = anchor->parent;
+        entries.push_back({entry.level, entry.title, {},
+            base::UTF16ToUTF8(page == update.contents_entry_pages.end() ? update.pages[n] : page->second),
+            false, entry.omit_page, anchor});
+      }
+    }
+    if (entries.empty()) continue;
     bool in_textbox = false;
     for (Node* parent = p->parent; parent; parent = parent->parent)
       if (parent->Is(W, "txbxContent")) { in_textbox = true; break; }
     if (in_textbox) continue;
-    std::string name;
-    for (auto* mark : p->All(W, "bookmarkStart")) {
-      auto candidate = Val(mark, "name");
-      auto found = model.doc->bookmarks.find(candidate);
-      if (candidate.starts_with("_Toc") && (found == model.doc->bookmarks.end() || found->second.block == n)) {
-        name = candidate;
-        break;
+    for (auto& entry : entries) {
+      Node* parent = entry.mark_before ? entry.mark_before->parent.get() : p;
+      if (!parent) return false;
+      const std::string_view key = entry.mark_before ? "_TocCrOfficeTC" : "_Toc";
+      for (const auto& child : parent->children) {
+        if (!child->Is(W, "bookmarkStart")) continue;
+        auto candidate = Val(child.get(), "name");
+        if (!candidate.starts_with(key)) continue;
+        if (entry.mark_before) {
+          auto* end = child->Next();
+          if (!end || !end->Is(W, "bookmarkEnd") || Val(end, "id") != Val(child.get(), "id") ||
+              end->Next() != entry.mark_before) continue;
+        } else if (candidate.starts_with("_TocCrOfficeTC")) continue;
+        auto found = model.doc->bookmarks.find(candidate);
+        if (found == model.doc->bookmarks.end() || found->second.block == block.source_index) {
+          entry.bookmark = candidate;
+          break;
+        }
       }
+      if (entry.bookmark.empty()) {
+        do {
+          if (next_id == INT_MAX) return false;
+          ++next_id;
+          entry.bookmark = (entry.mark_before ? "_TocCrOfficeTC" : "_TocCrOffice") + base::NumberToString(next_id);
+        } while (ids.contains(next_id) || model.doc->bookmarks.contains(entry.bookmark));
+        ids.insert(next_id);
+        Node* before = entry.mark_before;
+        if (!before) {
+          auto* props = p->First(W, "pPr");
+          before = props ? props->Next() : p->children.empty() ? nullptr : p->children.front().get();
+        }
+        auto* mark = parent->Add("bookmarkStart", before);
+        SetWordAttribute(mark, "name", entry.bookmark);
+        SetWordAttribute(mark, "id", base::NumberToString(next_id));
+        SetWordAttribute(parent->Add("bookmarkEnd", entry.mark_before), "id", base::NumberToString(next_id));
+      }
+      if (!entry.mark_before) entry.page = base::UTF16ToUTF8(update.pages[n]);
+      entry.chapter = chapter_prefix(n);
+      headings.push_back(std::move(entry));
     }
-    if (name.empty()) {
-      do {
-        if (next_id == INT_MAX) return false;
-        ++next_id;
-        name = "_TocCrOffice" + base::NumberToString(next_id);
-      } while (ids.contains(next_id) || model.doc->bookmarks.contains(name));
-      ids.insert(next_id);
-      auto* props = p->First(W, "pPr");
-      auto* mark = p->Add("bookmarkStart", props ? props->Next() : p->children.empty() ? nullptr : p->children.front().get());
-      SetWordAttribute(mark, "name", name);
-      SetWordAttribute(mark, "id", base::NumberToString(next_id));
-      SetWordAttribute(p->Add("bookmarkEnd"), "id", base::NumberToString(next_id));
-    }
-    const auto label = block.list_marker.text.empty() ? block.Text() : block.list_marker.text + u" " + block.Text();
-    headings.push_back({level, base::UTF16ToUTF8(label), name, base::UTF16ToUTF8(update.pages[n])});
   }
   // Keep the source paragraph and tab formatting for each TOC level.
   std::map<int, std::unique_ptr<Node>> formats;
+  std::string figure_style = "TableofFigures";
+  if (auto it = styles.paragraph_names.find(u"table of figures"); it != styles.paragraph_names.end())
+    figure_style = it->second;
   for (size_t n = start; n <= finish; ++n) {
     auto* props = model.bindings[n].container->First(W, "pPr");
     const auto style = base::ToLowerASCII(Val(First(props, W, "pStyle")));
-    if (style.size() == 4 && style.starts_with("toc") && style[3] >= '1' && style[3] <= '9')
+    if (!caption_sequence.empty() && base::EqualsCaseInsensitiveASCII(style, figure_style))
+      formats.try_emplace(0, props->Clone());
+    else if (style.size() == 4 && style.starts_with("toc") && style[3] >= '1' && style[3] <= '9')
       formats.try_emplace(style[3] - '0', props->Clone());
   }
   // Detach the old cache while bindings still own raw pointers into it.
   // The caller retains removed nodes until Model and its bindings go away.
   auto remove = [&](Node* node) { model.removed_toc_nodes.push_back(node->parent->Take(node)); };
+  if (simple) {
+    // A multi-paragraph cached result needs complex field boundaries.
+    auto* begin = first->Add("r", simple)->Add("fldChar");
+    SetWordAttribute(begin, "fldCharType", "begin");
+    if (auto* data = simple->First(W, "fldData")) begin->Insert(data->Clone());
+    first->Add("r", simple)->Add("instrText")->SetText(field.instruction, true);
+    begin_run = first->Add("r", simple);
+    SetWordAttribute(begin_run->Add("fldChar"), "fldCharType", "separate");
+    end_run = first->Add("r", simple);
+    SetWordAttribute(end_run->Add("fldChar"), "fldCharType", "end");
+    remove(simple);
+  }
   for (auto* n = begin_run->Next(); n && n != end_run;) {
     auto* next = n->Next(); remove(n); n = next;
   }
@@ -4166,19 +5710,23 @@ bool UpdateContentsField(Model& model, const Model::ContentsField& field, const 
   for (size_t j = 0; j < headings.size(); ++j) {
     const auto& entry = headings[j];
     if (j) output = container->Add("p", first == last ? output->Next() : last);
-    auto fmt = formats.find(entry.level);
+    auto fmt = formats.find(entry.caption ? 0 : entry.level);
     if (auto* old = output->First(W, "pPr")) remove(old);
     Node* before = output->children.empty() ? nullptr : output->children.front().get();
     auto* props = fmt == formats.end() ? output->Add("pPr", before) : output->Insert(fmt->second->Clone(), before);
     auto* style = props->First(W, "pStyle");
     if (!style) style = props->Add("pStyle", props->children.empty() ? nullptr : props->children.front().get());
-    SetWordValue(style, "TOC" + base::NumberToString(entry.level));
+    SetWordValue(style, entry.caption ? figure_style : "TOC" + base::NumberToString(entry.level));
     Node* boundary = first == last && !j ? end_run : nullptr;
     auto* label = links ? output->Add("hyperlink", boundary) : output;
     if (links) SetWordAttribute(label, "anchor", entry.bookmark);
     Node* at = links ? nullptr : boundary;
     label->Add("r", at)->Add("t")->SetText(entry.title, true);
-    label->Add("r", at)->Add("tab");
+    if (entry.omit_page || (entry.level >= omit_low && entry.level <= omit_high)) continue;
+    auto* separator = label->Add("r", at);
+    if (entry_separator) separator->Add("t")->SetText(*entry_separator, true);
+    else separator->Add("tab");
+    if (!entry.chapter.empty()) label->Add("r", at)->Add("t")->SetText(entry.chapter, true);
     auto marker = [&](const char* type) {
       SetWordAttribute(label->Add("r", at)->Add("fldChar"), "fldCharType", type);
     };
@@ -4199,9 +5747,10 @@ bool UpdateContentsField(Model& model, const Model::ContentsField& field, const 
 }
 
 bool UpdateIndex(Model& model, Node* body, const std::vector<DocumentEdits::IndexPages>& pages) {
-  if (model.doc->index_entries.size() != pages.size() || model.unsupported_index) return false;
-  struct Page { DocumentEdits::IndexPages labels; bool bold, italic; };
-  struct Entry { std::string title; std::vector<Page> pages; std::map<DocumentEdits::IndexPages, size_t> positions; };
+  if (model.doc->index_entries.size() != pages.size() || model.index_entry_fields.size() != pages.size() ||
+      model.unsupported_index) return false;
+  struct Page { DocumentEdits::IndexPages labels; bool bold, italic, cross_reference; };
+  struct Entry { std::string title; std::vector<Page> pages; std::map<std::pair<DocumentEdits::IndexPages, bool>, size_t> positions; };
   UErrorCode status = U_ZERO_ERROR;
   std::unique_ptr<icu::Collator> collator(icu::Collator::createInstance(status));
   if (U_FAILURE(status) || !collator) return false;
@@ -4211,37 +5760,59 @@ bool UpdateIndex(Model& model, Node* body, const std::vector<DocumentEdits::Inde
   auto compare_paths = [&](const std::vector<std::u16string>& a, const std::vector<std::u16string>& b) {
     return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), less);
   };
-  std::map<std::vector<std::u16string>, Entry, decltype(compare_paths)> entries(compare_paths);
-  for (size_t n = 0; n < pages.size(); ++n) {
-    const auto& xe = model.doc->index_entries[n];
-    std::vector<std::u16string> path;
-    for (const auto& level : xe.levels) {
-      path.push_back(base::i18n::FoldCase(base::UTF8ToUTF16(level)));
-      auto& parent = entries[path];
-      if (parent.title.empty()) parent.title = level;
-    }
-    auto& entry = entries.at(path);
-    auto label = xe.cross_reference.empty() ? pages[n] :
-        DocumentEdits::IndexPages{base::UTF8ToUTF16(xe.cross_reference), {}};
-    auto [it, added] = entry.positions.try_emplace(label, entry.pages.size());
-    if (added) entry.pages.push_back({std::move(label), xe.bold, xe.italic});
-    else { entry.pages[it->second].bold |= xe.bold; entry.pages[it->second].italic |= xe.italic; }
-  }
+  using Entries = std::map<std::vector<std::u16string>, Entry, decltype(compare_paths)>;
+  auto index_key = [](const std::optional<std::string>& type) {
+    return StyleKey(type.value_or("I"));
+  };
+  std::map<std::u16string, std::vector<size_t>> by_type;
+  for (size_t n = 0; n < pages.size(); ++n)
+    by_type[index_key(model.doc->index_entries[n].type)].push_back(n);
+  std::map<std::pair<std::u16string, std::string>, Entries> cached_entries;
   if (model.indexes.empty()) {
     auto* field = body->Add("p", body->First(W, "sectPr"))->Add("fldSimple");
     SetWordAttribute(field, "instr", " INDEX ");
     model.indexes.push_back({field, field, " INDEX "});
   }
   for (const auto& field : model.indexes) {
-    std::string separator = ", ", list_separator = ", ", range_separator = "–";
+    std::string separator = ", ", list_separator = ", ", range_separator = "–", cross_separator = ". ";
+    std::optional<std::string> type;
+    std::string bookmark;
     const auto tokens = FieldTokens(field.instruction);
     for (size_t i = 1; i < tokens.size();) {
       auto option = base::ToLowerASCII(tokens[i++]);
       if (i == tokens.size()) return false;
       if (option == "\\e") separator = tokens[i++];
       else if (option == "\\l") list_separator = tokens[i++];
+      else if (option == "\\k") cross_separator = tokens[i++];
       else if (option == "\\g") range_separator = tokens[i++];
-      else return false;
+      else if (option == "\\f") type = tokens[i++];
+      else if (option == "\\b") {
+        bookmark = tokens[i++];
+        if (bookmark.empty()) return false;
+      } else return false;
+    }
+    auto type_key = index_key(type);
+    auto [cache, inserted] = cached_entries.try_emplace(std::pair(type_key, bookmark), compare_paths);
+    auto& entries = cache->second;
+    if (inserted) {
+      std::optional<FieldBookmarkScope> scope;
+      if (!bookmark.empty() && !scope.emplace().Read(body, bookmark)) return false;
+      for (size_t n : by_type[type_key]) {
+        if (scope && !scope->fields.contains(model.index_entry_fields[n])) continue;
+        const auto& xe = model.doc->index_entries[n];
+        std::vector<std::u16string> path;
+        for (const auto& level : xe.levels) {
+          path.push_back(base::i18n::FoldCase(base::UTF8ToUTF16(level)));
+          auto& parent = entries[path];
+          if (parent.title.empty()) parent.title = level;
+        }
+        auto& entry = entries.at(path);
+        const bool cross = !xe.cross_reference.empty();
+        auto label = cross ? DocumentEdits::IndexPages{base::UTF8ToUTF16(xe.cross_reference), {}} : pages[n];
+        auto [it, added] = entry.positions.try_emplace(std::pair(label, cross), entry.pages.size());
+        if (added) entry.pages.push_back({std::move(label), xe.bold, xe.italic, cross});
+        else { entry.pages[it->second].bold |= xe.bold; entry.pages[it->second].italic |= xe.italic; }
+      }
     }
     auto remove = [&](Node* node) { model.removed_toc_nodes.push_back(node->parent->Take(node)); };
     Node* output = field.separate;
@@ -4289,10 +5860,11 @@ bool UpdateIndex(Model& model, Node* body, const std::vector<DocumentEdits::Inde
       first_entry = false;
       auto* heading = output->Add("r", before);
       for (size_t depth = 1; depth < key.size(); ++depth) heading->Add("tab");
-      heading->Add("t")->SetText(entry.pages.empty() ? entry.title : entry.title + separator, true);
+      heading->Add("t")->SetText(entry.title, true);
       for (size_t n = 0; n < entry.pages.size(); ++n) {
         const auto& page = entry.pages[n];
-        if (n) output->Add("r", before)->Add("t")->SetText(list_separator, true);
+        const auto& delimiter = page.cross_reference ? cross_separator : n ? list_separator : separator;
+        output->Add("r", before)->Add("t")->SetText(delimiter, true);
         auto* run = output->Add("r", before);
         if (page.bold || page.italic) {
           auto* props = run->Add("rPr");
@@ -4309,18 +5881,58 @@ bool UpdateIndex(Model& model, Node* body, const std::vector<DocumentEdits::Inde
   return true;
 }
 
-bool WriteCheckboxes(Model& model, const std::map<size_t, WordCheckboxValue>& changes) {
+// Keep the enclosing run and its formatting when an edited piece gains or loses soft breaks.
+void WriteControlText(Node* leaf, std::string_view text, bool multiline) {
+  if (!multiline || (leaf->Is(W, "t") && !text.contains('\n'))) {
+    if (leaf->Value() != text) leaf->SetText(std::string(text), true);
+    return;
+  }
+  if (!leaf->Is(W, "t") && text == "\n") return;
+  auto* run = leaf->parent.get();
+  for (;;) {
+    const auto at = text.find('\n');
+    if (at != 0 && !text.empty()) run->Add("t", leaf)->SetText(std::string(text.substr(0, at)), true);
+    if (at == text.npos) break;
+    run->Add("br", leaf);
+    text.remove_prefix(at + 1);
+  }
+  run->Take(leaf);
+}
+
+bool WriteCheckboxes(Model& model, const std::map<size_t, WordCheckboxValue>& changes, bool refresh_cache = false) {
   for (const auto& [id, value] : changes) {
-    if (id >= model.form_bindings.size() || !model.doc->checkboxes[id].Allows(value, model.doc->filling_forms)) return false;
+    if (id >= model.form_bindings.size()) return false;
+    const auto& field = model.doc->checkboxes[id];
+    if (!refresh_cache && !field.Allows(value, model.doc->filling_forms)) {
+      if (!field.choices || field.choices->mapping_group == SIZE_MAX ||
+          !field.Allows(value, model.doc->filling_forms, true)) return false;
+      const auto& peers = model.doc->mapped_forms.at(field.choices->mapping_group);
+      if (!std::ranges::any_of(peers, [&](size_t peer) {
+            auto change = changes.find(peer);
+            return peer != id && change != changes.end() && model.doc->checkboxes[peer].CanFill(model.doc->filling_forms) &&
+                   change->second.mapped_text == value.mapped_text;
+          })) return false;
+      auto expected = field.current;
+      if (!field.choices->ReadMappedText(value.mapped_text, expected) || expected.text != value.text ||
+          expected.selection != value.selection || expected.checked != value.checked || expected.iso_date != value.iso_date) return false;
+    }
     auto& binding = model.form_bindings[id];
     auto* data = binding.properties.get();
     const auto& choices = model.doc->checkboxes[id].choices;
+    if (!refresh_cache && binding.mapped) {
+      auto& target = *binding.mapped;
+      if (target.Value() != value.mapped_text) {
+        if (target.attribute.empty()) target.element->SetText(value.mapped_text);
+        else target.element->SetAttr(target.attribute, value.mapped_text, target.uri);
+        model.modified.insert(target.part);
+      }
+    }
     if (choices) {
       if (choices->dropdown || choices->text_input) {
         if (!binding.end) return false;
         if (choices->content_list) {
           auto* properties = data->parent.get();
-          const bool restore_placeholder = choices->text_input && value.text.empty() &&
+          const bool restore_placeholder = !value.unwrapped && value.text.empty() &&
               value.selection == choices->ItemCount() && !choices->placeholder.empty();
           if (auto* placeholder = First(properties, W, "showingPlcHdr"); placeholder && !restore_placeholder) {
             properties->Take(placeholder);
@@ -4331,28 +5943,36 @@ bool WriteCheckboxes(Model& model, const std::map<size_t, WordCheckboxValue>& ch
             }
           }
           if (restore_placeholder) {
-            SetWordValue(Property(properties, "showingPlcHdr", " dataBinding temporary id tag comboBox "), "1");
+            if (binding.text.empty()) binding.text.push_back(binding.end->Add("r")->Add("t"));
+            SetWordValue(Property(properties, "showingPlcHdr", " dataBinding temporary id tag comboBox date text "), "1");
             for (auto* leaf : binding.text)
-              leaf->SetText(leaf == binding.text.front() ? base::UTF16ToUTF8(choices->placeholder) : "", true);
+              WriteControlText(leaf, leaf == binding.text.front() ? base::UTF16ToUTF8(choices->placeholder) : "", choices->multiline);
             std::erase_if(data->attrs, [](const auto& attr) {
-              return Namespace(attr.uri) == W && attr.name.substr(attr.name.rfind(':') + 1) == "lastValue";
+              return Namespace(attr.uri) == W && (attr.name.substr(attr.name.rfind(':') + 1) == "lastValue" ||
+                  attr.name.substr(attr.name.rfind(':') + 1) == "fullDate");
             });
             model.modified.insert(model.package->main);
             continue;
           }
           const auto saved = value.selection < choices->ItemCount() ? choices->item_values[value.selection] :
                                                                      base::UTF16ToUTF8(value.text);
-          SetWordAttribute(data, "lastValue", saved);
+          if (choices->date_picker) {
+            if (value.iso_date.empty()) {
+              std::erase_if(data->attrs, [](const auto& attr) {
+                return Namespace(attr.uri) == W && attr.name.substr(attr.name.rfind(':') + 1) == "fullDate";
+              });
+            } else SetWordAttribute(data, "fullDate", value.iso_date + "T00:00:00Z");
+          } else if (choices->dropdown) SetWordAttribute(data, "lastValue", saved);
         } else if (choices->dropdown) {
           auto* list = data->First(W, "ddList");
           if (!list) return false;
           SetWordValue(Property(list, "result", " default listEntry "), base::NumberToString(value.selection));
         }
-        const auto& text = choices->text_input ? value.text : choices->labels[value.selection];
+        const auto& text = choices->text_input || binding.mapped ? value.text : choices->labels[value.selection];
         std::string utf8;
         if (!base::UTF16ToUTF8(text.data(), text.size(), &utf8)) return false;
-        if (choices->text_input && std::ranges::any_of(text, [](char16_t c) {
-              return c < 32 || c == 0xfffe || c == 0xffff;
+        if (choices->text_input && std::ranges::any_of(text, [&](char16_t c) {
+              return (c < 32 && !(choices->multiline && c == u'\n')) || c == 0xfffe || c == 0xffff;
             })) return false;
         if (binding.text.empty()) {
           if (choices->content_list || binding.end->Is(W, "fldSimple")) binding.text.push_back(binding.end->Add("r")->Add("t"));
@@ -4370,36 +5990,25 @@ bool WriteCheckboxes(Model& model, const std::map<size_t, WordCheckboxValue>& ch
             const size_t end = value.run_ends[i];
             if (end < start || end > text.size()) return false;
             const auto part = base::UTF16ToUTF8(std::u16string_view(text).substr(start, end - start));
-            if (binding.text[i]->Value() != part) binding.text[i]->SetText(part, true);
+            WriteControlText(binding.text[i], part, choices->multiline);
             start = end;
           }
         } else {
-          for (auto* leaf : binding.text) leaf->SetText(leaf == binding.text.front() ? utf8 : "", true);
+          for (auto* leaf : binding.text) WriteControlText(leaf, leaf == binding.text.front() ? utf8 : "", choices->multiline);
+        }
+        if (value.unwrapped && choices->temporary) {
+          auto* control = data->parent->parent.get();
+          auto* content = control->First(W, "sdtContent");
+          auto* parent = control->parent.get();
+          if (!content || !parent) return false;
+          for (auto& child : content->children) parent->Insert(std::move(child), control);
+          content->children.clear();
+          model.removed_form_controls.push_back(parent->Take(control));
         }
       } else {
         if (binding.text.size() != 1) return false;
-        auto* checked = Word14Child(data, "checked");
-        if (!checked) checked = data->Add("checked", data->children.empty() ? nullptr : data->children.front().get());
-        SetWordValue(checked, value.value() ? "1" : "0");
-        auto* glyph = binding.text.front();
-        if (glyph->Is(W, "sym")) {
-          SetWordAttribute(glyph, "font", choices->fonts[value.value()]);
-          SetWordAttribute(glyph, "char", base::StringPrintf("%04X", static_cast<unsigned>(choices->labels[value.value()].front())));
-        } else glyph->SetText(base::UTF16ToUTF8(choices->labels[value.value()]));
-        auto* run = glyph->parent.get();
-        auto* props = run->First(W, "rPr");
-        if (!props) props = run->Add("rPr", glyph);
-        auto* fonts = props->First(W, "rFonts");
-        if (!fonts) {
-          Node* before = nullptr;
-          for (const auto& child : props->children)
-            if (!child->name.empty() && !child->Is(W, "rStyle")) { before = child.get(); break; }
-          fonts = props->Add("rFonts", before);
-        }
-        std::erase_if(fonts->attrs, [&](const Attribute& a) {
-          return Namespace(a.uri) == W && base::EndsWith(a.name, "theme", base::CompareCase::INSENSITIVE_ASCII);
-        });
-        for (const char* attr : {"ascii", "hAnsi", "eastAsia", "cs"}) SetWordAttribute(fonts, attr, choices->fonts[value.value()]);
+        const bool state = value.value();
+        WriteContentCheckbox(data, binding.text.front(), state, choices->labels[state].front(), choices->fonts[state]);
       }
       model.modified.insert(model.package->main);
       continue;
@@ -4868,6 +6477,9 @@ void ProjectReviewMarks(Node* body, bool original) {
 bool Model::Word(Node* root, DocumentEdits& edits) {
   auto* body = root->First(W, "body");
   if (!body) return false;
+  RestoreRepeatingSections(*this, body);
+  doc->refresh_bound_controls = !package->signed_package && modified.contains(package->main);
+  if (!saving) modified.erase(package->main);
   if (doc->original_preview) {
     ProjectReviewMarks(body, *doc->original_preview);
     if (*doc->original_preview) {
@@ -4910,6 +6522,8 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
       editable = true;
     }
   }
+  if (auto* update = First(settings, W, "updateFields"))
+    doc->update_fields_on_open = !saving && editable && !doc->track_revisions && !package->signed_package && On(Val(update));
   bind_form_fields = (editable || doc->filling_forms) && !doc->track_revisions && !package->signed_package && !doc->opening_viewport;
   auto* protection = First(settings, W, "documentProtection");
   if (!package->signed_package && !doc->opening_viewport &&
@@ -5018,6 +6632,10 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
   }
   auto word_theme = ReadTheme(theme, First(settings, W, "clrSchemeMapping"), language("eastAsia"), language("bidi"));
   if (auto* setting = First(settings, W, "noPunctuationKerning")) word_theme.no_punctuation_kerning = On(Val(setting));
+  if (auto* show = First(settings, W, "displayBackgroundShape"); show && On(Val(show))) {
+    auto* background = root->First(W, "background");
+    doc->word_background = WordColor(background, Val(background, "color"), word_theme);
+  }
   int compatibility = 12;
   if (auto* compat = First(settings, W, "compat")) {
     for (auto* setting : compat->All(W, "compatSetting")) {
@@ -5027,7 +6645,104 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
       if (name == "enableOpenTypeFeatures") word_theme.open_type_features = !Val(setting).empty() && On(Val(setting));
     }
   }
+  // Supply known built-ins to the style resolver. Persist a definition only
+  // when the user applies it, so unrelated saves preserve the styles part.
+  std::vector<Node*> latent_definitions;
+  std::vector<std::unique_ptr<Node>> virtual_styles;
+  if (auto* latent = First(styles, W, "latentStyles")) {
+    std::set<std::u16string> defined;
+    std::string normal = "Normal";
+    for (auto* style : styles->All(W, "style")) {
+      defined.insert(StyleKey(Val(style, "styleId")));
+      defined.insert(StyleKey(Val(style->First(W, "name"))));
+      if (Val(style, "type") == "paragraph" && !Val(style, "default").empty() && On(Val(style, "default")))
+        normal = Val(style, "styleId");
+    }
+    std::map<std::u16string, Node*> exceptions;
+    for (auto* entry : latent->All(W, "lsdException"))
+      exceptions[StyleKey(Val(entry, "name"))] = entry;
+    const int count = Units(Val(latent, "count"), 1, INT_MAX, 0, INT_MAX);
+    auto supply = [&](std::string id, std::string name, int builtin, int heading) {
+      if (defined.contains(StyleKey(id)) || defined.contains(StyleKey(name))) return;
+      auto it = exceptions.find(StyleKey(name));
+      auto setting = [&](const char* key, const char* fallback) {
+        auto value = it == exceptions.end() ? std::string() : Val(it->second, key);
+        return value.empty() && builtin < count ? Val(latent, fallback) : value;
+      };
+      auto* style = styles->Add("style");
+      latent_definitions.push_back(style);
+      SetWordAttribute(style, "type", "paragraph");
+      SetWordAttribute(style, "styleId", id);
+      if (id == normal) SetWordAttribute(style, "default", "1");
+      SetWordValue(style->Add("name"), name);
+      if (id != normal) {
+        SetWordValue(style->Add("basedOn"), normal);
+        SetWordValue(style->Add("next"), normal);
+      }
+      auto priority = setting("uiPriority", "defUIPriority");
+      SetWordValue(style->Add("uiPriority"), priority.empty() ? "99" : priority);
+      for (const auto& [key, attr] : {std::pair{"semiHidden", "defSemiHidden"},
+           {"unhideWhenUsed", "defUnhideWhenUsed"}, {"qFormat", "defQFormat"}, {"locked", "defLockedState"}}) {
+        auto value = setting(key, attr);
+        if (!value.empty() && On(value)) style->Add(key);
+      }
+      if (heading) {
+        auto* para = style->Add("pPr");
+        para->Add("keepNext");
+        para->Add("keepLines");
+        SetWordValue(para->Add("outlineLvl"), base::NumberToString(heading - 1));
+      }
+      if (heading || id == "Title" || id == "Subtitle") {
+        auto* run = style->Add("rPr");
+        auto* fonts = run->Add("rFonts");
+        SetWordAttribute(fonts, "asciiTheme", "majorHAnsi");
+        SetWordAttribute(fonts, "hAnsiTheme", "majorHAnsi");
+        SetWordAttribute(fonts, "eastAsiaTheme", "majorEastAsia");
+        SetWordAttribute(fonts, "cstheme", "majorBidi");
+        if (id == "Subtitle") run->Add("i");
+        static constexpr std::array heading_sizes{40, 32, 28, 24, 24, 22, 22, 22, 22};
+        const auto half_points = base::NumberToString(heading ? heading_sizes[heading - 1] : id == "Title" ? 56 : 28);
+        SetWordValue(run->Add("sz"), half_points);
+        SetWordValue(run->Add("szCs"), half_points);
+      }
+    };
+    if (normal == "Normal") supply("Normal", "Normal", 0, 0);
+    for (int n = 1; n <= 9; ++n) {
+      auto number = base::NumberToString(n);
+      supply("Heading" + number, "heading " + number, n, n);
+    }
+    supply("Title", "Title", 62, 0);
+    supply("Subtitle", "Subtitle", 74, 0);
+  }
   Styles formatting(styles, std::move(word_theme), related_part("numbering"), related_part("fontTable"));
+  std::set<std::string> materialize;
+  if (edits.paragraph_style) {
+    for (auto* definition : latent_definitions) {
+      if (Val(definition, "styleId") != edits.paragraph_style->second) continue;
+      materialize.insert(edits.paragraph_style->second);
+      materialize.insert(Val(definition->First(W, "basedOn")));
+    }
+  }
+  for (auto* definition : latent_definitions) {
+    if (materialize.contains(Val(definition, "styleId")))
+      modified.insert(Related(links, "styles")->target);
+    else virtual_styles.push_back(styles->Take(definition));
+  }
+  formatting.page_rgb = doc->word_background.value_or(0xffffff);
+  if (auto* strict = First(settings, W, "strictFirstAndLastChars")) formatting.strict_japanese = On(Val(strict));
+  for (const char* name : {"noLineBreaksBefore", "noLineBreaksAfter"}) {
+    if (!settings) break;
+    for (auto* rule : settings->All(W, name)) {
+      auto lang = base::ToLowerASCII(Val(rule, "lang"));
+      auto& pair = formatting.prohibited[lang];
+      if (!pair) pair = std::make_shared<std::pair<std::u16string, std::u16string>>();
+      auto value = base::UTF8ToUTF16(Val(rule));
+      const bool before = std::string_view(name) == "noLineBreaksBefore";
+      const size_t limit = before ? 100 : 50;
+      if (value.size() > limit) value.resize(limit - (value[limit - 1] >= 0xd800 && value[limit - 1] <= 0xdbff));
+      (before ? pair->first : pair->second) = std::move(value);
+    }
+  }
   if (auto* math_defaults = First(settings, Ns::kMath, "mathPr")) {
     auto font = Attr(First(math_defaults, Ns::kMath, "mathFont"), "val", Ns::kMath);
     auto align = Attr(First(math_defaults, Ns::kMath, "defJc"), "val", Ns::kMath);
@@ -5035,6 +6750,14 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
     if (auto* flag = First(math_defaults, Ns::kMath, "smallFrac"))
       formatting.small_fractions = On(flag->Attr("val", Ns::kMath));
     formatting.break_binary = Attr(First(math_defaults, Ns::kMath, "brkBin"), "val", Ns::kMath);
+    if (auto* flag = First(math_defaults, Ns::kMath, "dispDef"))
+      formatting.display_math_defaults = On(flag->Attr("val", Ns::kMath));
+    auto margin = [&](std::string_view name) {
+      auto* node = First(math_defaults, Ns::kMath, name);
+      return node ? TwipUnits(node->Attr("val", Ns::kMath), 15, 96, 0, 100000) : 0;
+    };
+    formatting.math_left_margin = margin("lMargin");
+    formatting.math_right_margin = margin("rMargin");
     formatting.math_wrap_indent = TwipUnits(Attr(First(math_defaults, Ns::kMath, "wrapIndent"), "val", Ns::kMath), 15, 96, 0, 2112);
     if (auto* right = First(math_defaults, Ns::kMath, "wrapRight"))
       formatting.math_wrap_right = On(right->Attr("val", Ns::kMath));
@@ -5043,6 +6766,8 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
     if (!font.empty()) formatting.math_family = std::move(font);
     if (!align.empty()) formatting.math_alignment = std::move(align);
   }
+  if (auto* flag = First(First(settings, W, "compat"), W, "splitPgBreakAndParaMark"))
+    formatting.split_page_break_mark = On(Val(flag));
   if (auto* flag = First(First(settings, W, "compat"), W, "doNotUseHTMLParagraphAutoSpacing"))
     formatting.fixed_auto_spacing = On(Val(flag));
   if (!saving) {
@@ -5060,6 +6785,8 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
   if (compression == "compressPunctuationAndJapaneseKana") formatting.compression = ParagraphFormat::Compression::kPunctuationAndKana;
   if (formatting.base.east_asian_language.empty()) formatting.base.east_asian_language = language("eastAsia");
   if (formatting.base.bidi_language.empty()) formatting.base.bidi_language = language("bidi");
+  if (auto* flag = First(First(settings, W, "compat"), W, "doNotLeaveBackslashAlone"))
+    formatting.yen_for_backslash = On(Val(flag));
   if (auto* flag = First(First(settings, W, "compat"), W, "spaceForUL"))
     formatting.space_for_underline = On(Val(flag));
   if (auto* flag = First(First(settings, W, "compat"), W, "ulTrailSpace"))
@@ -5096,7 +6823,9 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
     auto enabled = [](Node* n) { return n && On(Val(n)); };
     auto* form_prot = First(section, W, "formProt");
     layout.protected_for_forms = !form_prot || enabled(form_prot);
+    layout.top_align_cells_with_floats = enabled(First(First(settings, W, "compat"), W, "doNotVertAlignCellWithSp"));
     layout.grid_in_tables = enabled(First(First(settings, W, "compat"), W, "adjustLineHeightInTable"));
+    layout.clip_rows_constrained_by_floating_tables = enabled(First(First(settings, W, "compat"), W, "doNotBreakConstrainedForcedTable"));
     layout.keep_table_width_beside_frames = enabled(First(First(settings, W, "compat"), W, "doNotAutofitConstrainedTables"));
     if (auto* grid = First(section, W, "docGrid")) {
       auto type = Val(grid, "type");
@@ -5166,6 +6895,14 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
     auto* numbers = First(section, W, "pgNumType");
     layout.start = Units(Val(numbers, "start"), 1, -1, 0, INT_MAX);
     if (!Val(numbers, "fmt").empty()) layout.numbering = Val(numbers, "fmt");
+    int level;
+    if (base::StringToInt(Val(numbers, "chapStyle"), &level) && level >= 1 && level <= 9)
+      layout.chapter_level = level;
+    const auto separator = Val(numbers, "chapSep");
+    if (separator == "colon") layout.chapter_separator = u':';
+    else if (separator == "period") layout.chapter_separator = u'.';
+    else if (separator == "emDash") layout.chapter_separator = u'\u2014';
+    else if (separator == "enDash") layout.chapter_separator = u'\u2013';
     auto* columns = First(section, W, "cols");
     if (columns) {
       layout.column_separator = !Val(columns, "sep").empty() && On(Val(columns, "sep"));
@@ -5180,7 +6917,7 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
       }
     }
     if ((columns && (Units(Val(columns, "num"), 1, 1, 1, 64) > 1 || columns->All(W, "col").size() > 1)) ||
-        layout.type == "continuous" || layout.type == "nextColumn" || !Val(numbers, "chapStyle").empty() ||
+        layout.type == "continuous" || layout.type == "nextColumn" ||
         (layout.numbering != "decimal" && layout.numbering != "lowerRoman" && layout.numbering != "upperRoman" &&
          layout.numbering != "lowerLetter" && layout.numbering != "upperLetter"))
       doc->reliable_page_fields = false;
@@ -5454,18 +7191,82 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
     story.RefreshCaptionFields();
     for (auto& paragraph : story.blocks) doc->footnote_paragraphs.push_back(std::move(paragraph));
   }
+  std::set<std::string> used_styles;
+  for (const auto& block : doc->blocks) {
+    used_styles.insert(block.style);
+    for (const auto& run : block.runs)
+      if (!run.character_style.empty()) used_styles.insert(run.character_style);
+  }
+  std::map<std::string, std::pair<int, std::string>> style_order;
+  const auto sort = Val(First(settings, W, "stylePaneSortMethod"));
+  auto flag = [](Node* style, std::string_view name) {
+    auto* setting = style->First(W, name);
+    return setting && On(Val(setting));
+  };
   for (const auto& [id, definition] : formatting.by_id) {
     if (id.empty() || Val(definition, "type") != "paragraph") continue;
     auto name = Val(definition->First(W, "name"));
     doc->paragraph_style_names.emplace(id, name.empty() ? id : std::move(name));
+    const auto linked = Val(definition->First(W, "link"));
+    const auto target = formatting.by_id.find(linked);
+    if (target != formatting.by_id.end() && Val(target->second, "type") == "character")
+      doc->linked_character_styles.emplace(id, linked);
+    if (flag(definition, "hidden")) continue;
+    if (flag(definition, "semiHidden") && !(flag(definition, "unhideWhenUsed") &&
+        (used_styles.contains(id) || (!linked.empty() && used_styles.contains(linked))))) continue;
+    auto& [priority, key] = style_order[id];
+    if (sort == "basedOn" || sort == "0003") key = Val(definition->First(W, "basedOn"));
+    else if (sort == "font" || sort == "0002") key = formatting.Paragraph(id).first.mark.family;
+    else if (sort == "type" || sort == "0004") priority = doc->linked_character_styles.contains(id) ? 0 : 1;
+    else if (sort != "name" && sort != "0000")
+      priority = Units(Val(definition->First(W, "uiPriority")), 1, INT_MAX, 0, INT_MAX);
+    (flag(definition, "qFormat") ? doc->quick_styles : doc->other_styles).push_back(id);
   }
+  auto style_less = [&](const auto& a, const auto& b) {
+    return std::tie(style_order.at(a), doc->paragraph_style_names.at(a), a) <
+           std::tie(style_order.at(b), doc->paragraph_style_names.at(b), b);
+  };
+  std::ranges::sort(doc->quick_styles, style_less);
+  std::ranges::sort(doc->other_styles, style_less);
   if (edits.paragraph_style) {
     const auto& [index, id] = *edits.paragraph_style;
     if (index >= bindings.size() || !doc->blocks[index].editable ||
         !doc->paragraph_style_names.contains(id)) return false;
-    const auto& binding = bindings[index];
+    auto& binding = bindings[index];
     if (!binding.container || !binding.container->Is(W, "p") || !binding.joined_paragraphs.empty()) return false;
-    WriteParagraphProperties(binding.container, {}, this, &id);
+    const auto& selection = edits.style_selection;
+    const auto& block = doc->blocks[index];
+    if (!selection.is_empty() && doc->linked_character_styles.contains(id)) {
+      BlockEdit change;
+      change.paragraphs.push_back({"", {}, block.bidi});
+      size_t offset = 0;
+      for (const auto& run : block.original) {
+        const size_t end = offset + run.text.size();
+        const size_t first = std::clamp<size_t>(selection.GetMin(), offset, end);
+        const size_t last = std::clamp<size_t>(selection.GetMax(), offset, end);
+        auto piece = [&](size_t from, size_t to, bool selected) {
+          auto& span = change.runs.emplace_back(run);
+          span.text = run.text.substr(from - offset, to - from);
+          if (selected) span.character_style = doc->linked_character_styles.at(id);
+        };
+        if (first == last) change.runs.push_back(run);
+        else {
+          if (offset < first) piece(offset, first, false);
+          piece(first, last, true);
+          if (last < end) piece(last, end, false);
+        }
+        offset = end;
+      }
+      if (selection.GetMax() > offset || !UpdateWord(binding, block, change)) return false;
+    } else WriteParagraphProperties(binding.container, {}, this, &id);
+    auto reveal = [&](const std::string& style_id) {
+      auto* definition = formatting.by_id.at(style_id);
+      if (!flag(definition, "semiHidden") || !flag(definition, "unhideWhenUsed")) return;
+      definition->Take(definition->First(W, "semiHidden"));
+      modified.insert(Related(links, "styles")->target);
+    };
+    reveal(id);
+    if (!selection.is_empty() && doc->linked_character_styles.contains(id)) reveal(doc->linked_character_styles.at(id));
     modified.insert(binding.part);
   }
   auto remember_style = [&](std::string id) {
@@ -5478,6 +7279,12 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
   };
   remember_style(doc->default_word_paragraph.style);
   for (const Block& block : doc->blocks) remember_style(block.style);
+  if (saving && !stale_repeat_fields.empty()) {
+    std::map<size_t, WordCheckboxValue> cached;
+    for (size_t id : stale_repeat_fields)
+      if (!edits.checkboxes.contains(id)) cached.emplace(id, doc->checkboxes[id].current);
+    if (!WriteCheckboxes(*this, cached, true)) return false;
+  }
   if (!WriteCheckboxes(*this, edits.checkboxes)) return false;
   if (edits.forms_protection && !WriteFormsProtection(*this, root, settings, protection, *edits.forms_protection)) return false;
   doc->NumberParagraphs();
@@ -5540,6 +7347,13 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
     std::rotate(first, middle, end);
     modified.insert(package->main);
   }
+  auto property_fields = [](const auto& story) {
+    return std::ranges::any_of(story, [](const Block& block) {
+      return std::ranges::any_of(block.runs, [](const Run& run) { return bool(run.property_result); });
+    });
+  };
+  doc->has_property_fields = editable && !package->signed_package && !doc->track_revisions &&
+      (property_fields(doc->blocks) || std::ranges::any_of(doc->word_stories, [&](const auto& story) { return property_fields(story.second); }));
   doc->can_update_contents = editable && !package->signed_package && !doc->track_revisions && !contents.empty();
   doc->can_update_index = editable && !package->signed_package && !doc->track_revisions &&
       !unsupported_index && (!doc->index_entries.empty() || !indexes.empty());
@@ -5550,15 +7364,16 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
     if (edits.toc->entire) CollectIds(root, ids);
     int next_id = 0;
     for (const auto& field : contents)
-      if (!UpdateContentsField(*this, field, *edits.toc, ids, next_id)) return false;
+      if (!UpdateContentsField(*this, body, field, *edits.toc, formatting, ids, next_id)) return false;
     if (edits.toc->entire) modified.insert(package->main);
   }
   return true;
 }
 
 bool Model::WriteWordField(Node* leaf, const Run& run, const std::u16string& value) {
-  if (run.sequence_result && leaf->Is(W, "fldSimple")) leaf = leaf->Add("r")->Add("t");
-  else if (run.sequence_result && leaf->Is(W, "fldChar") && Val(leaf, "fldCharType") == "end" &&
+  const bool generated = !run.field_code.empty();
+  if (generated && leaf->Is(W, "fldSimple")) leaf = leaf->Add("r")->Add("t");
+  else if (generated && leaf->Is(W, "fldChar") && Val(leaf, "fldCharType") == "end" &&
            leaf->parent && leaf->parent->Is(W, "r")) {
     auto* container = leaf->parent.get();
     if (run.missing_field_separator) SetWordAttribute(container->Add("fldChar", leaf), "fldCharType", "separate");
@@ -5611,6 +7426,31 @@ void Model::StampRevision(Node* change) {
   while (revision_ids.contains(next_revision_id)) ++next_revision_id;
   SetWordAttribute(change, "id", base::NumberToString(next_revision_id++));
   SetWordAttribute(change, "author", "crOffice");
+}
+
+bool Model::WriteRichBindings() {
+  using Key = std::pair<Node*, std::string>;
+  std::map<Key, Node*> sources;
+  for (auto& [control, rich] : rich_controls) {
+    auto* content = control->First(W, "sdtContent");
+    if (!RichParagraphs(content, false)) return false;
+    rich.changed = CopyRichParagraphs(content, rich.body);
+    if (!rich.changed) continue;
+    auto bytes = rich.payload->Serialize();
+    auto [it, first] = sources.emplace(Key{rich.target.element.get(), rich.target.attribute}, content);
+    if (!first && rich.target.Value() != bytes) return false;
+    if (rich.target.attribute.empty()) rich.target.element->SetText(std::move(bytes));
+    else rich.target.element->SetAttr(rich.target.attribute, std::move(bytes), rich.target.uri);
+    modified.insert(rich.target.part);
+  }
+  for (auto& [control, rich] : rich_controls) {
+    auto source = sources.find({rich.target.element.get(), rich.target.attribute});
+    if (source == sources.end()) continue;
+    auto* props = control->First(W, "sdtPr");
+    if (auto* showing = props->First(W, "showingPlcHdr")) props->Take(showing);
+    if (!rich.changed) CopyRichParagraphs(source->second, control->First(W, "sdtContent"), &removed_form_controls);
+  }
+  return true;
 }
 
 bool Model::UpdateWord(Binding& binding, const Block& block, const BlockEdit& edit) {

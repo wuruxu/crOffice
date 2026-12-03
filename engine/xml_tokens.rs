@@ -56,12 +56,13 @@ mod ffi {
         ) -> Vec<Token>;
         fn worksheet_metadata(input: &[u8], budget: usize, count: &mut usize) -> Vec<Token>;
         fn worksheet_rows(input: &[u8], budget: usize, sink: &WorksheetRowSink) -> bool;
-        fn tokenize(input: &[u8], budget: usize) -> Vec<Token>;
+        fn tokenize(input: &[u8], budget: usize, depth_exceeded: &mut bool) -> Vec<Token>;
     }
 }
 
-fn tokenize(input: &[u8], budget: usize) -> Vec<ffi::Token> {
-    scan(input, budget.min(400_000), Mode::Full, None, None)
+fn tokenize(input: &[u8], budget: usize, depth_exceeded: &mut bool) -> Vec<ffi::Token> {
+    *depth_exceeded = false;
+    scan(input, budget.min(400_000), Mode::Full, None, None, depth_exceeded)
         .map_or_else(Vec::new, |(tokens, _)| tokens)
 }
 
@@ -119,14 +120,14 @@ impl RowIndex<'_> {
 fn worksheet_index(input: &[u8], budget: usize, count: &mut usize, rows: &mut Vec<ffi::RowBody>) -> Vec<ffi::Token> {
     let Ok(source) = std::str::from_utf8(input) else { return vec![]; };
     let index = RowIndex { source, rows, opening: String::new(), closing: String::new() };
-    match scan(input, budget, Mode::Index, None, Some(index)) {
+    match scan(input, budget, Mode::Index, None, Some(index), &mut false) {
         Some((tokens, nodes)) => { *count = nodes; tokens }
         None => { rows.clear(); vec![] }
     }
 }
 
 fn worksheet_metadata(input: &[u8], budget: usize, count: &mut usize) -> Vec<ffi::Token> {
-    match scan(input, budget, Mode::Metadata, None, None) {
+    match scan(input, budget, Mode::Metadata, None, None, &mut false) {
         Some((tokens, nodes)) => {
             *count = nodes;
             tokens
@@ -143,7 +144,7 @@ fn worksheet_open(
     count: &mut usize,
     sink: &ffi::WorksheetRowSink,
 ) -> Vec<ffi::Token> {
-    match scan(input, budget, Mode::Open, Some(sink), None) {
+    match scan(input, budget, Mode::Open, Some(sink), None, &mut false) {
         Some((tokens, nodes)) => {
             *count = nodes;
             tokens
@@ -153,7 +154,7 @@ fn worksheet_open(
 }
 
 fn worksheet_rows(input: &[u8], budget: usize, sink: &ffi::WorksheetRowSink) -> bool {
-    scan(input, budget, Mode::Rows, Some(sink), None).is_some()
+    scan(input, budget, Mode::Rows, Some(sink), None, &mut false).is_some()
 }
 
 // Probe at most one <c> and its optional <v>. Keep the original events until
@@ -249,6 +250,7 @@ fn scan(
     mode: Mode,
     sink: Option<&ffi::WorksheetRowSink>,
     mut index: Option<RowIndex<'_>>,
+    depth_exceeded: &mut bool,
 ) -> Option<(Vec<ffi::Token>, usize)> {
     let parser = ParserConfig::new()
         .ignore_comments(false)
@@ -301,7 +303,11 @@ fn scan(
                 if stack.is_empty() {
                     roots += 1;
                 }
-                if stack.len() >= 128 || namespace.0.len() > 256 || roots > 1 {
+                if stack.len() >= 128 {
+                    *depth_exceeded = true;
+                    return None;
+                }
+                if namespace.0.len() > 256 || roots > 1 {
                     return None;
                 }
                 if mode != Mode::Full {

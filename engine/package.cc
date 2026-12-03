@@ -350,7 +350,8 @@ std::unique_ptr<OfficeDocument> OfficeDocument::Preview(std::shared_ptr<const Pa
 }
 
 std::unique_ptr<OfficeDocument> OfficeDocument::Open(const base::FilePath& source, int viewport_height,
-                                                     PreviewCallback preview) {
+                                                     PreviewCallback preview, bool* depth_exceeded) {
+  if (depth_exceeded) *depth_exceeded = false;
   auto data = std::make_shared<PackageData>();
   if (!Unpack(source, *data)) return nullptr;
   auto document = std::make_unique<OfficeDocument>();
@@ -365,8 +366,13 @@ std::unique_ptr<OfficeDocument> OfficeDocument::Open(const base::FilePath& sourc
       std::move(preview).Run(std::move(first));
     }
   }
-  if (!ooxml::ReadModel(package, *document, {}, unused)) return nullptr;
+  if (!ooxml::ReadModel(package, *document, {}, unused)) {
+    if (depth_exceeded) *depth_exceeded = package.main_depth_exceeded;
+    return nullptr;
+  }
   document->snapshot = data;
+  if (document->update_fields_on_open || document->has_property_fields)
+    document->UpdateWordFields(false, !document->update_fields_on_open);
   if (document->format == "xlsx") document->RecalculateOnOpen();
   if (document->format == "pptx") ReadBulletSizes(*data, *document);
   document->digest = base::HexEncode(crypto::hash::Sha256(data->original));
@@ -396,29 +402,8 @@ std::unique_ptr<OfficeDocument> OfficeDocument::OpenChartWorkbook(std::shared_pt
 namespace {
 bool UpdateCategoryLevels(ooxml::Node* ref, const SheetCommand::RangeArgument& source,
                           const OfficeDocument& original, const OfficeDocument& workbook, bool& changed) {
-  constexpr auto c = ooxml::Ns::kChart;
-  auto* cache = ref->First(c, "multiLvlStrCache");
   if (source.sheet >= workbook.sections.size()) return false;
-  const CellRange& range = source.cells;
-  const int rows = range.last.row - range.first.row + 1, cols = range.last.column - range.first.column + 1;
-  const bool missing_cache = !cache;
-  if (!cache) cache = ref->Add("multiLvlStrCache", ref->First(c, "extLst"));
-  auto levels = cache->All(c, "lvl");
-  if (levels.size() > 256 || size_t(rows) * cols > kMaxDocumentBlocks) return false;
-  auto* series = ref->parent ? ref->parent->parent.get() : nullptr;
-  auto values = ooxml::ChartSourceRange(ooxml::First(ooxml::First(series, c, "val"), c, "numRef"), workbook, source.sheet);
-  if (levels.empty()) {
-    if (!values) return false;
-    const bool by_row = values->cells.first.column == values->cells.last.column;
-    const int depth = by_row ? cols : rows;
-    if (depth > 256) return false;
-    for (int i = 0; i < depth; ++i) levels.push_back(cache->Add("lvl", cache->First(c, "extLst")));
-    changed = true;
-  }
-  const bool vertical = size_t(cols) == levels.size() && (size_t(rows) != levels.size() ||
-      !values || values->cells.first.column == values->cells.last.column);
-  const int length = vertical ? rows : cols;
-  if (size_t(vertical ? cols : rows) != levels.size()) return false;
+  const auto& range = source.cells;
   auto collect = [&](const OfficeDocument& doc, size_t sheet, auto& result) {
     return doc.VisitSheetCells(sheet, range, [&](const Block& cell) {
       auto text = cell.CellValueText();
@@ -430,45 +415,8 @@ bool UpdateCategoryLevels(ooxml::Node* ref, const SheetCommand::RangeArgument& s
   auto prior = std::ranges::find(original.sections, workbook.sections[source.sheet]);
   if (prior == original.sections.end() || !collect(original, prior - original.sections.begin(), old) ||
       !collect(workbook, source.sheet, current)) return false;
-  if (old == current && !changed && !missing_cache) return true;
-  auto* count = cache->First(c, "ptCount");
-  if (!count) count = cache->Add("ptCount", levels.front());
-  count->SetAttr("val", base::NumberToString(length));
-  for (size_t level = 0; level < levels.size(); ++level) {
-    auto* layer = levels[level];
-    std::map<int, ooxml::Node*> points;
-    for (auto* pt : layer->All(c, "pt")) {
-      int i;
-      if (!base::StringToInt(pt->Attr("idx"), &i) || i < 0 || i >= length || !points.emplace(i, pt).second) return false;
-    }
-    const int axis = levels.size() - 1 - level;
-    std::optional<std::u16string_view> preceding;
-    for (int i = 0; i < length; ++i) {
-      CellAddress key{range.first.row + (vertical ? i : axis), range.first.column + (vertical ? axis : i)};
-      auto previous = old.find(key), next = current.find(key);
-      if (previous == old.end() && next == current.end()) continue;
-      auto at = points.lower_bound(i);
-      auto* point = at != points.end() && at->first == i ? at->second : nullptr;
-      if (next == current.end()) {
-        if (previous != old.end() && point) { points.erase(at); layer->Take(point); }
-        continue;
-      }
-      const bool boundary = !level || !preceding || *preceding != next->second || point;
-      preceding = next->second;
-      if (!boundary) continue;
-      if (point && previous != old.end() && previous->second == next->second) continue;
-      if (!point) {
-        point = layer->Add("pt", at == points.end() ? nullptr : at->second);
-        point->SetAttr("idx", base::NumberToString(i));
-        points.emplace_hint(at, i, point);
-      }
-      auto* leaf = point->First(c, "v");
-      if (!leaf) leaf = point->Add("v");
-      leaf->SetText(ooxml::EncodeSheetString(next->second));
-    }
-  }
-  changed = true;
-  return true;
+  if (old == current && ooxml::First(ref, ooxml::Ns::kChart, "multiLvlStrCache")) return true;
+  return ooxml::WriteCategoryLevels(ref, source, workbook, current, changed, &old);
 }
 }  // namespace
 
@@ -529,8 +477,9 @@ bool ooxml::WriteChartWorkbook(Package& package, const DocumentEdits::ChartWorkb
         if (touched) model.modified.insert(path);
         continue;
       }
-      if (node->Is(Ns::kChart, "strRef") || node->Is(Ns::kChart, "numRef")) {
+      if (node->Is(Ns::kChart, "strRef") || node->Is(Ns::kChart, "numRef") || node->Is(Ns::kChart2012, "datalabelsRange")) {
         auto range = ChartSourceRange(node, values, 0);
+        if (!range && node->Is(Ns::kChart2012, "datalabelsRange")) continue;  // Keep cached external labels.
         if (!range) return false;
         const auto& cells = range->cells;
         point_count += 1 + cells.last.row - cells.first.row + cells.last.column - cells.first.column;
@@ -702,6 +651,17 @@ bool Relationship::Is(std::string_view role) const {
 }
 Package::Package(const PackageData& d) : data(d) {}
 Package::~Package() = default;
+
+std::unique_ptr<Node> Package::EmbeddedWordBody(const std::string& bytes) {
+  PackageData embedded;
+  embedded.original = bytes;
+  if (!UnpackBytes(embedded, true)) return {};
+  Package part(embedded);
+  if (!part.Load()) return {};
+  auto* document = part.Part(part.main);
+  auto* body = document && document->Is(Ns::kWord, "document") ? document->First(Ns::kWord, "body") : nullptr;
+  return body ? document->Take(body) : nullptr;
+}
 Node* Package::Part(const std::string& path, bool opening_sheet) {
   if (auto it = xml.find(path); it != xml.end()) return it->second->root;
   if (!data->parts.contains(path)) return nullptr;
@@ -713,7 +673,8 @@ Node* Package::Part(const std::string& path, bool opening_sheet) {
   xml_bytes_ += size;
   const bool large_sheet = size >= (1u << 20) &&
       Type(path) == "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml";
-  auto part = XmlPart::Parse(*bytes, 800000 - xml_nodes_, large_sheet, opening_sheet);
+  auto part = XmlPart::Parse(*bytes, 800000 - xml_nodes_, large_sheet, opening_sheet,
+                             path == main ? &main_depth_exceeded : nullptr);
   if (!part || !part->root) return nullptr;
   xml_nodes_ += part->nodes;
   Node* root = part->root;

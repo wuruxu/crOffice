@@ -8,6 +8,7 @@
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/logging.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/nix/xdg_util.h"
 #include "base/no_destructor.h"
 #include "base/task/thread_pool.h"
@@ -65,6 +66,22 @@ ui::ImageModel OfficeAppIcon(int size) {
       ui::ResourceBundle::GetSharedInstance().LoadDataResourceString(IDR_CROFFICE_APP_ICON),
       gfx::SizeF(256, 256));
   return cache->GetImageModel(gfx::Size(size, size));
+}
+
+std::string OfficeCodexThread(const base::FilePath& path) {
+  const auto* threads = Preferences().FindDict("codex_threads");
+  if (path.empty() || !threads) return {};
+  const auto* id = threads->FindString(base::HexEncode(path.value()));
+  return id ? *id : std::string();
+}
+
+void SetOfficeCodexThread(const base::FilePath& path, const std::string& thread) {
+  if (path.empty() || OfficeCodexThread(path) == thread) return;
+  auto* threads = Preferences().EnsureDict("codex_threads");
+  const auto key = base::HexEncode(path.value());
+  if (thread.empty()) threads->Remove(key);
+  else threads->Set(key, thread);
+  SavePreferences();
 }
 
 std::string OfficeLanguage() {

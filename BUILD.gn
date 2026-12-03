@@ -3,19 +3,22 @@ import("//build/config/linux/pkg_config.gni")
 import("//build/rust/rust_static_library.gni")
 import("//build/util/process_version.gni")
 import("//libcr/locales.gni")
-import("//mojo/public/tools/bindings/mojom.gni")
 import("//tools/grit/grit_rule.gni")
 import("//tools/grit/repack.gni")
 
 assert(is_linux, "The crOffice desktop host currently supports Linux.")
 croffice_locales = libcr_supported_locales + [ "ja", "ko" ]
 
-pkg_config("word_fonts_config") {
-  packages = [ "pangoft2", "fontconfig" ]
+pkg_config("excel_regex_config") {
+  packages = [ "libpcre2-8" ]
 }
 
-mojom("qwen_mojom") {
-  sources = [ "qwen_service.mojom" ]
+pkg_config("word_html_config") {
+  packages = [ "libxml-2.0" ]
+}
+
+pkg_config("word_fonts_config") {
+  packages = [ "pangoft2", "fontconfig" ]
 }
 
 grit("croffice_strings") {
@@ -91,6 +94,24 @@ source_set("xml_row_sink") {
   public_deps = [ "//build/rust:cxx_cppdeps" ]
 }
 
+rust_static_library("eotrs") {
+  crate_name = "eotrs"
+  crate_root = "third_party/eotrs/src/lib.rs"
+  sources = [
+    crate_root,
+    "third_party/eotrs/src/ctf.rs",
+    "third_party/eotrs/src/lzcomp.rs",
+  ]
+}
+
+rust_static_library("embedded_font") {
+  crate_root = "engine/embedded_font.rs"
+  sources = [ crate_root ]
+  cxx_bindings = [ crate_root ]
+  allow_unsafe = true  # Generated CXX bridge.
+  deps = [ ":eotrs", "//third_party/rust/cxx/v1:lib" ]
+}
+
 rust_static_library("xml_tokens") {
   crate_root = "engine/xml_tokens.rs"
   sources = [ crate_root ]
@@ -125,13 +146,17 @@ croffice_engine_sources = [
   "engine/xml.h",
   "office_document.cc",
   "office_document.h",
+  "word_draft.h",
 ]
 
 croffice_ui_sources = [
-  "qwen_command.cc",
-  "qwen_command.h",
+  "ai_command_timing.h",
+  "codex_client.cc",
+  "codex_client.h",
   "picture_loader.cc",
   "picture_loader.h",
+  "script/excel_range.cc",
+  "script/excel_range.h",
   "script/word_script.cc",
   "script/word_script.h",
   "office_editor.h",
@@ -142,11 +167,15 @@ croffice_ui_sources = [
   "office_settings.h",
   "office_settings_dialog.cc",
   "office_window.cc",
+  "transition_sound.cc",
+  "transition_sound.h",
   "office_window.h",
   "office_workspace.cc",
   "word_inline_layout.cc",
   "word_layout.cc",
   "word_layout.h",
+  "word_page_previews.cc",
+  "word_page_previews.h",
   "sheet_toolbar.cc",
   "sheet_toolbar.h",
   "toolbar_controls.cc",
@@ -173,13 +202,19 @@ process_version("croffice_version") {
 
 source_set("ooxml_engine") {
   sources = croffice_engine_sources
+  configs += [
+    ":excel_regex_config",
+    ":word_html_config",
+  ]
   public_deps = [
     "//base",
     "//skia",
     "//ui/gfx",
   ]
   deps = [
+    ":embedded_font",
     ":xml_tokens",
+    "//third_party/fontconfig",
     "//third_party/ots",
     "//url",
     "//libcr:svg",
@@ -192,50 +227,31 @@ source_set("ooxml_engine") {
   ]
 }
 
-source_set("qwen_service") {
-  sources = [
-    "qwen_edit_check.cc",
-    "qwen_edit_check.h",
-    "qwen_page_setup.cc",
-    "qwen_page_setup.h",
-    "qwen_inference.cc",
-    "qwen_inference.h",
-    "qwen_service.cc",
-    "qwen_service.h",
+action("check_script_sdk") {
+  script = "script/generate_sdk.py"
+  inputs = [
+    "//third_party/node/node.py",
+    "//third_party/node/node_modules/typescript/bin/tsc",
+    "script/API.md",
+    "script/office.d.ts",
+    "script/sdk.json",
+    "script/word_api.js",
   ]
-  deps = [
-    ":qwen_mojom",
-    "//base",
-    "//mojo/core/embedder",
-    "//mojo/public/cpp/bindings",
-    "//mojo/public/cpp/platform",
-    "//mojo/public/cpp/system",
-    "//third_party/re2",
-    "third_party/llama_cpp:llama_core",
+  outputs = [ "$target_gen_dir/script_sdk.stamp" ]
+  args = [
+    "--check",
+    "--stamp",
+    rebase_path(outputs[0], root_build_dir),
   ]
-}
-
-if (current_cpu == "x64") {
-  executable("croffice_qwen_v3") {
-    sources = [ "qwen_service_main.cc" ]
-    deps = [
-      ":qwen_service",
-      "//base",
-      "third_party/llama_cpp:ggml_cpu_v3",
-    ]
-  }
 }
 
 executable("crOffice") {
   sources = croffice_ui_sources
   configs += [ ":word_fonts_config", "//build/config/linux/pangocairo", "//v8:external_startup_data" ]
   deps = [
+    ":check_script_sdk",
     ":croffice_strings",
     ":croffice_version",
-    ":qwen_mojom",
-    ":qwen_service",
-    "third_party/llama_cpp:llama",
-    "//mojo/public/cpp/platform",
     "//mojo/public/cpp/system",
     ":ooxml_engine",
     "//gin",
@@ -248,9 +264,11 @@ executable("crOffice") {
     "//cc/paint",
     "//chrome/app/vector_icons",
     "//components/vector_icons",
+    "//components/viz/common",
     "//components/discardable_memory/service",
     "//libcr",
     "//libcr:viz",
+    "//media",
     "//libcr:document_hyphenation",
     "//third_party/harfbuzz",
     "//libcr:svg",
@@ -277,10 +295,7 @@ executable("crOffice") {
     "//ui/views",
     "//ui/wm",
   ]
-  data_deps = [ "third_party/llama_cpp:license", ":croffice_resources_pak", ":croffice_resources_200_percent_pak", "//v8:run_mksnapshot_default" ]
-  if (current_cpu == "x64") {
-    data_deps += [ ":croffice_qwen_v3" ]
-  }
+  data_deps = [ ":croffice_resources_pak", ":croffice_resources_200_percent_pak", "//v8:run_mksnapshot_default" ]
   foreach(locale, croffice_locales) {
     data_deps += [ ":croffice_resources_${locale}_pak" ]
   }

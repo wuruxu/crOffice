@@ -14,6 +14,8 @@ class MenuRunner;
 class Label;
 }
 
+namespace libcr { class ColorPaletteButton; }
+
 namespace croffice {
 
 class ToolbarFonts;
@@ -29,7 +31,7 @@ class SheetToolbar : public views::View, public views::TextfieldController,
   ~SheetToolbar() override;
   void Update(size_t sheet, std::optional<CellAddress> address, std::u16string_view input, bool editable,
               bool recalculate, std::optional<SheetTrack> row, std::optional<SheetTrack> column,
-              const CellStyle* style, std::string_view decimal_format, bool editing, std::string_view normal_font, double normal_points);
+              const CellStyle* style, std::string_view decimal_format, bool editing, std::string_view normal_font, double normal_points, const SheetThemePalette& palette);
   views::Textfield* input() const { return input_; }
   bool IsFormulaAction(const views::View* view) const;
 
@@ -51,7 +53,9 @@ class SheetToolbar : public views::View, public views::TextfieldController,
   raw_ptr<views::ImageButton> currency_, increase_decimals_, decrease_decimals_;
   raw_ptr<views::MenuButton> aggregates_;
   raw_ptr<ToolbarFonts> fonts_;
-  raw_ptr<views::MenuButton> format_button_, font_color_, fill_color_;
+  raw_ptr<views::MenuButton> format_button_;
+  raw_ptr<libcr::ColorPaletteButton> font_color_, fill_color_;
+  std::optional<SheetThemePalette> palette_;
   std::optional<int> number_format_;
   std::optional<std::pair<size_t, CellAddress>> location_;
   raw_ptr<views::Label> address_;

@@ -143,20 +143,13 @@
   <translation id="450673576153912322">Начать показ слайдов</translation>
   <translation id="5971815224632563749">Вписать слайд в окно</translation>
   <translation id="2967118557478065671">Начать показ с этого слайда</translation>
-  <translation id="1592224721607328048">Изменить с помощью Qwen</translation>
   <translation id="2561655543545705486">Опишите изменение в документе Word</translation>
   <translation id="5565473047047945316">Использовать разные колонтитулы для чётных и нечётных страниц? Остальное содержимое чётных страниц сохранит свой вид.</translation>
   <translation id="3491991594810624765">Заменить весь колонтитул, включая поля, изображения и оформление?</translation>
-  <translation id="4480195005068614767">Укажите операцию, диапазон и ячейку результата</translation>
   <translation id="5870201705678340695">Обработка запроса…</translation>
-  <translation id="2322369713511691117">Не удалось загрузить Qwen3.5. Укажите локальный файл текстовой модели GGUF с помощью --qwen-model.</translation>
-  <translation id="4018474976189833903">Ошибка локального вывода модели. Отправьте команду ещё раз.</translation>
   <translation id="3846101586283180593">Команда не поддерживается или требует уточнения.</translation>
-  <translation id="327357872418464922">Сначала выделите текст в одном доступном для изменения абзаце.</translation>
   <translation id="5586489359408111222">Команда или результат изменения слишком длинны.</translation>
   <translation id="659069523078486392">Объект редактирования изменился. Отправьте команду ещё раз.</translation>
-  <translation id="81363816141765413">Не удалось записать формулу в указанную ячейку листа.</translation>
-  <translation id="6617961245392790249">Совпадающий текст не найден.</translation>
   <translation id="1354613023442732390">Запрошенное изменение уже применено.</translation>
   <translation id="1564003829391041646">Изменение применено.</translation>
   <translation id="7531318402113501865">Отклонить все удаления в основном тексте документа</translation>
@@ -175,7 +168,6 @@
   <translation id="1101488862728763867">Расширить таблицу на одну строку</translation>
   <translation id="898648024435045587">Не удалось расширить таблицу.</translation>
   <translation id="2971217438178567590">Заметки докладчика</translation>
-  <translation id="6779078552986138602">Единица измерения для значений без единицы</translation>
   <translation id="1636139128726822552">Не удалось применить параметры страницы. Проверьте размеры и защиту разделов.</translation>
   <translation id="5782486835894976422">Название диаграммы</translation>
   <translation id="3229390413124600770">Параметры страницы</translation>
@@ -264,4 +256,34 @@
   <translation id="1119406941790230980">Имя листа</translation>
   <translation id="4680387555182330157">Цвет (#RRGGBB)</translation>
   <translation id="5895706504818519720">Не удалось обновить лист. Проверьте имя листа и защиту книги.</translation>
+  <translation id="6573936343716443609">Строки: <ph name="ROWS"/> × Столбцы: <ph name="COLUMNS"/></translation>
+  <translation id="1581421975490744305">Числовых значений: <ph name="COUNT"/> · Сумма: <ph name="SUM"/> · Среднее: <ph name="AVERAGE"/></translation>
+  <translation id="1157258125434034593">Выбранная область слишком велика для копирования. Выберите меньший диапазон.</translation>
+  <translation id="6512530991108346747">Цвета темы</translation>
+  <translation id="3418164696229938942">Стандартные цвета</translation>
+  <translation id="6624579881759680452">Другие цвета…</translation>
+  <translation id="8968739844916954435">выше</translation>
+  <translation id="3098322243928999351">ниже</translation>
+  <translation id="308433821944621289">на странице <ph name="NUMBER"/></translation>
+  <translation id="710766724634119153">Глубина вложенности XML в этом документе превышает допустимый предел.</translation>
+  <translation id="8833485958008731545">Ошибка! Закладка не может ссылаться на саму себя.</translation>
+  <translation id="7138678301420049075">Прочее</translation>
+  <translation id="4476974263051914779">Редактировать с Codex</translation>
+  <translation id="903201991022343217">Начать новый диалог</translation>
+  <translation id="3236172101160256373">Открыть черновик в новом документе?</translation>
+  <translation id="5601103149795250551">Для редактирования с Codex установите Codex CLI.</translation>
+  <translation id="6586886442372059143">Выполните codex login и повторите попытку.</translation>
+  <translation id="3016727134899792227">Не удалось возобновить диалог. Чтобы продолжить, выберите «Начать новый диалог».</translation>
+  <translation id="1066767189643138539">Codex не удалось выполнить запрос. Повторите попытку.</translation>
+  <translation id="9100258415637727893">Обычный режим</translation>
+  <translation id="7016932324829830409">Разметка страницы</translation>
+  <translation id="58005849138318422">Страничный режим</translation>
+  <translation id="1027612780683515954">Обычный</translation>
+  <translation id="5854867655890282054">Название</translation>
+  <translation id="7560104693623247811">Подзаголовок</translation>
+  <translation id="2702936602510059456">Заголовок <ph name="LEVEL"/></translation>
+  <translation id="7905415539216104121">Опишите, что нужно изменить в электронной таблице</translation>
+  <translation id="6611059808100234788">Замен на странице <ph name="PAGE"/>: <ph name="COUNT"/></translation>
+  <translation id="4382884793384699134">Опишите изменение слайда</translation>
+  <translation id="5404761062712486367">Совпадений <ph name="MATCHED"/> · Замен <ph name="REPLACED"/></translation>
 </translationbundle>

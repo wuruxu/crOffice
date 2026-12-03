@@ -5,16 +5,20 @@
 #include <string>
 
 #include "base/files/file_path.h"
+#include "crOffice/word_draft.h"
 #include "ui/base/models/image_model.h"
 #include "ui/views/view.h"
 
 namespace croffice {
 
 class OfficeEditor;
+enum class CalculationScope { kSheet, kWorkbook, kFullWorkbook, kRebuildWorkbook };
 
 class EditorHost {
  public:
+  virtual void RecalculateWorkbooks(CalculationScope scope) = 0;
   virtual void OpenTab(const base::FilePath& path) = 0;
+  virtual void OpenDraftTab(WordDraft draft) = 0;
   virtual void EditorChanged(OfficeEditor* editor) = 0;
   virtual void ResumeClose() = 0;
   virtual void CancelClose() = 0;
@@ -27,6 +31,7 @@ class OfficeEditor : public views::View {
   METADATA_HEADER(OfficeEditor, views::View)
  public:
   virtual void Load(base::FilePath path) = 0;
+  virtual void LoadDraft(WordDraft draft) = 0;
   virtual const base::FilePath& path() const = 0;
   virtual const base::FilePath& save_destination() const = 0;
   virtual bool IsWordDocument() const = 0;
@@ -36,6 +41,7 @@ class OfficeEditor : public views::View {
   virtual const ui::ImageModel& icon() const = 0;
   virtual bool IsCommandIdEnabled(int id) const = 0;
   virtual bool IsViewCommandChecked(int id) const = 0;
+  virtual bool RecalculateSpreadsheet(CalculationScope scope) = 0;
   virtual void ExecuteCommand(int id) = 0;
   virtual void SetToolsVisible(bool visible) = 0;
   virtual bool ScrollWorksheet(const ui::ScrollEvent& event) = 0;

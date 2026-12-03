@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -22,6 +23,7 @@
 #include "base/containers/span.h"
 #include "crOffice/engine/sheet_commands.h"
 #include "crOffice/engine/word_format.h"
+#include "crOffice/word_draft.h"
 #include "third_party/skia/include/core/SkBitmap.h"
 #include "third_party/skia/include/core/SkPicture.h"
 #include "third_party/skia/include/core/SkPath.h"
@@ -32,6 +34,7 @@
 #include "ui/gfx/geometry/insets.h"
 #include "ui/gfx/geometry/point_f.h"
 
+namespace base { class Time; }
 namespace re2 { class RE2; }
 
 namespace croffice {
@@ -54,6 +57,25 @@ enum class CellInputType { kBlank, kText, kNumber, kBoolean, kFormula };
 inline constexpr char kExternalLink = '\x1f';
 
 enum class WordReferenceNumber { kText, kCurrent, kRelative, kFull };
+
+struct WordPropertyField {
+  enum class Clock { kNone, kDate, kTime };
+  struct Condition {
+    struct Operand {
+      std::string value;
+      bool bookmark = false, quoted = false;
+    };
+    Operand left, right;
+    std::string comparison;
+    std::u16string yes, no;
+  };
+  std::optional<Condition> condition;
+  Clock clock = Clock::kNone;
+  std::string picture, language, calendar;
+  std::optional<std::u16string> FormatClock(base::Time instant) const;
+  std::shared_ptr<const std::u16string> value;
+  size_t cached_length = 0;
+};
 
 struct WordCaptionField {
   std::string target, format;
@@ -82,6 +104,20 @@ struct WordListNumber {
 
 struct WordRuby;
 
+struct WordFieldLocale {
+  WordFieldLocale();
+  std::optional<double> Parse(std::string_view text) const;
+  std::string decimal = ".", separator = ",";
+};
+
+struct WordTableAggregate {
+  enum Kind { kSum, kAverage, kCount, kMin, kMax, kProduct } kind = kSum;
+  std::vector<double> literals;
+  std::vector<size_t> directions;
+  std::vector<CellRange> ranges;
+};
+
+struct ParagraphBorder;
 struct Run {
   std::u16string text;
   bool bold = false;
@@ -122,7 +158,7 @@ struct Run {
   bool strike = false;
   std::optional<uint32_t> highlight;
   bool hidden = false;
-  bool drawing_text = false;
+  bool drawing_text = false, kumimoji = false;
   bool complex_script = false;
   bool rtl = false;
   // New text in an empty paragraph can take its direct properties from the mark.
@@ -149,6 +185,7 @@ struct Run {
   using ReferenceNumber = WordReferenceNumber;
   ReferenceNumber reference_number = ReferenceNumber::kText;
   FieldNumber field_number = FieldNumber::kDefault;
+  std::optional<std::pair<size_t, size_t>> relative_page_source;
   bool toc_page = false, missing_field_separator = false;
   static constexpr uint32_t kFormShadeRGB = 0xdbdbdb;
   bool form_shading = false;
@@ -156,18 +193,25 @@ struct Run {
   // Cached result spans share the field length so the last span can grow on refresh.
   std::shared_ptr<const size_t> text_reference;
   size_t reference_offset = 0;
-  bool dirty_page_field = false;
+  bool note_reference = false;
+  bool dirty_page_field = false, field_marked_dirty = false;
   enum class SectionField { kNone, kNumber, kPages };
   SectionField section_field = SectionField::kNone;
   unsigned field_min_digits = 0;
   bool story_suffix = false;
   std::shared_ptr<const WordCaptionField> caption;
   bool caption_continuation = false;
+  std::optional<int64_t> hidden_sequence_number;
   std::optional<std::u16string> sequence_result;
+  std::shared_ptr<const WordPropertyField> property_result;
+  std::shared_ptr<const std::pair<std::u16string, std::u16string>> word_kinsoku;
+  bool strict_japanese_breaks = false;
+  std::shared_ptr<const WordTableAggregate> table_aggregate;
+  std::string table_number_format;
   std::string field_code;
   std::string field_target;
   size_t origin = 0;
-  int bookmark_link = -1;
+  int bookmark_link = -1, slide_hover_link = -1;
   std::optional<uint32_t> rgb;
   // Explicit spreadsheet input keeps a literal "=..." or "001" distinct from a formula or number.
   std::optional<CellInputType> input_type;
@@ -181,7 +225,13 @@ struct Run {
   bool column_break = false;
   std::optional<DrawingShadow> shadow, inner_shadow;
   std::shared_ptr<const WordRuby> ruby;
+  struct CombinedText {
+    std::string id, brackets;
+    bool operator==(const CombinedText&) const = default;
+  };
+  std::optional<CombinedText> combined;
   std::string character_style;  // Word character style ID, independent of direct formatting.
+  std::shared_ptr<const ParagraphBorder> character_border;
   bool operator==(const Run&) const = default;
 };
 
@@ -190,6 +240,20 @@ struct WordRuby {
   std::string alignment;
   int raise = -1;
 };
+
+struct SheetThemeColor {
+  int slot;
+  double tint;
+  auto operator<=>(const SheetThemeColor&) const = default;
+};
+
+struct SheetPaint {
+  std::optional<uint32_t> rgb;
+  std::optional<SheetThemeColor> theme;
+  auto operator<=>(const SheetPaint&) const = default;
+};
+
+using SheetThemePalette = std::array<std::array<SheetPaint, 10>, 6>;
 
 // A missing property is preserved, including when inserting text at the caret.
 struct CharacterFormat {
@@ -202,6 +266,7 @@ struct CharacterFormat {
   std::optional<bool> strike;
   std::optional<std::optional<uint32_t>> highlight;
   std::optional<Run::Baseline> baseline;
+  std::optional<SheetThemeColor> sheet_theme;
   bool Apply(Run& run, std::u16string_view text) const;
   bool operator==(const CharacterFormat&) const = default;
 };
@@ -211,7 +276,14 @@ inline constexpr size_t kMaxDocumentBlocks = 200000;
 struct PackageData;
 using WordFieldValues = std::map<std::pair<size_t, size_t>, std::u16string>;
 struct WordSection;
+struct WordRelativeSize {
+  struct Axis { std::string from; double fraction = 0; };
+  Axis width, height;
+  gfx::Size Resolve(const WordSection& section, int64_t page, gfx::Size original) const;
+};
 struct WordShapeAnchor {
+  WordRelativeSize relative_size;
+  gfx::Rect ResizedBounds(const WordSection& page, int64_t number, gfx::Rect bounds) const;
   bool center_x = false;
   bool center_y = false;
   bool relative_to_margin = false;
@@ -259,15 +331,26 @@ struct ParagraphBorder {
 };
 using ParagraphBorders = std::array<ParagraphBorder, 6>;  // Left, right, top, bottom, between, bar.
 struct WordShading {
-  enum Pattern { kClear, kPercent, kHorizontal, kVertical, kDown, kUp, kCross, kDiagonalCross };
+  enum Pattern { kClear, kPercent, kHorizontal, kVertical, kDown, kUp, kCross, kDiagonalCross, kTile };
   uint32_t background = 0xffffff;
   uint32_t foreground = 0;
   Pattern pattern = kClear;
   int coverage = 0;  // Percentage or line thickness in an eight-pixel tile.
+  // Foreground pixels in an eight-by-eight preset tile, stored row by row.
+  uint64_t tile = 0;
   bool operator==(const WordShading&) const = default;
 };
 
+struct WordTablePosition {
+  gfx::Rect Bounds(const WordSection& section, int64_t page, gfx::Rect column, int anchor, gfx::Size size) const;
+  std::string horizontal, vertical, x_align, y_align;
+  int x = 0, y = 0;
+  gfx::Insets distance;
+};
+
 struct WordFrame {
+  int drop_lines = 0;
+  bool margin_cap = false;
   int width = 0, height = 0, x = 0, y = 0, horizontal_space = 0, vertical_space = 0;
   std::string horizontal, vertical, x_align, y_align, wrap, height_rule;
   std::map<std::string, std::string> properties;
@@ -278,8 +361,9 @@ struct WordFonts;
 struct ParagraphFormat {
   std::shared_ptr<const WordFonts> embedded_fonts;
   std::shared_ptr<const WordFrame> frame;
-  int outline = 9;
+  int outline = 9, style_outline = 9;
   bool heading_style = false;
+  bool title_style = false;
   std::optional<WordShading> paragraph_fill;
   std::shared_ptr<const ParagraphBorders> paragraph_borders;
   bool mirror_indents = false, adjust_right_indent = true;
@@ -297,7 +381,11 @@ struct ParagraphFormat {
   bool break_latin_words = false, relax_east_asian_breaks = false, hang_punctuation = false;
   enum class Compression { kNone, kPunctuation, kPunctuationAndKana };
   Compression compression = Compression::kNone;
-  bool space_for_underline = false, baseline_text_alignment = false;
+  enum class TextAlignment { kAuto, kTop, kCenter, kBaseline, kBottom };
+  TextAlignment text_alignment = TextAlignment::kAuto;
+  uint32_t page_rgb = 0xffffff;
+  bool yen_for_backslash = false;
+  bool space_for_underline = false, split_page_break_mark = false;
   bool trim_underlined_spaces = false;
   bool justify_soft_breaks = false, balance_space_width = false;
   bool contextual_spacing = false;
@@ -354,7 +442,7 @@ struct ListLevel {
 
 struct WordMatrix {
   struct Term {
-    enum Kind { kText, kBar, kNoBar, kLinear, kSkewed, kScript, kRadical, kDelimiter, kMatrix, kEquationArray, kNary, kFunction, kAccent, kGroupChar, kOverUnderBar, kLowerLimit, kUpperLimit, kPreScript } kind = kText;
+    enum Kind { kText, kBar, kNoBar, kLinear, kSkewed, kScript, kRadical, kDelimiter, kMatrix, kEquationArray, kNary, kFunction, kAccent, kGroupChar, kOverUnderBar, kLowerLimit, kUpperLimit, kPreScript, kBorderBox, kPhantom } kind = kText;
     std::u16string text;
     std::string family;
     bool alignment_point = false, manual_break = false;
@@ -363,8 +451,10 @@ struct WordMatrix {
     std::optional<uint32_t> rgb;
     std::u16string open, separator, close;
     bool grow = true, stacked_limits = false, small_fraction = false;
+    std::array<bool, 8> border_rules{};  // Left, top, right, bottom, horizontal, vertical, rising, falling.
+    bool phantom_visible = true, zero_width = false, zero_ascent = false, zero_descent = false;
     bool group_above = false, group_align_top = true;
-    bool max_distribution = false, object_distribution = false;
+    bool max_distribution = false, object_distribution = false, hide_placeholders = false;
     enum class Justification { kLeft, kCenter, kRight };
     std::map<size_t, Justification> column_ends;
     std::string base_justification;
@@ -377,6 +467,7 @@ struct WordMatrix {
   Cell expression;
   std::vector<Cell> display_lines;
   std::string family, justification, break_binary, break_subtraction;
+  int left_margin = 0, right_margin = 0;
   int wrap_indent = 96;
   bool wrap_right = false;
   std::shared_ptr<const WordFonts> fonts;
@@ -392,12 +483,20 @@ struct WordComment {
 };
 using WordCommentThread = std::vector<WordComment>;
 
+struct WordCheckboxValue;
 struct WordFormChoices {
   enum class Input { kText, kNumber, kDate, kUpper, kLower, kTitle, kFirstCapital };
   Input input = Input::kText;
   std::string format, language;
-  std::optional<std::u16string> FormatInput(std::u16string_view value) const;
-  bool dropdown = false, text_input = false, content_list = false;
+  size_t mapping_group = SIZE_MAX;
+  std::string date_storage;
+  std::string MappedText(const WordCheckboxValue& value) const;
+  bool ReadMappedText(std::string_view raw, WordCheckboxValue& value) const;
+  std::optional<std::u16string> FormatInput(std::u16string_view value, std::string* iso_date = nullptr) const;
+  bool dropdown = false, text_input = false, content_list = false, date_picker = false;
+  enum class Calendar { kGregorian, kJapanese, kTaiwan };
+  Calendar calendar = Calendar::kGregorian;
+  bool multiline = false, content_locked = false, checkbox_control = false, temporary = false;
   std::vector<std::string> item_values;
   std::u16string placeholder;
   size_t ItemCount() const { return content_list ? item_values.size() : labels.size(); }
@@ -432,6 +531,9 @@ struct WordCheckboxValue {
   std::u16string text;
   std::vector<size_t> run_ends;
   bool value() const { return checked.value_or(default_checked); }
+  std::string iso_date;
+  std::string mapped_text;
+  bool unwrapped = false;
   bool operator==(const WordCheckboxValue&) const = default;
 };
 
@@ -443,21 +545,24 @@ struct WordCheckbox {
   bool calculate_on_exit = false;
   std::optional<std::u16string> reference_result;
   bool CanFill(bool filling) const {
-    return current.enabled && (filling ? fillable : choices && choices->content_list);
+    return current.enabled && !(choices && choices->content_locked) && (filling ? fillable : choices && (choices->content_list || choices->checkbox_control));
   }
-  bool Allows(const WordCheckboxValue& next, bool filling) const {
+  bool Allows(const WordCheckboxValue& next, bool filling, bool from_mapping = false) const {
     if (choices) {
       if (!current.enabled || next.enabled != current.enabled ||
           next.default_checked != current.default_checked) return false;
+      const bool writable = CanFill(filling) || (from_mapping && choices->mapping_group != SIZE_MAX);
       if (choices->text_input)
-        return CanFill(filling) && (current.selection == next.selection ||
+        return writable && (current.selection == next.selection ||
                (choices->content_list && next.selection <= choices->ItemCount())) && current.checked == next.checked &&
                choices->AcceptsText(current.text, next.text) &&
                (choices->input == WordFormChoices::Input::kText || next.text == current.text ||
-                choices->FormatInput(next.text) == next.text);
+                choices->FormatInput(choices->date_picker && !next.iso_date.empty() ?
+                    std::u16string(next.iso_date.begin(), next.iso_date.end()) : next.text) == next.text);
       if (choices->dropdown)
-        return CanFill(filling) && next.checked == current.checked && next.selection < choices->ItemCount();
-      return next.selection == current.selection && next.checked.has_value();
+        return writable && next.checked == current.checked && (next.selection < choices->ItemCount() ||
+            (choices->mapping_group != SIZE_MAX && next.selection == choices->ItemCount()));
+      return (!choices->checkbox_control || writable) && next.selection == current.selection && next.checked.has_value();
     }
     if (next.selection != current.selection) return false;
     if (!filling) return next.checked == current.checked;
@@ -485,8 +590,13 @@ struct InlinePicture {
   std::shared_ptr<const WordFormChoices> form_choices;
   size_t form_selection = 0;
   int word_position = 0;
-  float opacity = 1;
-  std::optional<std::array<uint32_t, 2>> duotone;
+  struct Luminance { double brightness, contrast; };
+  struct BiLevel { double threshold; bool operator==(const BiLevel&) const = default; };
+  using Duotone = std::array<uint32_t, 2>;
+  struct ColorChange { uint32_t from, to; bool use_alpha; };
+  struct AlphaMod { float amount; };
+  using ColorEffect = std::variant<Luminance, Duotone, BiLevel, ColorChange, AlphaMod>;
+  std::vector<ColorEffect> color_effects;
   std::string comment_id;
   std::shared_ptr<const WordCommentThread> comment;
   std::shared_ptr<const OfficeChart> chart;
@@ -503,6 +613,7 @@ struct FloatingPicture {
     int offset = 0;
   };
   InlinePicture image;
+  WordRelativeSize relative_size;
   Axis horizontal, vertical;
   bool layout_in_cell = false, allow_overlap = true;
   Wrap wrap = Wrap::kNone;
@@ -521,6 +632,8 @@ struct SlideGradient {
   enum class Path { kLinear, kCircle, kRectangle, kShape };
   Path path = Path::kLinear;
   gfx::RectF focus{.5f, .5f, 0, 0};
+  gfx::RectF tile{0, 0, 1, 1};
+  bool tile_flip_x = false, tile_flip_y = false;
 };
 
 struct DrawingLinePattern {
@@ -530,15 +643,27 @@ struct DrawingLinePattern {
   std::vector<float> intervals;  // Alternating lengths in units of the line width.
   Join join = Join::kDefault;
   float miter = 4;
+  enum class Compound { kSingle, kDouble, kThickThin, kThinThick, kTriple };
+  Compound compound = Compound::kSingle;
 };
 
 enum class TextOverflow { kClip, kEllipsis, kOverflow };
 
 struct OfficeChart {
+  struct BarView { int rotation_x, rotation_y, depth, gap, perspective; bool series_in_depth; };
+  std::optional<BarView> bar_view;
+  std::optional<int> pie_elevation;
   std::string embedded_workbook;
   using Reference = std::optional<SheetCommand::RangeArgument>;
   Reference title_source;
   bool automatic_title = false;
+  struct TextRun {
+    size_t first, end;
+    std::string family;
+    int pixels;
+    bool bold, italic, range_field;
+    uint32_t color;
+  };
   struct TextStyle {
     std::string family;
     int pixels = 0;
@@ -546,6 +671,7 @@ struct OfficeChart {
     uint32_t color = 0;
     float rotation = 0;
     std::optional<TextOverflow> overflow;
+    std::shared_ptr<const std::vector<TextRun>> runs;
   };
   struct Stroke {
     bool visible = true;
@@ -553,18 +679,47 @@ struct OfficeChart {
     uint32_t color = 0xff808080;
     DrawingLinePattern dash;
   };
+  enum class StockPrice { kOpen, kHigh, kLow, kClose };
+  struct Stock {
+    Stroke range_line;
+    struct Body { uint32_t fill; Stroke outline; };
+    std::array<Body, 2> bodies{};  // Down, up.
+    bool has_bodies = false;
+    int gap = 150;
+  };
+  struct DataTable {
+    bool horizontal, vertical, outline, keys;
+    TextStyle text;
+    Stroke border;
+    std::optional<uint32_t> fill;
+  };
+  std::optional<DataTable> data_table;
+  std::optional<Stock> stock;
+  std::optional<uint32_t> chart_fill, plot_fill;
   std::optional<Stroke> chart_border, plot_border;
   Stroke category_axis_line, value_axis_line, category_grid_line, value_grid_line;
+  std::array<std::optional<Stroke>, 2> minor_value_grid, minor_category_grid;
   TextStyle text_style, title_style, category_style, value_style;
   enum class Blanks { kGap, kSpan, kZero };
   Blanks blanks = Blanks::kGap;
+  bool na_as_blank = false;
   bool visible_only = true, category_grid = false, source_linked = true, date1904 = false;
   std::string axis_format, category_format;
   bool category_source_linked = true;
   bool default_categories = false;
 
+  struct ManualLayout {
+    struct Dimension { std::optional<double> value; bool edge = false; };
+    Dimension x, y, w, h;
+    bool inner = false;
+  };
   struct DataLabel {
-    bool value = false, category = false, series = false, percent = false, deleted = false;
+    bool show_leader_lines = false, show_range = false;
+    // Cached DrawingML CELLRANGE fields inside custom_text.
+    std::vector<std::pair<size_t, size_t>> range_fields;
+    Stroke leader_line;
+    std::optional<ManualLayout> layout;
+    bool value = false, category = false, series = false, percent = false, deleted = false, bubble_size = false, legend_key = false;
     std::u16string separator = u", ";
     std::string format, position;
     bool source_linked = false;
@@ -573,9 +728,17 @@ struct OfficeChart {
     std::optional<TextStyle> style;
     std::optional<uint32_t> fill;
   };
+  struct AxisTitle {
+    std::u16string text;
+    Reference source;
+    TextStyle style;
+    std::optional<ManualLayout> layout;
+    bool overlay = false;
+  };
   struct AxisDisplay {
+    std::optional<AxisTitle> title;
     bool hidden = false;
-    unsigned label_interval = 1;
+    unsigned label_interval = 1, tick_interval = 1;
     std::optional<double> label_offset_percent;
     std::string edge, crossing, labels;
     std::optional<double> crosses_at;
@@ -585,6 +748,8 @@ struct OfficeChart {
   struct DateAxis {
     enum Unit { kDays, kMonths, kYears };
     Unit base = kDays, major = kDays;
+    std::optional<Unit> minor;
+    std::optional<double> minor_step;
     bool automatic_base = true, automatic_major = true, source_linked = true;
     std::string format;
     std::optional<double> minimum, maximum, step;
@@ -598,26 +763,95 @@ struct OfficeChart {
     std::u16string name;
     uint32_t rgb;
     size_t plot_group = 0;
+    std::optional<StockPrice> stock_price;
     std::vector<std::optional<double>> values;
     std::optional<DrawingShadow> shadow;
     bool smooth = false, marker = false, draw_line = true, marker_filled = true, marker_outlined = true;
+    struct Trendline {
+      enum class Curve { kPolynomial, kExponential, kLogarithmic, kPower };
+      Curve curve = Curve::kPolynomial;
+      bool Curved() const { return order > 1 || curve != Curve::kPolynomial; }
+      struct Fit {
+        bool log_x = false, log_y = false;
+        std::array<long double, 7> coefficients{};
+        long double origin = 0, scale = 1;
+        double first = 0, last = 0;
+        std::optional<double> r_squared;
+        long double At(double x) const;
+        std::array<long double, 7> Equation(int degree) const;
+      };
+      std::optional<Fit> Regression(const std::vector<std::pair<double, double>>& points, double low, double high) const;
+      int period = 0, order = 1;
+      std::optional<double> intercept;
+      double forward = 0, backward = 0;
+      bool equation = false, r_squared = false;
+      std::string label_format;
+      std::optional<std::u16string> label_text;
+      Reference label_source;
+      std::optional<ManualLayout> label_layout;
+      std::optional<TextStyle> label_style;
+      Stroke line;
+    };
+    std::vector<Trendline> trendlines;
+    struct ErrorBar {
+      bool x_axis, percentage, plus, minus, caps;
+      double amount;
+      Stroke line;
+      bool custom = false;
+      struct Direction {
+        Reference source;
+        std::vector<std::optional<double>> values;
+      };
+      Direction positive, negative;
+      enum class Statistic { kNone, kDeviation, kStandardError };
+      Statistic statistic = Statistic::kNone;
+      struct Sample {
+        size_t count = 0;
+        double mean = 0, squares = 0;
+        void Add(double value) {
+          const double difference = value - mean;
+          mean += difference / ++count;
+          squares += difference * (value - mean);
+        }
+      };
+      std::optional<double> Delta(double value, size_t point, bool upper, const Sample& sample) const {
+        if (!(upper ? plus : minus)) return {};
+        if (statistic != Statistic::kNone) {
+          if (sample.count < 2) return {};
+          const double deviation = std::sqrt(sample.squares / (sample.count - 1));
+          const double result = statistic == Statistic::kDeviation ? amount * deviation : deviation / std::sqrt(sample.count);
+          return std::isfinite(result) ? std::optional(result) : std::nullopt;
+        }
+        if (!custom) return percentage ? std::abs(value) * (amount / 100.) : amount;
+        const auto& deltas = upper ? positive.values : negative.values;
+        return point < deltas.size() && deltas[point] && *deltas[point] >= 0 ? deltas[point] : std::nullopt;
+      }
+    };
+    std::vector<ErrorBar> error_bars;
+    std::optional<uint32_t> radar_outline;
     DrawingLinePattern line_dash;
     float line_width = 1, marker_outline_width = 1;
     uint32_t marker_fill = 0, marker_outline = 0;
     std::string marker_symbol;
     int marker_size = 6;
-    Reference name_source, category_source, value_source, x_source;
-    std::vector<std::optional<double>> x_values;
+    Reference category_levels_source;
+    bool levels_vertical = true;
+    Reference name_source, category_source, value_source, x_source, bubble_source;
+    std::vector<std::optional<double>> x_values, bubble_sizes;
+    Reference label_range;
+    std::map<size_t, std::u16string> range_labels;
     DataLabel labels;
     std::map<size_t, DataLabel> point_labels;
     std::vector<uint32_t> slice_colors;
+    std::optional<Stroke> bar_outline;
     struct BarPoint {
+      std::optional<Stroke> outline;
       std::optional<uint32_t> fill;
       std::optional<bool> invert;
     };
     std::map<size_t, BarPoint> bar_points;
     bool invert_negative = false;
-    uint32_t negative_fill = 0xffffff;
+    uint32_t negative_fill = 0xffffffff;
     uint32_t BarColor(size_t index, double value) const {
       auto point = bar_points.find(index);
       bool invert = invert_negative;
@@ -628,41 +862,51 @@ struct OfficeChart {
       if (value < 0 && invert) return negative_fill;
       return index < slice_colors.size() ? slice_colors[index] : rgb;
     }
-    std::set<size_t> nonnumeric;
+    std::set<size_t> nonnumeric, cached_na_blanks;
     std::string source_format;
     std::map<size_t, std::string> point_formats;
   };
   std::vector<Series> series;
   std::vector<std::u16string> categories;
+  size_t category_axis_count = 0;
   // Outer category levels on primary and secondary axes. Each index starts a group.
   using CategoryGroups = std::vector<std::map<size_t, std::u16string>>;
   std::array<CategoryGroups, 2> category_groups;
   std::u16string title, description;
   enum class LegendPosition { kLeft, kRight, kTop, kBottom, kTopRight };
-  struct ManualLayout {
-    struct Dimension { std::optional<double> value; bool edge = false; };
-    Dimension x, y, w, h;
-    bool inner = false;
-  };
   std::optional<ManualLayout> legend_layout, plot_layout, title_layout;
+  TextStyle legend_style;
+  std::map<size_t, TextStyle> legend_entry_styles;
   std::set<size_t> hidden_legend_entries;
   LegendPosition legend_position = LegendPosition::kRight;
   bool legend_overlay = false, title_overlay = false;
   bool show_labels_outside_axis = false;
   bool reverse_categories = false, reverse_values = false, legend = false, grid = false;
-  bool pie = false, scatter = false;
+  bool pie = false, scatter = false, bubble = false, bubble_width = false, negative_bubbles = false;
+  enum class Radar { kNone, kStandard, kMarker, kFilled };
+  Radar radar = Radar::kNone;
+  int bubble_scale = 100;
+  struct PieSplit {
+    bool bar = false;
+    std::string type;
+    std::optional<double> threshold;
+    std::set<size_t> points;
+    int size = 75, gap = 100;
+    std::optional<Stroke> connectors;
+  };
+  std::optional<PieSplit> pie_split;
   int first_slice_angle = 0, hole_percent = 0;
   bool line = false, vertical = false, between_categories = true;
   enum class Tick { kNone, kIn, kOut, kCross };
   Tick category_tick = Tick::kNone, value_tick = Tick::kNone;
-  Tick minor_tick = Tick::kNone, x_minor_tick = Tick::kNone;
+  Tick minor_tick = Tick::kNone;
   enum class Grouping { kClustered, kStacked, kPercentStacked };
   struct PlotGroup {
     std::string category_axis, value_axis;
     bool line, secondary;
     Grouping grouping;
     int gap, overlap;
-    bool area = false;
+    bool area = false, scatter = false;
   };
   std::vector<PlotGroup> groups;
   struct SecondaryAxis {
@@ -675,7 +919,13 @@ struct OfficeChart {
     bool reversed = false, source_linked = true;
   };
   std::optional<SecondaryAxis> secondary_axis;
-  std::optional<double> x_minimum, x_maximum, x_major_unit, x_minor_unit, x_log_base;
+  struct ScatterAxis {
+    std::optional<double> minimum, maximum, major_unit, minor_unit, log_base;
+    std::string format;
+    Tick minor_tick = Tick::kNone;
+    bool reversed = false, shares_categories = false;
+  };
+  std::array<std::optional<ScatterAxis>, 2> scatter_axes;
   bool secondary_reverse_categories = false;
   Grouping grouping = Grouping::kClustered;
   std::optional<double> minimum, maximum, major_unit, minor_unit, log_base;
@@ -691,9 +941,11 @@ struct SlidePictureFill {
   std::optional<Tile> tile;
 };
 
+using SlideAdjustments = std::map<std::string, int, std::less<>>;
+
 struct SlideGeometry {
   enum class Kind { kRectangle, kRoundedRectangle, kEllipse, kLine, kTriangle, kDiamond, kRightArrow, kLeftArrow, kUpArrow, kDownArrow, kLeftRightArrow,
-                    kSun, kStar5, kHexagon, kParallelogram, kTrapezoid, kChevron, kDelay, kPie, kCallout, kActionNext, kActionPrevious, kActionHome };
+                    kSun, kStar5, kHexagon, kParallelogram, kTrapezoid, kChevron, kDelay, kTerminator, kFlowDocument, kInputOutput, kPie, kCallout, kActionNext, kActionPrevious, kActionHome };
   static std::array<SkPoint, 10> StarPoints(float width, float height, float adjustment);
   Kind kind;
   gfx::Size size;
@@ -720,12 +972,10 @@ struct SlideGeometry {
   struct Path { SkPath contour; bool fill, stroke; };
   std::vector<Path> paths;
   struct Handle {
-    int original;
-    gfx::PointF position;  // Fractions of the local extent.
-    bool horizontal;
-    std::function<int(double)> adjustment_at;
-    using State = std::pair<gfx::PointF, std::vector<Path>>;
-    std::function<State(int)> evaluate;
+    std::vector<gfx::PointF> positions;  // Fractions of the local extent.
+    std::function<SlideAdjustments(size_t, const SlideAdjustments&, gfx::PointF)> adjustment_at;
+    using State = std::pair<std::vector<gfx::PointF>, std::vector<Path>>;
+    std::function<State(const SlideAdjustments&)> evaluate;
   };
   std::optional<Handle> handle;
   std::shared_ptr<const OfficeChart> chart;
@@ -736,7 +986,7 @@ struct SlideGeometry {
   struct Surface {
     float bevel_width = 0, bevel_height = 0;
     float back_width = 0, back_height = 0;
-    bool soft_round = false;
+    std::string front_preset, back_preset;
     float diffuse = 1, specular = 0, contrast = 1;
     float depth_x = 0, depth_y = 0;
     float light_x = 0, light_y = -1;
@@ -764,6 +1014,7 @@ struct SlideBackground {
   uint32_t base_color = 0xffffffff;
   SlideGradient gradient;
   SlidePictureFill image;
+  std::optional<WordShading> pattern;
 };
 
 struct SlideAction {
@@ -771,6 +1022,7 @@ struct SlideAction {
   gfx::Size size;
   std::string target;
   std::u16string name, tooltip;
+  std::string hover_target;
 };
 
 struct SlidePicture {
@@ -782,6 +1034,10 @@ struct SlidePicture {
   gfx::Point picture_origin;
   std::optional<SlidePictureFill::Tile> tile;
   float soft_edge = 0;
+  std::optional<uint32_t> stroke;
+  float stroke_width = 1;
+  DrawingLinePattern dash;
+  std::optional<DrawingShadow> shadow;
 };
 
 struct WordPositionTab {
@@ -825,6 +1081,7 @@ struct Block : ParagraphFormat {
   };
   std::optional<ReadingStyle> reading_style;
   std::optional<size_t> original_cell_style;
+  bool copied_cell_style = false;  // Serialize this cell using the copied source XF as its base.
   std::u16string formula_text;
   // Ordinary formulas expose their expression to the editor and their value to readers.
   std::optional<std::u16string> original_formula_value;
@@ -858,8 +1115,9 @@ struct Block : ParagraphFormat {
   // Drawing-only restrictions prohibit inline text edits but allow replacing
   // an entire header/footer binding after explicit confirmation.
   bool replaceable_story_drawing = false;
+  std::shared_ptr<const WordTablePosition> table_position;
   std::optional<WordShading> cell_fill;
-  uint32_t ParagraphPaper() const { return paragraph_fill ? paragraph_fill->background : cell_fill ? cell_fill->background : 0xffffff; }
+  uint32_t ParagraphPaper() const { return paragraph_fill ? paragraph_fill->background : cell_fill ? cell_fill->background : page_rgb; }
   std::vector<InlinePicture> pictures;
   std::vector<FloatingPicture> floating_pictures;
   size_t float_anchor = 0;
@@ -891,6 +1149,8 @@ struct Block : ParagraphFormat {
   WordTableAlignment table_alignment = WordTableAlignment::kStart;
   bool cell_fit_text = false;
   int table_id = -1;
+  size_t formula_table = 0;
+  int formula_row = 0;
   bool repeat_header = false;
   bool keep_row = false;
   int row_min_height = 0;
@@ -904,6 +1164,7 @@ struct Block : ParagraphFormat {
   CellDirection cell_direction = CellDirection::kHorizontal;
   std::vector<WordPolygon> polygons;
   bool floating_text = false;
+  std::optional<std::pair<unsigned, unsigned>> linked_textbox;
   std::optional<bool> shape_horizontal_overflow;
   bool autofit_text_box = false;
   TextOverflow shape_overflow = TextOverflow::kOverflow;
@@ -914,13 +1175,20 @@ struct Block : ParagraphFormat {
   bool slide_table_cell = false;
   bool slide_fixed = false;
   bool wrap_text_in_shape = true;
-  bool fit_shape_to_text = false;
+  bool fit_shape_to_text = false, lock_shape_aspect = false;
   std::optional<bool> slide_rtl;
-  int slide_shape_link = -1;
+  int slide_shape_link = -1, slide_shape_hover = -1;
   std::string slide_font_alignment;
   bool slide_compatible_spacing = false;
   bool slide_anchor_center = false;
   bool slide_upright = false;
+  struct TextWarp {
+    enum class Shape { kArchUp, kWave1 };
+    Shape shape;
+    int adjust, phase;
+    bool full_height = false;
+  };
+  std::optional<TextWarp> slide_warp;
   float slide_text_rotation = 0;
   int slide_columns = 1, slide_column_gap = 0;
   bool slide_rtl_columns = false;
@@ -947,8 +1215,8 @@ struct Block : ParagraphFormat {
   gfx::Rect bounds;
   std::vector<std::string> link_targets;
   std::map<int, std::u16string> link_tips;
-  bool has_word_ruby = false;
-  bool UsesInlineLayout() const { return has_word_ruby || !pictures.empty(); }
+  bool has_inline_text = false;
+  bool UsesInlineLayout() const { return has_inline_text || !pictures.empty(); }
   std::vector<Run> original;
   std::vector<Run> runs;
   std::u16string Text() const;
@@ -1014,17 +1282,21 @@ struct SheetTrack {
   SheetAxis axis;
   int index;  // Rows start at 1, columns at 0, as in CellAddress.
   auto operator<=>(const SheetTrack&) const = default;
+  CellRange Range() const {
+    return axis == SheetAxis::kRow ? CellRange{{index, 0}, {index, 16383}} :
+                                    CellRange{{1, index}, {1048576, index}};
+  }
 };
 
 struct TocUpdate {
   bool entire = false;
   std::vector<std::u16string> pages;
-  std::map<std::pair<std::string, Run::FieldNumber>, std::u16string> bookmark_pages;
+  std::map<std::pair<size_t, size_t>, std::u16string> page_results, contents_entry_pages;
 };
 
 enum class CellFormatCommand {
   kBold, kItalic, kUnderline, kLeft, kCenter, kRight, kTop, kMiddle, kBottom,
-  kWrap, kGeneral, kPercent, kDecimal, kDate, kFont, kFill, kCurrency, kIncreaseDecimals, kDecreaseDecimals
+  kWrap, kGeneral, kPercent, kDecimal, kDate, kFont, kFontColor, kFill, kCurrency, kIncreaseDecimals, kDecreaseDecimals
 };
 
 struct CellFontEdit {
@@ -1032,7 +1304,7 @@ struct CellFontEdit {
   std::optional<SheetUnderline> underline;
   std::string family;
   std::optional<double> points;
-  std::optional<uint32_t> color;
+  std::optional<SheetPaint> color;
   auto operator<=>(const CellFontEdit&) const = default;
 };
 
@@ -1041,7 +1313,7 @@ struct CellStyleEdit {
   std::optional<int> number;
   CellFontEdit font;
   std::optional<bool> wrap;
-  std::optional<uint32_t> fill;
+  std::optional<SheetPaint> fill;
   std::string horizontal, vertical;
   std::optional<bool> quote_prefix;
   auto operator<=>(const CellStyleEdit&) const = default;
@@ -1077,7 +1349,7 @@ struct DocumentEdits {
   };
   std::optional<SlideAction> slide_action;
   struct SheetAction {
-    enum class Kind { kHide, kShow, kColor, kGrid, kRename, kMove };
+    enum class Kind { kHide, kShow, kColor, kGrid, kView, kRowOutline, kColumnOutline, kRename, kMove };
     Kind kind;
     size_t sheet;
     size_t destination = 0;
@@ -1096,6 +1368,8 @@ struct DocumentEdits {
   std::optional<WordRevision::Kind> review_kind;
   std::optional<bool> accept_cell_merge, accept_section_formatting;
   std::optional<std::pair<std::string, bool>> comment_resolution;
+  bool refresh_bound_controls = false;
+  bool save_completed_calculation = false;
   bool enable_even_headers = false;
   std::optional<SheetValueFilter> filter;
   std::optional<std::pair<size_t, CellAddress>> extend_table;
@@ -1115,6 +1389,7 @@ struct DocumentEdits {
   std::optional<TocUpdate> toc;
   using IndexPages = std::pair<std::u16string, std::u16string>;  // First and optional last page label.
   std::optional<std::vector<IndexPages>> index_pages;
+  gfx::Range style_selection;
   std::optional<std::pair<size_t, std::string>> paragraph_style;
   std::optional<bool> accept_insertions, accept_deletions, accept_paragraph_formatting;
   std::optional<bool> accept_run_formatting;
@@ -1126,29 +1401,36 @@ struct DocumentEdits {
     bool operator==(const WorkbookTabs&) const = default;
   };
   std::optional<WorkbookTabs> workbook_tabs;
+  struct PaneSelection {
+    CellAddress address{1, 0};
+    std::vector<CellRange> ranges;
+    bool operator==(const PaneSelection&) const = default;
+  };
   struct SheetSelection {
     CellAddress address;
     std::string pane;
     std::optional<CellAddress> leading, trailing;
     std::optional<int> zoom;
     bool write_selection = true;
+    std::vector<CellRange> ranges;
+    std::map<std::string, PaneSelection> panes;
   };
   std::map<size_t, SheetSelection> sheet_selections;
-  std::set<SheetTrack> automatic_column_sizes;
+  std::set<SheetTrack> automatic_track_sizes;
   std::map<SheetTrack, double> track_sizes;
   // Preserve the source XF and override only the properties edited by the user.
   std::map<std::pair<size_t, CellAddress>, CellStyleEdit> cell_formats;
   std::map<int, std::string> number_formats;
   std::map<int, gfx::Vector2d> shape_offsets;
   std::map<int, uint32_t> shape_fills;
-  std::map<int, int> connector_bends;
+  std::map<int, SlideAdjustments> connector_bends;
   std::map<std::string, StorySetup> new_stories;
   ParagraphEdits blocks;
   std::map<std::string, ParagraphEdits> stories;
   // A shared story may require different results in different sections.
   std::map<std::string, std::map<std::pair<size_t, size_t>, std::optional<std::u16string>>> section_page_results;
   std::map<size_t, PageGeometry> pages;
-  bool empty() const { return !sheet_action && !move_chapter && !slide_action && !comment_resolution && !accept_section_formatting && !accept_cell_merge && lookup_arrays.empty() && !chart_workbook && !enable_even_headers && !accept_run_formatting && !accept_insertions && !accept_deletions && !accept_paragraph_formatting && !filter && !extend_table && !refresh_pivots && !toc && !index_pages && !paragraph_style && !forms_protection && checkboxes.empty() && !added_worksheets && !workbook_tabs && sheet_selections.empty() && track_sizes.empty() && cell_formats.empty() && shape_offsets.empty() && shape_fills.empty() && connector_bends.empty() && blocks.empty() && stories.empty() && pages.empty() && new_stories.empty(); }
+  bool empty() const { return section_page_results.empty() && !save_completed_calculation && !refresh_bound_controls && !sheet_action && !move_chapter && !slide_action && !comment_resolution && !accept_section_formatting && !accept_cell_merge && lookup_arrays.empty() && !chart_workbook && !enable_even_headers && !accept_run_formatting && !accept_insertions && !accept_deletions && !accept_paragraph_formatting && !filter && !extend_table && !refresh_pivots && !toc && !index_pages && !paragraph_style && !forms_protection && checkboxes.empty() && !added_worksheets && !workbook_tabs && sheet_selections.empty() && track_sizes.empty() && cell_formats.empty() && shape_offsets.empty() && shape_fills.empty() && connector_bends.empty() && blocks.empty() && stories.empty() && pages.empty() && new_stories.empty(); }
 };
 
 struct Cursor {
@@ -1170,7 +1452,9 @@ struct SaveResult {
 struct WordSection {
   WordGrid grid;
   bool grid_in_tables = false;
+  bool top_align_cells_with_floats = false;
   bool protected_for_forms = true;
+  bool clip_rows_constrained_by_floating_tables = false;
   bool keep_table_width_beside_frames = false;
   WordGrid GridFor(bool table) const {
     WordGrid result = grid;
@@ -1232,6 +1516,8 @@ struct WordSection {
   int margin_bottom = 96;
   int start = -1;
   std::string numbering = "decimal";
+  int chapter_level = 0;
+  char16_t chapter_separator = u'-';
   std::string type;
   std::map<std::string, std::string> headers;
   std::map<std::string, std::string> footers;
@@ -1258,7 +1544,18 @@ struct CellIcon {
   bool show_value, rtl;
 };
 
+struct CellBrush {
+  std::optional<WordShading> pattern;
+  SlideGradient gradient;
+};
+
+struct SheetDiagonal {
+  CellBorder line;
+  bool up = false, down = false;
+};
+
 struct DifferentialStyle {
+  std::optional<SheetDiagonal> diagonal;
   std::optional<CellDataBar> bar;
   struct NumberFormat { int id; std::string code; };
   std::optional<NumberFormat> number_format;
@@ -1270,14 +1567,22 @@ struct DifferentialStyle {
   std::string font_family;
   int font_size = 0;
   std::optional<CellIcon> icon;
+  std::shared_ptr<const CellBrush> brush;
   CellEdges edges{};
 };
 
 struct CellStyle {
+  std::optional<SheetThemeColor> font_theme, fill_theme;
+  bool has_fill = false;
   DifferentialStyle appearance;
   bool explicit_font_color = false, explicit_family = false, explicit_size = false, explicit_underline = false, explicit_strike = false;
   bool quote_prefix = false;
   bool explicit_number_format = false, explicit_wrap = false;
+  bool shrink_to_fit = false;
+  double StackedHeight(std::u16string_view text, double default_points, double row_minimum) const;
+  bool stacked_text = false;
+  int reading_order = 0;
+  int text_angle = 0;  // Counterclockwise degrees from horizontal.
   CellEdges edges;
   std::string font_name;
   double font_points = 0;
@@ -1325,6 +1630,7 @@ struct CellValidation {
 
 struct ConditionalCellRule {
   std::string expression;
+  std::string time_period;
   int priority;
   bool stop;
   std::optional<size_t> style;
@@ -1389,6 +1695,10 @@ struct SheetTable {
   unsigned connection_id = 0;
   struct Formula { std::string expression; bool array; };
   std::map<int, Formula> calculated_columns;
+  struct Total { std::string label; std::optional<Formula> formula; };
+  std::map<int, Total> total_columns;
+  std::u16string display_name;
+  std::vector<std::u16string> column_names;
 };
 
 // Criteria saved with a worksheet or table AutoFilter.
@@ -1430,6 +1740,7 @@ class SheetRowGeometry {
   int RowAtOffset(int y) const;
   void VisitVisibleRows(int top, int bottom, base::FunctionRef<void(int, int, int)> visit) const;
   bool Hidden(int row) const;
+  double Height(int row) const { return spans_[SpanAt(row)].points; }
   double SetHeight(int row, double points);
 
  private:
@@ -1468,6 +1779,9 @@ struct SheetTableStyle {
 struct SheetDrawing {
   struct Marker { CellAddress cell; gfx::Vector2d offset; };
   Marker from, to;
+  // Maps a grouped child's local pixels to fractions of the sheet anchor.
+  struct GroupMember { gfx::Transform transform; gfx::Size size; };
+  std::optional<GroupMember> group_member;
   gfx::Point absolute;
   gfx::Size extent;
   bool two_cell = false, fixed_origin = false, fixed_size = false;
@@ -1494,6 +1808,18 @@ struct SheetDrawing {
 struct WorksheetStyles {
   bool chart_sheet = false;
   std::vector<SheetDrawing> drawings;
+  struct SparklineGroup {
+    enum Type { kLine, kColumn, kWinLoss } type = kLine;
+    struct Member { size_t sheet; CellRange range; };
+    std::vector<Member> members;
+    std::optional<double> minimum, maximum;
+    bool group_min = false, group_max = false, hidden = false, rtl = false, axis = false;
+    bool negative = false, markers = false;
+    std::string blanks;
+    uint32_t series_color = 0x376092, negative_color = 0xc0504d, marker_color = 0x376092, axis_color = 0;
+  };
+  std::vector<SparklineGroup> sparkline_groups;
+  std::map<CellAddress, std::pair<size_t, size_t>> sparklines;
   struct Hyperlink {
     CellRange range;
     std::optional<std::pair<size_t, CellAddress>> destination;
@@ -1527,12 +1853,13 @@ struct WorksheetStyles {
     std::map<int, AutoFilterColumn> criteria;
     std::vector<SortKey> sort_keys;
     std::optional<CellRange> sort_range;
-    bool case_sensitive = false;
+    std::string sort_method;
+    bool case_sensitive = false, sort_columns = false;
   };
   std::vector<Filter> filters;
   std::vector<SortKey> sorted_columns, sorted_rows;
   std::optional<CellRange> sheet_sort_range;
-  bool sort_case_sensitive = false;
+  bool sort_case_sensitive = false, sort_left_to_right = false;
   bool HasFilterButton(CellAddress cell) const {
     for (const auto& table : pivots) for (const auto& page : table.page_fields)
       if (page.button.range.first == cell) return true;
@@ -1553,6 +1880,7 @@ struct WorksheetStyles {
     // Each field stores the worksheet cells that introduce its row items.
     struct LabelField { int column; std::vector<std::pair<int, int>> spans; };
     std::vector<LabelField> printed_labels;
+    int title_rows = 0, title_columns = 0;
     struct PageField {
       int field;
       Filter button;
@@ -1560,6 +1888,20 @@ struct WorksheetStyles {
       std::vector<Item> items;
     };
     std::vector<PageField> page_fields;
+    struct ResultAxis {
+      struct Line {
+        std::map<int, int> members;
+        int measure = -1;
+        bool visible = true;
+      };
+      std::set<int> fields;
+      std::vector<Line> lines;
+    };
+    CellAddress data_origin{};
+    ResultAxis row_axis, column_axis;
+    bool ReferencedBy(const CellRange& area) const;
+    std::map<std::u16string, int> measures, field_names;
+    std::map<int, std::map<std::u16string, int>> member_names;
   };
   std::vector<PivotTable> pivots;
   bool InPivot(CellAddress address) const;
@@ -1599,6 +1941,10 @@ struct WorksheetStyles {
     return it != best_fit_ranges.end() && it->second <= column && !resized_columns.contains(column);
   }
   std::map<int, std::pair<int, double>> column_widths;
+  struct StackedRow {
+    double minimum, original = 0;
+  };
+  std::map<int, StackedRow> stacked_rows;
   SheetRowGeometry row_geometry;
   std::map<int, double> resized_rows, resized_columns;
   bool format_cells_allowed = true;
@@ -1610,11 +1956,13 @@ struct WorksheetStyles {
   std::vector<CellRange> selected_ranges;
   bool selection_changed = false, zoom_edited = false;
   int zoom_percent = 100, saved_zoom_percent = 100;
-  std::optional<CellAddress> saved_single_selection;
+  CellAddress saved_active_cell{1, 0};
+  std::vector<CellRange> saved_ranges;
   int frozen_columns = 0, frozen_rows = 0;
   int split_x = 0, split_y = 0;  // Ordinary split positions in device-independent pixels.
   std::optional<CellAddress> leading_origin;
   std::string split_pane, saved_split_pane;
+  std::map<std::string, DocumentEdits::PaneSelection> panes, saved_panes;
   std::optional<CellAddress> pane_origin;
   std::vector<CellValidation> validations;
   const CellValidation* Validation(CellAddress cell) const;
@@ -1624,6 +1972,7 @@ struct WorksheetStyles {
     gfx::Size paper{816, 1056};
     gfx::Insets margins = gfx::Insets::VH(72, 67);
     int scale = 100, fit_width = 1, fit_height = 1;
+    enum class Errors { kDisplayed, kBlank, kDash, kNA } errors = Errors::kDisplayed;
     bool fit = false;
     struct Titles { std::pair<int, int> rows{}, columns{}; } titles;
     std::map<std::string, InlinePicture> header_pictures;
@@ -1631,13 +1980,21 @@ struct WorksheetStyles {
     std::array<HeadFoot, 3> head_foot;  // odd/default, even, first
     int header_margin = 29, footer_margin = 29, first_number = 1;
     bool different_first = false, different_even = false, over_then_down = false;
-    bool align_margins = true, scale_header = true, gridlines = false;
+    bool align_margins = true, scale_header = true, gridlines = false, headings = false;
     bool center_horizontal = false, center_vertical = false;
     std::set<int> row_breaks, column_breaks;
   };
   PrintPage print_page;
   enum class View { kNormal, kPageLayout, kPageBreakPreview } view = View::kNormal;
+  static constexpr std::array<const char*, 3> zoom_attributes{
+      "zoomScaleNormal", "zoomScalePageLayoutView", "zoomScaleSheetLayoutView"};
+  std::array<int, 3> view_zoom{100, 100, 60};
   bool show_gridlines = true;
+  struct OutlineGroup { int first, last; bool collapsed; };
+  // The summary and detail indices use the one-based coordinates in the file.
+  using Outline = std::map<int, OutlineGroup>;
+  Outline row_outline, column_outline;
+  bool show_outline = true;
   bool DrawGridlines() const { return view == View::kPageLayout ? print_page.gridlines : show_gridlines; }
   bool show_headings = true;
   bool show_formulas = false;
@@ -1653,10 +2010,17 @@ struct WorksheetStyles {
   std::map<int, std::pair<size_t, int>> sole_filter;
   bool RowHidden(int row) const { return row_geometry.Hidden(row); }
   std::map<int, int> hidden_columns;  // Last column to first column, zero based.
+  struct DataTable {
+    CellRange results;
+    CellAddress input;
+    bool row_oriented;
+    std::optional<CellAddress> second_input;
+  };
+  std::map<CellAddress, DataTable> data_tables;
   std::vector<CellRange> array_results;
   std::map<CellAddress, CellRange> lookup_arrays, cached_dynamic_ranges;
-  // Legacy ROW/COLUMN arrays retain their declared footprint and original metadata.
-  std::set<CellAddress> fixed_axis_arrays;
+  // Legacy array formulas retain their declared footprint and original metadata.
+  std::set<CellAddress> fixed_formula_arrays;
   std::map<std::pair<int, int>, CellRange> vertical_lookup_ranges;
   std::vector<CellRange> merges;
   // Each row interval is stored in disjoint nodes of a binary row tree.
@@ -1664,6 +2028,7 @@ struct WorksheetStyles {
   void IndexMerges();
   const CellRange* MergeAt(CellAddress address) const;
   CellAddress Anchor(CellAddress address) const;
+  CellAddress SelectionAnchor(CellAddress address) const;
   bool Hidden(CellAddress address) const;
   size_t At(CellAddress address) const;
 };
@@ -1688,7 +2053,7 @@ class OfficeDocument {
   // Open and Write run on the blocking sequence. Editing runs on the UI thread.
   using PreviewCallback = base::OnceCallback<void(std::unique_ptr<OfficeDocument>)>;
   static std::unique_ptr<OfficeDocument> Open(const base::FilePath& source, int viewport_height = 0,
-                                              PreviewCallback preview = {});
+                                              PreviewCallback preview = {}, bool* depth_exceeded = nullptr);
   static std::unique_ptr<OfficeDocument> Preview(std::shared_ptr<const PackageData> snapshot,
                                                  OpeningViewport viewport);
   std::optional<OpeningViewport> opening_viewport;
@@ -1696,7 +2061,10 @@ class OfficeDocument {
                           base::FilePath destination,
                           std::string expected_digest, DocumentEdits changes, WordFieldValues fields);
   void Edit(Cursor before, gfx::Range after, std::u16string_view text, const CharacterFormat* typing = nullptr);
-  Cursor Split(Cursor cursor, std::u16string_view pasted = {}, const CharacterFormat* typing = nullptr);
+  Cursor Split(Cursor cursor, std::u16string_view pasted = {}, const CharacterFormat* typing = nullptr,
+               base::span<const DraftRole> roles = {});
+  std::optional<size_t> TitleParagraph(Cursor cursor) const;
+  Cursor InsertDraft(Cursor cursor, const WordDraft& draft, const CharacterFormat* typing);
   bool CanInsertTable(size_t block, int rows, int columns) const;
   std::vector<Block> TableCells(const Block& anchor, size_t block_count, int rows, int columns, uint64_t id) const;
   Cursor InsertTable(Cursor cursor, int rows, int columns);
@@ -1715,12 +2083,14 @@ class OfficeDocument {
   size_t BookmarkBlock(const Bookmark& bookmark) const;
   void NumberParagraphs();
   void RefreshCaptionFields();
+  bool update_fields_on_open = false, has_table_formulas = false, has_property_fields = false, word_fields_updated = false;
+  void UpdateWordFields(bool layout_results_changed, bool clocks_only = false);
   std::optional<std::u16string> StyleReference(const Run& run, size_t first, size_t end,
                                                size_t first_offset = 0, size_t last_offset = SIZE_MAX,
                                                bool header = false, const WordListNumber* source = nullptr) const;
   struct StyleSpan { size_t block, begin, end; };
   std::map<std::string, std::vector<StyleSpan>> referenced_paragraphs;
-  void NumberSlideParagraphs();
+  static void NumberSlideParagraphs(base::span<Block> paragraphs);
   void ApplyFormat(Cursor cursor, const CharacterFormat& format);
   // Ranges are sorted, non-overlapping UTF-16 offsets in the same block.
   void ApplyFormat(Cursor cursor, const CharacterFormat& format, base::span<const gfx::Range> ranges);
@@ -1729,10 +2099,15 @@ class OfficeDocument {
   bool CanSetPage(size_t section, const PageSetup& setup) const;
   void SetPage(size_t section, const PageSetup& setup);
   bool PageHistory(bool redo) const;
+  bool CommitSlideText(size_t section, const std::map<size_t, Block>& paragraphs);
   bool CommitScriptEdits(Cursor before, Cursor after, std::map<size_t, Block> paragraphs, ScriptWordEdits edits);
   std::unique_ptr<OfficeDocument> SheetScriptSnapshot() const;
   bool SetScriptCell(size_t sheet, CellAddress address, std::u16string text, CellInputType type, bool& changed);
-  void CommitScriptCells(ScriptCells cells);
+  bool SetScriptCellFormat(size_t sheet, CellAddress address, const CharacterFormat& font,
+                           std::optional<uint32_t> fill, bool& changed, const CellStyleEdit& layout = {});
+  bool CopyScriptCellStyle(size_t sheet, CellAddress at, size_t style, size_t base_style, bool& changed);
+  bool CommitScriptCells(ScriptCells cells, const std::map<size_t, CellStyle>& script_styles = {},
+                         const std::map<int, std::string>& formats = {});
   bool ScriptHistory(bool redo) const;
   void SetAlignment(Cursor cursor, std::string alignment);
   std::optional<Cursor> Undo();
@@ -1775,10 +2150,13 @@ class OfficeDocument {
   bool UpdateFilterBounds(size_t sheet, CellRange range, AutoFilterColumn& filter) const;
   void ClassifyFilterRows(size_t sheet, CellRange range, base::span<const int> hidden_rows,
                           const AutoFilterColumn& filter, std::optional<size_t> filter_index = {}, bool reapply = false);
+  bool VisitStoredSheetCells(size_t sheet, CellRange range, base::FunctionRef<bool(const Block&)> visit,
+                            size_t* formula_visits = nullptr) const;
   bool VisitSheetCells(size_t sheet, CellRange range, base::FunctionRef<bool(const Block&)> visit,
                        size_t* formula_visits = nullptr) const;
   std::optional<size_t> OpenBlankCell(size_t sheet, CellAddress address, bool for_selection = false);
   bool CanSelectCell(size_t sheet, CellAddress address) const;
+  bool CanSelectRange(size_t sheet, const CellRange& range) const;
   std::optional<CellAddress> NextProtectedCell(size_t sheet, CellAddress from, bool horizontal, bool backwards) const;
   bool CanEditCell(size_t sheet, size_t style) const;
   bool CanAddWorksheet() const { return format == "xlsx" && !opening_viewport && !workbook_structure_locked; }
@@ -1788,18 +2166,24 @@ class OfficeDocument {
   std::set<std::u16string> other_tab_names;
   bool CanResizeTrack(SheetTrack track) const;
   bool ResizeTrack(SheetTrack track, double size);
-  bool date1904 = false, unicode_length = false;
+  bool date1904 = false, unicode_length = false, r1c1_headings = false;
   bool CurrentFormulaCache(const Block& cell) const;
   std::optional<SheetCommand> EnteredFormula(const Block& cell) const;
   bool calculation_complete = true;
+  bool full_calculation_on_load = false;
+  bool force_full_calculation = false;
+  bool WorkbookRequestsCalculation() const {
+    return !calculation_complete || full_calculation_on_load || force_full_calculation;
+  }
   bool full_precision = true;
   double DisplayPrecision(size_t style, double value) const;
-  bool manual_calculation = false;
+  bool manual_calculation = false, automatic_except_tables = false;
   bool iterative_calculation = false;
   unsigned iteration_limit = 100;
   double iteration_delta = .001;
   bool calculate_on_save = true;
   std::vector<WordCheckbox> checkboxes;
+  std::map<size_t, std::vector<size_t>> mapped_forms;
   std::map<std::string, size_t> form_bookmarks;
   bool filling_forms = false, can_change_forms_protection = false;
   bool SetCheckbox(size_t id, WordCheckboxValue value, size_t common_prefix_limit = SIZE_MAX);
@@ -1810,20 +2194,32 @@ class OfficeDocument {
   std::vector<WordRevision> word_revisions;
   bool can_review_insertions = false, can_review_deletions = false, can_review_paragraph_formatting = false;
   bool can_review_run_formatting = false;
+  bool refresh_bound_controls = false;
+  bool save_completed_calculation = false;
   std::optional<bool> original_preview;
   static std::unique_ptr<OfficeDocument> ReviewPreview(std::shared_ptr<const PackageData> source,
                                                        DocumentEdits changes, bool original);
-  struct IndexEntry { std::vector<std::string> levels; Bookmark position; bool bold, italic; std::string cross_reference, range_bookmark; };
+  struct IndexEntry {
+    std::vector<std::string> levels;
+    Bookmark position;
+    bool bold, italic;
+    std::string cross_reference, range_bookmark;
+    std::optional<std::string> type;
+  };
   std::vector<IndexEntry> index_entries;
+  std::vector<Bookmark> contents_entry_positions;
   bool can_update_index = false;
   bool can_update_contents = false, updated_contents = false;
-  void RecalculateWorkbook(bool full = false);
+  void RecalculateWorksheet(size_t sheet);
+  void RebuildWorkbookCalculation();
+  void RecalculateWorkbook(bool full = false, bool explicit_recalculation = true);
   OfficeChart ResolveSheetChart(const OfficeChart& source) const;
   std::string_view CellFormatCode(size_t style) const;
   std::string DecimalFormatForCell(const Block& cell) const;
   static std::optional<std::string> AdjustDecimalPlaces(std::string_view code, bool increase);
+  std::optional<int> InternNumberFormat(std::string code);
   std::optional<int> ToolbarNumberFormat(const Block& cell, CellFormatCommand command);
-  static std::optional<std::u16string> FormatChartTick(double value, std::string_view code, bool date1904);
+  static std::optional<std::u16string> FormatNumberCode(double value, std::string_view code, bool date1904);
   Calculation CalculatedValue(const Block& cell) const;
   std::optional<SheetCommand::RangeArgument> EvaluateReference(size_t sheet, const SheetCommand& command) const;
   std::optional<CellAddress> LookupOrigin(size_t sheet, CellAddress address) const;
@@ -1839,10 +2235,13 @@ class OfficeDocument {
   std::map<int, std::string> number_formats;
   struct ReadingFont { std::string family; int pixels; std::optional<uint32_t> color; };
   std::vector<ReadingFont> reading_fonts;
+  SheetThemePalette sheet_palette{};
   std::vector<CellStyle> cell_styles;
   bool CanFormatSheetCell(size_t section) const;
   void SetCellNumberFormat(Cursor cursor, int format_id);
   void SetCellFormat(Cursor cursor, CellFormatCommand command, const CharacterFormat& font = {});
+  int sheet_tab_ratio = 600;
+  bool show_sheet_tabs = true, show_horizontal_scroll = true, show_vertical_scroll = true;
   bool can_save_workbook_view = false;
   std::optional<size_t> opening_tab_slot;
   std::optional<size_t> opening_sheet;
@@ -1862,6 +2261,9 @@ class OfficeDocument {
   using ExternalSheet = std::map<CellAddress, ExternalCell>;
   // Read-only cache IDs descend from SIZE_MAX - 1, outside the worksheet tab indices.
   std::map<size_t, std::shared_ptr<const ExternalSheet>> external_sheets;
+  std::map<std::u16string, size_t> external_sheet_names;
+  // Maps both sheet-local and workbook scopes to their external workbook.
+  std::map<size_t, size_t> external_book_scopes;
   std::optional<SheetCommand::RangeArgument> TableRange(std::string_view expression) const;
   enum class NameStatus { kMissing, kDefined, kBroken };
   std::optional<SheetCommand::RangeArgument> DefinedRange(size_t sheet, std::string_view name, NameStatus* status = nullptr, const std::string** expression = nullptr) const;
@@ -1882,7 +2284,7 @@ class OfficeDocument {
   std::map<size_t, std::vector<SlideGeometry>> slide_geometry;
   // Only locally editable preset shapes are registered. Empty means the original fill.
   std::map<int, std::optional<uint32_t>> shape_fills;
-  std::map<int, std::optional<int>> connector_bends;
+  std::map<int, SlideAdjustments> connector_bends;
   // Offsets from the source DrawingML transform for independently movable shapes.
   std::map<int, gfx::Vector2d> shape_offsets;
   std::map<int, int> shape_parent_group;
@@ -1894,8 +2296,11 @@ class OfficeDocument {
     gfx::Transform parent;
   };
   std::map<int, gfx::Size> fitted_slide_sizes;
-  using SiteResolver = std::function<std::optional<gfx::PointF>(unsigned, gfx::Size)>;
+  using SiteResolver = std::function<std::optional<gfx::PointF>(unsigned, gfx::Size, const SlideAdjustments&)>;
   std::map<int, SiteResolver> slide_sites;
+  using TextRectResolver = std::function<gfx::Insets(gfx::Size, const SlideAdjustments&)>;
+  std::map<int, TextRectResolver> slide_text_rects;
+  gfx::Insets SlideTextInsets(const Block& block, gfx::Size size) const;
   struct ResizeBasis { gfx::Vector2dF x, y; };
   std::map<int, ResizeBasis> slide_resize_bases;
   gfx::Vector2dF SlideResizeShift(const Block& block, gfx::Size fitted) const;
@@ -1904,9 +2309,10 @@ class OfficeDocument {
   gfx::Vector2d SlideOffset(int shape, const std::map<int, gfx::Vector2d>& offsets) const;
   bool MovesWith(int member, int owner) const;
   void SetShapeOffset(int shape, gfx::Vector2d offset);
-  void SetConnectorBend(int shape, int adjustment);
+  void SetConnectorBend(int shape, const SlideAdjustments& adjustment);
   void SetShapeFill(int shape, uint32_t rgb);
   struct SlideViewSettings {
+    std::optional<double> side_fraction, slide_height_fraction;
     double scale = 1;
     bool fit = false, snap_grid = true, snap_objects = false;
     std::optional<gfx::Point> origin;
@@ -1916,6 +2322,8 @@ class OfficeDocument {
   } slide_view;
   std::vector<gfx::Transform> slide_transforms;
   struct SlideEffect {
+    // (-1, n) targets a category, (n, -1) a series, (-2, -2) the chart background.
+    std::optional<std::pair<int, int>> chart_part;
     enum class Wipe { kNone, kLeft, kRight, kUp, kDown };
     Wipe wipe = Wipe::kNone;
     int wipe_ms = 0, fade_ms = 0, travel_ms = 0, start_ms = 0;
@@ -1931,6 +2339,9 @@ class OfficeDocument {
       bool hsl, counterclockwise;
     };
     std::optional<ColorAnimation> color;
+    using TextIteration = std::vector<std::pair<gfx::Range, int>>;
+    std::shared_ptr<const TextIteration> text_iteration;
+    int last_iteration_ms = 0;
     std::optional<gfx::Range> text_range;  // UTF-16 range within the target paragraph.
     struct Rotation {
       std::optional<double> from, to;
@@ -1945,10 +2356,25 @@ class OfficeDocument {
     std::optional<Scale> scale;
     std::optional<gfx::PointF> transform_center;
     double shape_angle = 0;
+    class PositionFormula {
+     public:
+      PositionFormula();
+      ~PositionFormula();
+      static std::shared_ptr<const PositionFormula> Parse(std::string_view text);
+      std::optional<double> Evaluate(double input, const gfx::RectF& bounds, const gfx::Size& page) const;
+     private:
+      enum class Op { kNumber, kInput, kX, kY, kWidth, kHeight, kNegate, kSin, kCos, kAbs, kSqrt, kMin, kMax, kFloor, kCeil, kDegrees, kRadians,
+                      kAdd, kSubtract, kMultiply, kDivide, kModulo, kPower };
+      struct Instruction { Op op; double number = 0; };
+      static constexpr size_t kLimit = 96;
+      std::vector<Instruction> instructions_;
+    };
     struct Position {
       int ms;
       double slide = 0, extent = 0;
       int relative = 0;  // Coefficient of the original shape center.
+      bool discrete = false;
+      std::shared_ptr<const PositionFormula> formula;
     };
     using Track = std::vector<Position>;
     struct Clock {
@@ -1957,9 +2383,14 @@ class OfficeDocument {
       std::optional<int> next_sibling_ms;
       bool reverse = false;
       double accel = 0, decel = 0;
+      std::vector<std::pair<double, double>> time_filter;
     };
     std::shared_ptr<const std::vector<Clock>> clocks;
-    int Duration() const { return clocks ? clocks->front().active : std::max({wipe_ms, fade_ms, travel_ms, color ? color->duration : 0, rotation ? rotation->duration : 0, scale ? scale->duration : 0}); }
+    int Duration() const {
+      const int duration = clocks ? clocks->front().active : std::max({wipe_ms, fade_ms, travel_ms,
+          color ? color->duration : 0, rotation ? rotation->duration : 0, scale ? scale->duration : 0});
+      return duration + std::min(last_iteration_ms, INT_MAX - duration);
+    }
     std::shared_ptr<const Track> x, y;
     bool motion_only = false;
   };
@@ -1984,36 +2415,48 @@ class OfficeDocument {
   };
   std::map<size_t, SlideBuild> slide_builds;
   struct SlideTransition {
-    enum Kind { kFade, kPush, kWipe, kSplit, kCut };
+    enum Kind { kFade, kPush, kWipe, kSplit, kCut, kCover, kPull, kWheel, kBlinds, kChecker, kDissolve };
+    bool bands_vertical = false;
     bool split_vertical = false, split_out = false;
+    unsigned spokes = 4;
     int duration_ms = 0;
     bool through_black = false;
     Kind kind = kFade;
     gfx::Vector2d direction{-1, 0};
   };
   std::set<size_t> slides_without_click_advance;
+  struct SlideSound {
+    std::string part;  // An empty part stops the previous transition sound.
+    bool loop = false;
+  };
+  std::map<size_t, SlideSound> slide_sounds;
   std::map<size_t, SlideTransition> slide_transitions;
   std::map<std::string, std::vector<size_t>> custom_shows;
   std::optional<std::vector<size_t>> slide_show_order;
-  bool show_animations = true, use_slide_timings = true, loop_slides = false;
+  bool show_animations = true, use_slide_timings = true, loop_slides = false, kiosk_show = false;
+  bool browse_show = false, browse_scrollbar = true;
+  unsigned kiosk_restart_ms = 0;
   std::map<size_t, uint32_t> slide_advance_ms;
-  std::map<size_t, std::u16string> speaker_notes;
+  std::map<size_t, std::shared_ptr<const std::vector<Block>>> speaker_notes;
   bool can_manage_slides = false;
   std::map<size_t, std::u16string> slide_names;
   std::set<size_t> hidden_slides;
   std::map<std::string, size_t> slide_by_part;
+  std::map<size_t, std::vector<std::u16string>> slide_field_values;
   struct CommentRange { std::optional<Bookmark> start, end; };
   std::map<std::string, CommentRange> comment_ranges;
   std::map<std::string, Bookmark> bookmarks, bookmark_ends;
-  std::optional<std::u16string> BookmarkText(const std::string& name) const;
+  std::optional<std::u16string> BookmarkText(const std::string& name, bool note_mark_only = false) const;
   std::string word_zoom_mode;
+  std::optional<uint32_t> word_background;
   bool hide_word_page_space = false;
   bool shade_word_forms = true;
   std::optional<int> word_zoom_percent;
   int paper_width = 816;
   int paper_height = 1056;
   std::map<std::string, ParagraphFormat> paragraph_styles;
-  std::map<std::string, std::string> paragraph_style_names;
+  std::map<std::string, std::string> paragraph_style_names, linked_character_styles;
+  std::vector<std::string> quick_styles, other_styles;
   std::map<std::pair<int, int>, ListLevel> list_levels;
   ParagraphFormat default_word_paragraph;
   bool even_headers = false;
@@ -2046,13 +2489,13 @@ class OfficeDocument {
     uint64_t revision = 0;
     size_t first_block = 0;
     std::map<size_t, std::pair<PageGeometry, PageGeometry>> pages;
-    std::map<SheetTrack, double> previous_auto_widths;
+    std::map<SheetTrack, double> previous_auto_sizes;
     std::optional<SheetTrack> resized_track;
     std::optional<size_t> previous_cell_style;
     std::optional<std::pair<int, gfx::Vector2d>> shape_offset;
     std::optional<std::pair<int, std::optional<uint32_t>>> shape_fill;
-    std::optional<std::pair<int, std::optional<int>>> connector_bend;
-    std::optional<std::pair<size_t, WordCheckboxValue>> checkbox;
+    std::optional<std::pair<int, SlideAdjustments>> connector_bend;
+    std::vector<std::pair<size_t, WordCheckboxValue>> form_changes;
     std::u16string added_worksheet;
     double previous_size = 0;
     bool previous_size_overridden = false;
@@ -2075,10 +2518,13 @@ class OfficeDocument {
   std::map<std::string, StorySetup> new_stories_;
   void SwapScript(Change& edit, bool forward);
   void SwapSheetCells(ScriptCells& cells);
+  void FitCellTrack(const Block& cell, Change& change);
   void GrowBestFitColumn(const Block& cell, Change& change);
   void SwapShapeOffset(Change& change);
-  void SwapAutoWidths(Change& change);
+  void SwapAutoSizes(Change& change);
   void SwapTrackSize(Change& change);
+  void ApplyFormulaNumberFormat(Block& cell, const SheetCommand& formula);
+  size_t InternCellStyle(size_t original, CellStyle style);
   std::map<CellStyleEdit, size_t> derived_cell_styles_;
   void AppendWorksheet(const std::u16string& name);
   size_t added_worksheets_ = 0;
@@ -2086,10 +2532,21 @@ class OfficeDocument {
     return script_revision_.value_or(position_ ? history_[position_ - 1].cell_value_revision : 0);
   }
   void Record(Change change);
+  void RecalculateAfterEdit(uint64_t previous_revision);
   void RefreshStoredFormulaCaches(ParagraphEdits& edits) const;
-  bool VisitStoredSheetCells(size_t sheet, CellRange range, base::FunctionRef<bool(const Block&)> visit,
-                            size_t* formula_visits = nullptr) const;
-  void RefreshLookupArrays(bool force = false) const;
+  struct TableCalculation {
+    std::unique_ptr<OfficeDocument> workbook;
+    std::vector<size_t> producers;
+    std::map<DocumentEdits::CellKey, Calculation> published;
+    std::map<DocumentEdits::CellKey, size_t> pending;
+  };
+  struct TableScenario {
+    const TableCalculation& tables;
+    std::map<DocumentEdits::CellKey, Calculation> inputs;
+    size_t& visits;
+  };
+  void RefreshLookupArrays(bool force = false, bool explicit_recalculation = false,
+                           const TableScenario* scenario = nullptr, std::optional<size_t> only_sheet = {}) const;
   struct ParsedCellFormula {
     std::u16string text;
     std::optional<SheetCommand> command;
@@ -2098,26 +2555,33 @@ class OfficeDocument {
   mutable base::LRUCache<std::pair<size_t, std::u16string>, FormulaSyntax> formula_syntax_{256};
   mutable base::LRUCache<DocumentEdits::CellKey, ParsedCellFormula> parsed_formulas_{8192};
   mutable std::optional<uint64_t> lookup_revision_;
+  mutable std::optional<std::set<DocumentEdits::CellKey>> lookup_candidates_;
   mutable std::map<DocumentEdits::CellKey, DocumentEdits::LookupArray> lookup_arrays_;
   mutable std::map<DocumentEdits::CellKey, CellAddress> lookup_owners_;
   mutable std::map<DocumentEdits::CellKey, std::string> lookup_expressions_;
   // Empty values hide retired cached cells until the next save.
   mutable std::map<DocumentEdits::CellKey, Calculation> lookup_cells_;
   void RecalculateOnOpen();
-  void CalculateWorkbook(bool opening, bool full = false);
+  void CalculateWorkbook(bool opening, bool full = false, std::optional<size_t> only_sheet = {});
   using FormulaCell = DocumentEdits::CellKey;
   struct DependencyIndex {
     std::map<FormulaCell, std::vector<FormulaCell>> direct;
     using RangeKey = std::pair<CellAddress, CellAddress>;
     std::map<size_t, std::map<RangeKey, std::vector<FormulaCell>>> ranges;
     std::set<FormulaCell> always;
+    struct ComputedRange {
+      FormulaCell user;
+      SheetCommand::Subexpression expression;
+      CellRange envelope;
+    };
+    std::map<size_t, std::vector<ComputedRange>> computed;
     bool volatile_on_open = false;
   };
   std::unique_ptr<DependencyIndex> dependencies_;
   mutable std::optional<uint64_t> dirty_revision_;
   mutable std::set<FormulaCell> dirty_formulas_;
   mutable bool all_formulas_dirty_ = false;
-  void IndexFormulaDependencies();
+  void IndexFormulaDependencies(bool include_edits = false);
   bool CollectDirtyFormulas(size_t first_change, std::set<FormulaCell>& dirty) const;
   bool FormulaNeedsCalculation(const Block& cell) const;
   std::optional<std::pair<size_t, uint64_t>> last_calculation_;
@@ -2128,18 +2592,24 @@ class OfficeDocument {
   std::map<std::pair<size_t, std::string>, HeldCalculation> held_calculations_;
   // At the opening revision a stored formula is identified by its source cell.
   std::map<size_t, Calculation> opened_formula_results_;
+  bool calculation_flags_changed_ = false;
+  std::optional<uint64_t> fully_calculated_revision_;
   uint64_t calculation_generation_ = 0, saved_calculation_generation_ = 0;
   const FormulaResult* HeldResult(const Block& cell, const SheetCommand& command) const;
   std::optional<SheetCommand> CellCommand(const Block& cell) const;
   Calculation OriginalResult(const Block& cell) const;
   std::optional<SheetCommand> ParseSheetFormula(std::u16string_view text, size_t sheet, CellAddress target) const;
+  double CalculationDateTime() const;
+  mutable std::optional<std::pair<uint64_t, double>> calculation_date_time_;
   struct FormulaResults {
     // Populated only while publishing spills. A reader can yield to an anchor
     // reached indirectly through another cell or a cross-sheet formula.
     std::map<FormulaCell, size_t> pending_spills;
+    const std::map<FormulaCell, size_t>* pending_tables = nullptr;
     std::map<size_t, CellRange> spill_input_bounds;
     std::optional<size_t> required_spill;
-    bool use_clean_caches = false;
+    std::optional<size_t> only_sheet;
+    bool use_clean_caches = false, simulating_table = false;
     unsigned iteration_depth = 0;
     std::map<std::pair<size_t, CellAddress>, Calculation> cells;
     struct LookupIndex {
@@ -2149,7 +2619,6 @@ class OfficeDocument {
     };
     std::map<std::tuple<size_t, CellAddress, CellAddress, bool>, LookupIndex> lookups;
     size_t lookup_entries = 0;
-    std::optional<double> today;
   };
   mutable std::map<std::tuple<size_t, size_t, int>, std::optional<FormulaSyntax>> conditional_syntax_;
   struct ConditionalExpression {
@@ -2169,6 +2638,8 @@ class OfficeDocument {
       FormulaResults& results, size_t& visits, bool force, const PendingCell* pending = nullptr,
       DocumentEdits::LookupArray* spill = nullptr,
       std::optional<SheetCommand::RangeArgument>* reference = nullptr, std::string* hyperlink = nullptr) const;
+  bool CalculateDataTable(size_t sheet, const WorksheetStyles::DataTable& table, FormulaResults& results,
+                          size_t& visits, DocumentEdits::LookupArray& output, TableCalculation& tables) const;
   bool CalculateCircularGroup(FormulaCell pivot, FormulaResults& results, size_t& visits,
                               bool force, const PendingCell* pending) const;
   std::vector<Change> history_;

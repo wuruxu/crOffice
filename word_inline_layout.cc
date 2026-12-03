@@ -1,4 +1,5 @@
 #include "crOffice/word_layout.h"
+#include "base/i18n/break_iterator.h"
 
 #include <algorithm>
 #include <cmath>
@@ -99,13 +100,14 @@ void AppendText(const Run& run, std::u16string_view text, const gfx::Font& fallb
   float extra_descent = 0;
   auto append = [&](size_t begin, size_t end, const std::string& family, bool complex, bool underline) {
     const size_t first = bytes.size();
-    if (!small_cap && !run.all_caps) {
+    if (!small_cap && !run.all_caps && !block.yen_for_backslash) {
       bytes += base::UTF16ToUTF8(text.substr(begin, end - begin));
     } else {
       for (int32_t pos = begin; pos < static_cast<int32_t>(end);) {
         UChar32 cp;
         U16_NEXT(text, pos, static_cast<int32_t>(end), cp);
-        const auto upper = u_toupper(cp);
+        const auto upper = block.yen_for_backslash && cp == '\\' ? 0xa5 :
+                           small_cap || run.all_caps ? u_toupper(cp) : cp;
         if (upper != cp) sources.emplace_back(bytes.size(), cp);
         char encoded[6];
         bytes.append(encoded, g_unichar_to_utf8(upper, encoded));
@@ -213,7 +215,11 @@ struct RubyBox {
   double base_x, guide_x, guide_y, scale;
 };
 
-using InlineShape = std::variant<FittedCluster, RubyBox>;
+struct CombinedBox {
+  std::shared_ptr<PangoLayout> top, bottom, left, right;
+  double top_x, bottom_x, right_x, top_y, bottom_y, bracket_y, scale;
+};
+using InlineShape = std::variant<FittedCluster, RubyBox, CombinedBox>;
 
 PangoAttribute* ShapeAttribute(const PangoRectangle& ink, const PangoRectangle& logical, InlineShape shape) {
   return pango_attr_shape_new_with_data(&ink, &logical, new InlineShape(std::move(shape)),
@@ -221,7 +227,7 @@ PangoAttribute* ShapeAttribute(const PangoRectangle& ink, const PangoRectangle& 
       [](gpointer data) { delete static_cast<InlineShape*>(data); });
 }
 
-PangoAttribute* RubyAttribute(const WordRuby& ruby, base::span<const Run> base_runs, const Block& block,
+PangoAttribute* InlineTextAttribute(const WordRuby* ruby, base::span<const Run> base_runs, const Block& block,
                               PangoLayout* paragraph, const gfx::Font& font, SkColor foreground, int available) {
   auto shape = [&](base::span<const Run> runs) {
     std::shared_ptr<PangoLayout> layout(pango_layout_new(pango_layout_get_context(paragraph)), g_object_unref);
@@ -238,12 +244,67 @@ PangoAttribute* RubyAttribute(const WordRuby& ruby, base::span<const Run> base_r
     pango_attr_list_unref(attrs);
     return layout;
   };
-  RubyBox box{shape(base_runs), shape(ruby.guides)};
+  if (!ruby) {
+    std::u16string text;
+    for (const auto& run : base_runs) text += run.text;
+    base::i18n::BreakIterator graphemes(text, base::i18n::BreakIterator::BREAK_CHARACTER);
+    std::vector<size_t> boundaries;
+    if (graphemes.Init()) while (graphemes.Advance()) boundaries.push_back(graphemes.pos());
+    const size_t split = boundaries.empty() ? text.size() : boundaries[(boundaries.size() - 1) / 2];
+    std::array<std::vector<Run>, 2> rows;
+    size_t offset = 0;
+    for (const auto& run : base_runs) {
+      const size_t n = offset >= split ? 0 : std::min(run.text.size(), split - offset);
+      auto add = [&](size_t row, std::u16string_view value) {
+        if (value.empty()) return;
+        auto& small = rows[row].emplace_back(run);
+        small.size = std::max(1, (run.size ? run.size : font.GetFontSize()) / 2);
+        small.complex_half_points /= 2;
+        small.text = value;
+      };
+      std::u16string_view content = run.text;
+      add(0, content.substr(0, n));
+      add(1, content.substr(n));
+      offset += content.size();
+    }
+    CombinedBox box;
+    box.top = shape(rows[0]);
+    box.bottom = shape(rows[1]);
+    const auto& kind = base_runs.front().combined->brackets;
+    std::u16string_view brackets = kind == "round" ? u"()" : kind == "square" ? u"[]" :
+        kind == "angle" ? u"〈〉" : kind == "curly" ? u"{}" : u"";
+    auto delimiter = [&](std::u16string_view symbol) {
+      Run glyph = base_runs.front();
+      glyph.text = symbol;
+      return shape(base::span_from_ref(glyph));
+    };
+    box.left = delimiter(brackets.substr(0, std::min<size_t>(1, brackets.size())));
+    box.right = delimiter(brackets.substr(brackets.empty() ? 0 : 1));
+    int tw, th, bw, bh, lw, lh, rw, rh;
+    pango_layout_get_pixel_size(box.top.get(), &tw, &th);
+    pango_layout_get_pixel_size(box.bottom.get(), &bw, &bh);
+    pango_layout_get_pixel_size(box.left.get(), &lw, &lh);
+    pango_layout_get_pixel_size(box.right.get(), &rw, &rh);
+    if (rows[1].empty()) bh = th;
+    const int body = std::max(tw, bw), width = std::max(1, body + lw + rw);
+    const int height = std::max({th + bh, lh, rh});
+    const int ascent = (height * 4 + 2) / 5;
+    box.top_x = lw + (body - tw) * .5;
+    box.bottom_x = lw + (body - bw) * .5;
+    box.right_x = lw + body;
+    box.top_y = (height - th - bh) * .5 - ascent;
+    box.bottom_y = box.top_y + th;
+    box.bracket_y = (height - std::max(lh, rh)) * .5 - ascent;
+    box.scale = std::min(1., double(available) / width);
+    PangoRectangle bounds{0, -ascent * PANGO_SCALE, std::min(width, available) * PANGO_SCALE, height * PANGO_SCALE};
+    return ShapeAttribute(bounds, bounds, std::move(box));
+  }
+  RubyBox box{shape(base_runs), shape(ruby->guides)};
   int bw, bh, gw, gh;
   pango_layout_get_pixel_size(box.base.get(), &bw, &bh);
   pango_layout_get_pixel_size(box.guide.get(), &gw, &gh);
   const int baseline = PANGO_PIXELS(pango_layout_get_baseline(box.base.get()));
-  if (ruby.alignment == "rightVertical") {
+  if (ruby->alignment == "rightVertical") {
     // Wrap at grapheme boundaries so combining marks stay with their base.
     pango_layout_set_single_paragraph_mode(box.guide.get(), false);
     auto* attributes = pango_attr_list_copy(pango_layout_get_attributes(box.guide.get()));
@@ -273,19 +334,19 @@ PangoAttribute* RubyAttribute(const WordRuby& ruby, base::span<const Run> base_r
     if (gaps < 1) return;
     auto* attrs = pango_attr_list_copy(pango_layout_get_attributes(layout));
     const int space = base::ClampRound(double(width - natural) * PANGO_SCALE /
-                                       (gaps + (ruby.alignment == "distributeSpace" ? 1 : 0)));
+                                       (gaps + (ruby->alignment == "distributeSpace" ? 1 : 0)));
     pango_attr_list_insert(attrs, pango_attr_letter_spacing_new(space));
     pango_layout_set_attributes(layout, attrs);
     pango_attr_list_unref(attrs);
     pango_layout_get_pixel_size(layout, &natural, nullptr);
   };
-  if (ruby.alignment == "distributeLetter" || ruby.alignment == "distributeSpace") {
+  if (ruby->alignment == "distributeLetter" || ruby->alignment == "distributeSpace") {
     distribute(box.guide.get(), gw);
     distribute(box.base.get(), bw);
   }
-  const int rise = ruby.raise < 0 ? gh : ruby.raise;
+  const int rise = ruby->raise < 0 ? gh : ruby->raise;
   box.base_x = (width - bw) * .5;
-  box.guide_x = ruby.alignment == "left" ? 0 : ruby.alignment == "right" ? width - gw : (width - gw) * .5;
+  box.guide_x = ruby->alignment == "left" ? 0 : ruby->alignment == "right" ? width - gw : (width - gw) * .5;
   box.guide_y = -baseline - rise;
   box.scale = std::min(1., double(available) / width);
   PangoRectangle extents{0, -(baseline + rise) * PANGO_SCALE, std::min(width, available) * PANGO_SCALE,
@@ -298,6 +359,22 @@ void DrawInlineShape(cairo_t* cr, PangoAttrShape* attr, gboolean path, gpointer)
   const auto& shape = *static_cast<const InlineShape*>(attr->data);
   double x, y;
   cairo_get_current_point(cr, &x, &y);
+  if (const auto* box = std::get_if<CombinedBox>(&shape)) {
+    cairo_save(cr);
+    cairo_translate(cr, x, y);
+    cairo_scale(cr, box->scale, 1);
+    auto draw = [&](PangoLayout* layout, double left, double top) {
+      cairo_move_to(cr, left, top);
+      if (path) pango_cairo_layout_path(cr, layout);
+      else pango_cairo_show_layout(cr, layout);
+    };
+    draw(box->top.get(), box->top_x, box->top_y);
+    draw(box->bottom.get(), box->bottom_x, box->bottom_y);
+    draw(box->left.get(), 0, box->bracket_y);
+    draw(box->right.get(), box->right_x, box->bracket_y);
+    cairo_restore(cr);
+    return;
+  }
   if (const auto* ruby = std::get_if<RubyBox>(&shape)) {
     cairo_save(cr);
     cairo_translate(cr, x, y);
@@ -578,8 +655,14 @@ MathBox MeasureMathCell(const WordMatrix& matrix, base::span<const WordMatrix::T
   MathBox box;
   const int base_axis = math.AxisHeight(font);
   const int text_above = std::clamp(font.GetBaseline() - base_axis, 0, h);
-  box.above = text_above;
-  box.below = h - box.above;
+  if (cell.empty() || !std::ranges::all_of(cell, [](const auto& term) { return term.kind == WordMatrix::Term::kPhantom; })) {
+    box.above = text_above;
+    box.below = h - box.above;
+  } else {
+    // A zero-height phantom lies on the text baseline, below the math axis.
+    box.above = -base_axis;
+    box.below = base_axis;
+  }
   for (const auto& term : cell) {
     int x = box.width;
     if (term.kind == WordMatrix::Term::kText) {
@@ -620,6 +703,11 @@ MathBox MeasureMathCell(const WordMatrix& matrix, base::span<const WordMatrix::T
         int up = 0, down = 0;
         for (const auto& entry : entries) {
           auto& measured = row.emplace_back(measure(entry, font));
+          if (term.kind == WordMatrix::Term::kMatrix && !term.hide_placeholders &&
+              std::ranges::all_of(entry, [](const auto& item) { return item.kind == WordMatrix::Term::kText && item.text.empty(); })) {
+            measured.width = gfx::GetStringWidth(u"□", font);
+            measured.labels.push_back({u"□", {0, -text_above, measured.width, h}, font});
+          }
           auto& width = widths[row.size() - 1];
           width = std::max(width, measured.width);
           up = std::max(up, measured.above);
@@ -684,6 +772,41 @@ MathBox MeasureMathCell(const WordMatrix& matrix, base::span<const WordMatrix::T
         }
       }
       box.width = column + surplus + glyph(term.close, column);
+      continue;
+    }
+    if (term.kind == WordMatrix::Term::kPhantom) {
+      auto body = measure(term.base, font);
+      if (!term.phantom_visible) {
+        body.labels.clear();
+        body.rules.clear();
+      }
+      if (term.zero_width) body.width = 0;
+      if (term.zero_ascent) body.above = -base_axis;
+      if (term.zero_descent) body.below = base_axis;
+      box.Place(std::move(body), x, 0);
+      continue;
+    }
+    if (term.kind == WordMatrix::Term::kBorderBox) {
+      auto body = measure(term.base, font);
+      const int inset = std::max(2, font.GetFontSize() / 8);
+      const int top = -body.above - inset, bottom = body.below + inset;
+      const int right = x + body.width + 2 * inset, mid = (top + bottom) / 2;
+      const int center = (x + right) / 2;
+      auto rule = [&](size_t i, gfx::Point a, gfx::Point b) {
+        if (term.border_rules[i]) box.rules.push_back({a, b, std::max(1, font.GetFontSize() / 16)});
+      };
+      rule(0, {x, top}, {x, bottom});
+      rule(1, {x, top}, {right, top});
+      rule(2, {right, top}, {right, bottom});
+      rule(3, {x, bottom}, {right, bottom});
+      rule(4, {x, mid}, {right, mid});
+      rule(5, {center, top}, {center, bottom});
+      rule(6, {x, bottom}, {right, top});
+      rule(7, {x, top}, {right, bottom});
+      box.Place(std::move(body), x + inset, 0);
+      box.width = right + 1;
+      box.above = std::max(box.above, 1 - top);
+      box.below = std::max(box.below, bottom + 1);
       continue;
     }
     if (term.kind == WordMatrix::Term::kOverUnderBar) {
@@ -972,7 +1095,10 @@ gfx::Size LayoutWordMatrix(const WordMatrix& matrix, gfx::Canvas* canvas, gfx::S
   const int pixels = matrix.font_size > 0 ? matrix.font_size : 16;
   const auto font = MathFont(matrix, matrix.family, pixels);
   const MathMetrics math(font);
-  const int available = layout_width ? layout_width : bounds.width();
+  const int extent = layout_width ? layout_width : bounds.width();
+  const int left_margin = extent >= matrix.left_margin + matrix.right_margin ? matrix.left_margin : 0;
+  const int right_margin = matrix.right_margin <= extent ? matrix.right_margin : std::min(96, std::max(0, extent - 1));
+  const int available = extent ? std::max(1, extent - left_margin - right_margin) : 0;
   auto cell = MeasureMathCell(matrix, matrix.expression, font, math, available);
   if (!matrix.display_lines.empty()) {
     struct Row { MathBox box; bool continuation; };
@@ -992,7 +1118,7 @@ gfx::Size LayoutWordMatrix(const WordMatrix& matrix, gfx::Canvas* canvas, gfx::S
         rows.push_back({std::move(row), i != 0});
       }
     }
-    const int width = std::max(left + right, wrapped ? available : 0);
+    const int width = std::max(left + right, wrapped || left_margin || right_margin ? available : 0);
     int top = -rows.front().box.above;
     for (auto& [row, continuation] : rows) {
       int x = 0;
@@ -1004,11 +1130,11 @@ gfx::Size LayoutWordMatrix(const WordMatrix& matrix, gfx::Canvas* canvas, gfx::S
       else if (matrix.justification == "centerGroup") x = (width - left - right) / 2 + left - row.alignment_point.value_or(0);
       const int axis = top + row.above;
       top = axis + row.below;
-      cell.Place(std::move(row), x, axis);
+      cell.Place(std::move(row), left_margin + x, axis);
       if (row_bottoms) row_bottoms->push_back(top);
     }
     if (row_bottoms) for (auto& bottom : *row_bottoms) bottom += cell.above;
-    cell.width = std::max(cell.width, width);
+    cell.width = std::max(cell.width, left_margin + width + right_margin);
   }
   const gfx::Size size(cell.width, cell.above + cell.below);
   if (baseline) *baseline = cell.above + math.AxisHeight(font);
@@ -1036,7 +1162,13 @@ gfx::Size LayoutWordMatrix(const WordMatrix& matrix, gfx::Canvas* canvas, gfx::S
     } else canvas->DrawStringRectWithFlags(label.text, face, label.rgb ? SK_ColorBLACK | *label.rgb : ink, rect, flags);
   }
   for (const auto& rule : cell.rules) {
-    if (rule.thickness) {
+    if (rule.thickness && rule.first.y() != rule.last.y()) {
+      cc::PaintFlags stroke;
+      stroke.setColor(ink);
+      stroke.setStrokeWidth(rule.thickness);
+      stroke.setAntiAlias(true);
+      canvas->DrawLine(gfx::PointF(rule.first + origin), gfx::PointF(rule.last + origin), stroke);
+    } else if (rule.thickness) {
       const auto start = rule.first + origin;
       canvas->FillRect({start.x(), start.y(), rule.last.x() - rule.first.x() + 1, rule.thickness}, ink);
     } else canvas->DrawLine(rule.first + origin, rule.last + origin, ink);
@@ -1092,6 +1224,9 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
     }
   }
   auto point = hyphens.begin();
+  struct TextBorder { int begin, end; std::shared_ptr<const ParagraphBorder> border; };
+  std::vector<TextBorder> borders;
+  std::vector<size_t> prohibited_bytes;
   std::vector<UnderlineSpan> underlines;
   std::map<size_t, int> image_widths;
   std::map<size_t, std::vector<int>> math_breaks;
@@ -1164,7 +1299,7 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
       resets[bytes.size()] = offset;
       continue;
     }
-    if (run.ruby) {
+    if (run.ruby || run.combined) {
       prior_character = -1;
       const size_t start = r;
       const size_t begin = bytes.size();
@@ -1175,7 +1310,8 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
         offset += block.runs[r].text.size();
         display_offset += block.runs[r].text.size();
         ++r;
-      } while (r < block.runs.size() && block.runs[r].ruby == run.ruby &&
+      } while (r < block.runs.size() && (run.ruby ? block.runs[r].ruby == run.ruby :
+               !run.combined->id.empty() && block.runs[r].combined == run.combined && !block.runs[r].ruby) &&
                (images_.size() == block.pictures.size() || block.pictures[images_.size()].before_run != r));
       const auto runs = base::span(block.runs).subspan(start, r - start);
       --r;
@@ -1183,7 +1319,7 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
       bytes += "\xEF\xBF\xBC";
       display_only_.emplace_back(begin, 3);
       if (!cells.empty()) cells[begin] = {};
-      Attribute(attrs, RubyAttribute(*run.ruby, runs, block, layout, font, foreground_, available), begin, bytes.size());
+      Attribute(attrs, InlineTextAttribute(run.ruby.get(), runs, block, layout, font, foreground_, available), begin, bytes.size());
       resets[bytes.size()] = offset;
       if (run.bookmark_link >= 0) links_.push_back({begin, bytes.size(), run.bookmark_link});
       continue;
@@ -1268,11 +1404,27 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
       consumed = split;
     }
     append_span(consumed, displayed.size(), following[r]);
+    if (run.word_kinsoku || run.strict_japanese_breaks) {
+      // Pango works in display bytes, which include inline objects, field results
+      // and bidi controls that do not have a corresponding editable offset.
+      base::i18n::UTF8CharIterator chars(std::string_view(bytes).substr(begin));
+      while (!chars.end()) {
+        const auto [before, after] = WordLineProhibitions(run, chars.get());
+        if (before) prohibited_bytes.push_back(begin + chars.array_pos());
+        chars.Advance();
+        if (after) prohibited_bytes.push_back(begin + chars.array_pos());
+      }
+    }
     if (!displayed.empty()) {
       int32_t tail = displayed.size();
       U16_PREV(displayed, 0, tail, prior_character);
     }
     display_offset += displayed.size();
+    if (run.character_border && bytes.size() > begin) {
+      if (!borders.empty() && borders.back().end == int(begin) && *borders.back().border == *run.character_border)
+        borders.back().end = bytes.size();
+      else borders.emplace_back(int(begin), int(bytes.size()), run.character_border);
+    }
     if (run.double_strike && bytes.size() > begin)
       double_strikes_.push_back({static_cast<int>(begin), static_cast<int>(bytes.size()),
           run.size ? run.size : font.GetFontSize(), run.rgb.value_or(block.ParagraphPaper() < 0x808080 ? 0xffffff : 0)});
@@ -1316,6 +1468,20 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
         cursor.Advance();
       }
       Attribute(attrs, pango_attr_allow_breaks_new(false), start_byte, cursor.array_pos());
+    }
+  }
+  if (!prohibited_bytes.empty()) {
+    base::i18n::UTF8CharIterator chars(bytes);
+    size_t previous = 0;
+    int32_t left = 0;
+    for (size_t stop : prohibited_bytes) {
+      while (!chars.end() && chars.array_pos() < stop) {
+        previous = chars.array_pos();
+        left = chars.get();
+        chars.Advance();
+      }
+      if (!stop || chars.end() || left == '\n' || left == '\r' || left == 0x2028 || left == 0x2029) continue;
+      Attribute(attrs, pango_attr_allow_breaks_new(false), previous, stop + U8_LENGTH(chars.get()));
     }
   }
   length_ = bytes.size();
@@ -1460,6 +1626,51 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
   }
   pango_attr_list_unref(attrs);
 
+  using Align = ParagraphFormat::TextAlignment;
+  std::map<int, std::pair<int, int>> run_shifts;  // UTF-8 start -> (end, rise in Pango units).
+  if (block.text_alignment == Align::kTop || block.text_alignment == Align::kCenter ||
+      block.text_alignment == Align::kBottom) {
+    auto* runs = pango_layout_get_iter(layout);
+    do {
+      auto* run = pango_layout_iter_get_run_readonly(runs);
+      if (!run) continue;
+      PangoRectangle box, line;
+      pango_layout_iter_get_run_extents(runs, nullptr, &box);
+      pango_layout_iter_get_line_extents(runs, nullptr, &line);
+      const int top = box.y - line.y;
+      const int bottom = top + box.height - line.height;
+      const int rise = block.text_alignment == Align::kTop ? top :
+                       block.text_alignment == Align::kBottom ? bottom : (top + bottom) / 2;
+      if (rise) run_shifts.emplace(run->item->offset, std::pair{run->item->offset + run->item->length, rise});
+    } while (pango_layout_iter_next_run(runs));
+    pango_layout_iter_free(runs);
+    if (!run_shifts.empty()) {
+      auto* current = pango_layout_get_attributes(layout);
+      auto* aligned = pango_attr_list_copy(current);
+      auto* styles = pango_attr_list_get_iterator(current);
+      for (const auto& [start, shift] : run_shifts) {
+        int begin, end;
+        pango_attr_iterator_range(styles, &begin, &end);
+        while (end <= start && pango_attr_iterator_next(styles))
+          pango_attr_iterator_range(styles, &begin, &end);
+        auto* existing = reinterpret_cast<PangoAttrInt*>(pango_attr_iterator_get(styles, PANGO_ATTR_RISE));
+        auto* attr = pango_attr_rise_new(shift.second + (existing ? existing->value : 0));
+        attr->start_index = start;
+        attr->end_index = shift.first;
+        pango_attr_list_change(aligned, attr);
+      }
+      pango_attr_iterator_destroy(styles);
+      pango_layout_set_attributes(layout, aligned);
+      pango_attr_list_unref(aligned);
+    }
+  }
+  auto shift_at = [&](int byte) {
+    auto it = run_shifts.upper_bound(byte);
+    if (it == run_shifts.begin()) return 0;
+    const auto& [end, rise] = std::prev(it)->second;
+    return byte < end ? PANGO_PIXELS(rise) : 0;
+  };
+
   // Pango splits letter spacing on both sides. Remove each punctuation mark's
   // actual left and right bearings without shifting its ink into the next cell.
   if (!ink_starts.empty()) {
@@ -1515,7 +1726,7 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
   do {
     auto* line = pango_layout_iter_get_line_readonly(iter);
     if (line->start_index == static_cast<int>(bytes.size()) &&
-        ((!page_breaks.empty() && page_breaks.back() == line->start_index) ||
+        ((!block.split_page_break_mark && !page_breaks.empty() && page_breaks.back() == line->start_index) ||
          (!column_breaks.empty() && column_breaks.back() == line->start_index))) break;
     while (pos < static_cast<size_t>(line->start_index)) {
       unsigned char c = bytes[pos++];
@@ -1527,7 +1738,7 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
     int h = std::max(1, PANGO_PIXELS_CEIL(rect.height));
     int ascent = PANGO_PIXELS(pango_layout_iter_get_baseline(iter) - rect.y);
     auto span = std::ranges::upper_bound(underlines, line->start_index, {}, &UnderlineSpan::end);
-    if (block.space_for_underline && !block.baseline_text_alignment) {
+    if (block.space_for_underline && block.text_alignment != ParagraphFormat::TextAlignment::kBaseline) {
       for (auto* node = line->runs; node && span != underlines.end() && span->begin < line->start_index + line->length; node = node->next) {
         auto* glyphs = static_cast<PangoGlyphItem*>(node->data);
         const int begin = glyphs->item->offset, end = begin + glyphs->item->length;
@@ -1537,7 +1748,7 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
           if (!it->extra_descent) continue;
           PangoRectangle logical;
           pango_glyph_string_extents(glyphs->glyphs, glyphs->item->analysis.font, nullptr, &logical);
-          h = std::max(h, ascent - it->rise + base::ClampCeil(
+          h = std::max(h, ascent - it->rise - shift_at(begin) + base::ClampCeil(
               (logical.y + logical.height) / double(PANGO_SCALE) + it->extra_descent));
         }
       }
@@ -1586,13 +1797,28 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
                            info.glyph, info.font, info.color});
     }
     int end = line->start_index + line->length;
+    for (auto it = std::ranges::upper_bound(borders, line->start_index, {}, &TextBorder::end);
+         it != borders.end() && it->begin < end; ++it) {
+      int* ranges;
+      int count;
+      pango_layout_line_get_x_ranges(line, std::max(line->start_index, it->begin), std::min(end, it->end), &ranges, &count);
+      auto edges = UNSAFE_BUFFERS(base::span(ranges, static_cast<size_t>(count) * 2));
+      gfx::Rect merged;
+      for (size_t j = 0; j < edges.size(); j += 2) {
+        int l = left_inset_ + PANGO_PIXELS(edges[j]), r = left_inset_ + PANGO_PIXELS(edges[j + 1]);
+        if (!merged.IsEmpty() && l > merged.right()) { character_borders_.emplace_back(merged, it->border); merged = {}; }
+        merged.Union(gfx::Rect(l, y, r-l, h));
+      }
+      if (!merged.IsEmpty()) character_borders_.emplace_back(merged, it->border);
+      g_free(ranges);
+    }
     const int decoration_end = underline_end(line);
     for (; span != underlines.end() && span->begin < decoration_end; ++span) {
       int* ranges;
       int count;
       pango_layout_line_get_x_ranges(line, std::max(line->start_index, span->begin), std::min(decoration_end, span->end), &ranges, &count);
       auto edges = UNSAFE_BUFFERS(base::span(ranges, static_cast<size_t>(count) * 2));
-      const int bottom_edge = baseline - span->rise + base::ClampRound(span->extra_descent) + std::max(2, span->pixels / 5);
+      const int bottom_edge = baseline - shift_at(std::max(line->start_index, span->begin)) - span->rise + base::ClampRound(span->extra_descent) + std::max(2, span->pixels / 5);
       for (size_t i = 0; i < edges.size(); i += 2) {
         const int left = PANGO_PIXELS(edges[i]), right = PANGO_PIXELS(edges[i + 1]);
         underlines_.push_back({{left_inset_ + left, bottom_edge - span->pixels, right - left, span->pixels},
@@ -1617,7 +1843,7 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
       pango_layout_line_index_to_x(line, images_[image], true, &trailing);
       const auto& object = block.pictures[image];
       auto& picture = metrics.picture_bounds[image++];
-      picture.Offset(x + PANGO_PIXELS(std::min(leading, trailing)), baseline - picture.height());
+      picture.Offset(x + PANGO_PIXELS(std::min(leading, trailing)), baseline - shift_at(images_[image - 1]) - picture.height());
       if (auto breaks = math_breaks.find(image - 1); breaks != math_breaks.end() && line->length == 3) {
         for (int row_bottom : breaks->second) {
           const int boundary = picture.y() + row_bottom;
@@ -1695,7 +1921,7 @@ std::u16string WordInlineLayout::SelectedText(gfx::Range range) const {
       result.append(source.substr(start - origin, cap->first - start));
       char encoded[6];
       result.append(encoded, g_unichar_to_utf8(cap->second, encoded));
-      start = cap->first + g_unichar_to_utf8(u_toupper(cap->second), nullptr);
+      start = cap->first + U8_LENGTH(cap->second == 0x5c ? 0xa5 : u_toupper(cap->second));
       ++cap;
     }
     result.append(source.substr(start - origin, end_byte - start));
@@ -1786,6 +2012,7 @@ void WordInlineLayout::Paint(gfx::Canvas* canvas, gfx::Rect clip, gfx::Range sel
     if (clip.Intersects(item.bounds))
       canvas->DrawStringRectWithFlags(std::u16string(1, item.glyph), item.font, item.color, item.bounds,
                                       gfx::Canvas::NO_ELLIPSIS | gfx::Canvas::TEXT_ALIGN_CENTER);
+  for (const auto& [box, border] : character_borders_) PaintCharacterBorder(*canvas, box, *border);
   for (const auto& line : underlines_)
     if (clip.Intersects(line.bounds)) DrawUnderlinePattern(*canvas, line.bounds, line.pattern, line.heavy, line.color);
   for (const auto& span : leaders_)

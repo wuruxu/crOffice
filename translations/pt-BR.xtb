@@ -143,20 +143,13 @@
   <translation id="450673576153912322">Iniciar apresentação de slides</translation>
   <translation id="5971815224632563749">Ajustar slide à janela</translation>
   <translation id="2967118557478065671">Iniciar apresentação a partir deste slide</translation>
-  <translation id="1592224721607328048">Editar com Qwen</translation>
   <translation id="2561655543545705486">Descreva a alteração no documento do Word</translation>
   <translation id="5565473047047945316">Usar cabeçalhos e rodapés diferentes nas páginas pares e ímpares? O restante do conteúdo das páginas pares manterá a aparência atual.</translation>
   <translation id="3491991594810624765">Substituir todo o cabeçalho ou rodapé, incluindo campos, imagens e layout?</translation>
-  <translation id="4480195005068614767">Indique o cálculo, o intervalo e a célula de destino</translation>
   <translation id="5870201705678340695">Interpretando…</translation>
-  <translation id="2322369713511691117">Não foi possível carregar o Qwen3.5. Indique um arquivo GGUF local de modelo de texto com --qwen-model.</translation>
-  <translation id="4018474976189833903">A inferência local falhou. Envie a instrução novamente.</translation>
   <translation id="3846101586283180593">Esta instrução não é compatível ou precisa de mais detalhes.</translation>
-  <translation id="327357872418464922">Primeiro selecione texto em um único parágrafo editável.</translation>
   <translation id="5586489359408111222">A instrução ou a alteração resultante é longa demais.</translation>
   <translation id="659069523078486392">O destino mudou. Envie a instrução novamente.</translation>
-  <translation id="81363816141765413">A planilha recusou a fórmula na célula de destino.</translation>
-  <translation id="6617961245392790249">Nenhum texto correspondente foi encontrado.</translation>
   <translation id="1354613023442732390">A alteração solicitada já está aplicada.</translation>
   <translation id="1564003829391041646">Alteração aplicada.</translation>
   <translation id="7531318402113501865">Rejeitar todas as exclusões no corpo do documento</translation>
@@ -175,7 +168,6 @@
   <translation id="1101488862728763867">Expandir a tabela em uma linha</translation>
   <translation id="898648024435045587">Não foi possível expandir a tabela.</translation>
   <translation id="2971217438178567590">Anotações do apresentador</translation>
-  <translation id="6779078552986138602">Unidade para valores inseridos sem unidade</translation>
   <translation id="1636139128726822552">Não foi possível aplicar a configuração da página. Verifique as dimensões e a proteção das seções.</translation>
   <translation id="5782486835894976422">Título do gráfico</translation>
   <translation id="3229390413124600770">Configurar página</translation>
@@ -264,4 +256,34 @@
   <translation id="1119406941790230980">Nome da planilha</translation>
   <translation id="4680387555182330157">Cor (#RRGGBB)</translation>
   <translation id="5895706504818519720">Não foi possível atualizar a planilha. Verifique o nome e a proteção da pasta de trabalho.</translation>
+  <translation id="6573936343716443609">Linhas: <ph name="ROWS"/> × Colunas: <ph name="COLUMNS"/></translation>
+  <translation id="1581421975490744305">Valores numéricos: <ph name="COUNT"/> · Soma: <ph name="SUM"/> · Média: <ph name="AVERAGE"/></translation>
+  <translation id="1157258125434034593">A seleção é muito grande para copiar. Selecione um intervalo menor.</translation>
+  <translation id="6512530991108346747">Cores do tema</translation>
+  <translation id="3418164696229938942">Cores padrão</translation>
+  <translation id="6624579881759680452">Mais cores…</translation>
+  <translation id="8968739844916954435">acima</translation>
+  <translation id="3098322243928999351">abaixo</translation>
+  <translation id="308433821944621289">na página <ph name="NUMBER"/></translation>
+  <translation id="710766724634119153">A profundidade de aninhamento XML deste documento excede o limite compatível.</translation>
+  <translation id="8833485958008731545">Erro! O indicador não pode fazer referência a si mesmo.</translation>
+  <translation id="7138678301420049075">Outros</translation>
+  <translation id="4476974263051914779">Editar com Codex</translation>
+  <translation id="903201991022343217">Iniciar uma nova conversa</translation>
+  <translation id="3236172101160256373">Abrir o rascunho em um novo documento?</translation>
+  <translation id="5601103149795250551">Instale o Codex CLI para editar com o Codex.</translation>
+  <translation id="6586886442372059143">Execute codex login e tente novamente.</translation>
+  <translation id="3016727134899792227">Não foi possível retomar a conversa. Selecione “Iniciar uma nova conversa” para continuar.</translation>
+  <translation id="1066767189643138539">O Codex não conseguiu concluir a solicitação. Tente novamente.</translation>
+  <translation id="9100258415637727893">Modo de exibição normal</translation>
+  <translation id="7016932324829830409">Modo de exibição de layout da página</translation>
+  <translation id="58005849138318422">Visualização de quebra de página</translation>
+  <translation id="1027612780683515954">Normal</translation>
+  <translation id="5854867655890282054">Título</translation>
+  <translation id="7560104693623247811">Subtítulo</translation>
+  <translation id="2702936602510059456">Título <ph name="LEVEL"/></translation>
+  <translation id="7905415539216104121">Descreva a alteração desejada na planilha</translation>
+  <translation id="6611059808100234788">Substituições na página <ph name="PAGE"/>: <ph name="COUNT"/></translation>
+  <translation id="4382884793384699134">Descreva a alteração desejada no slide</translation>
+  <translation id="5404761062712486367">Correspondências <ph name="MATCHED"/> · Substituições <ph name="REPLACED"/></translation>
 </translationbundle>

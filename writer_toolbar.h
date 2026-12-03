@@ -12,7 +12,7 @@ class WriterToolbar : public views::View {
  public:
   virtual void Update(const Block* block, gfx::Range selection,
                       const CharacterFormat* typing, bool editable, bool slide, bool style_editable) = 0;
-  virtual void SetStyles(const std::map<std::string, std::string>& names) = 0;
+  virtual void SetStyles(const std::map<std::string, std::string>& names, const std::vector<std::string>& gallery, const std::vector<std::string>& others) = 0;
   virtual void ToggleBold() = 0;
   virtual void ToggleItalic() = 0;
 };

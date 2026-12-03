@@ -143,20 +143,13 @@
   <translation id="450673576153912322">スライドショーを開始</translation>
   <translation id="5971815224632563749">スライドをウィンドウに合わせる</translation>
   <translation id="2967118557478065671">このスライドからスライドショーを開始</translation>
-  <translation id="1592224721607328048">Qwen で編集</translation>
   <translation id="2561655543545705486">Word 文書の編集内容を入力</translation>
   <translation id="5565473047047945316">奇数ページと偶数ページで別のヘッダーとフッターを使用しますか？ 偶数ページの他の内容の表示は維持されます。</translation>
   <translation id="3491991594810624765">フィールド、画像、レイアウトを含め、ヘッダーまたはフッター全体を置き換えますか？</translation>
-  <translation id="4480195005068614767">計算方法、範囲、出力先セルを指定</translation>
   <translation id="5870201705678340695">指示を解釈中…</translation>
-  <translation id="2322369713511691117">Qwen3.5 を読み込めません。--qwen-model でローカルのテキストモデルの GGUF ファイルを指定してください。</translation>
-  <translation id="4018474976189833903">ローカル AI の推論に失敗しました。指示を再送してください。</translation>
   <translation id="3846101586283180593">この指示は未対応か、詳細が不足しています。</translation>
-  <translation id="327357872418464922">まず編集可能な段落内のテキストを選択してください。</translation>
   <translation id="5586489359408111222">指示または編集結果が長すぎます。</translation>
   <translation id="659069523078486392">編集対象が変わりました。指示を再送してください。</translation>
-  <translation id="81363816141765413">指定したセルに数式を書き込めませんでした。</translation>
-  <translation id="6617961245392790249">一致するテキストが見つかりません。</translation>
   <translation id="1354613023442732390">すでに指定された状態です。</translation>
   <translation id="1564003829391041646">変更を適用しました。</translation>
   <translation id="7531318402113501865">本文のすべての削除を元に戻す</translation>
@@ -175,7 +168,6 @@
   <translation id="1101488862728763867">テーブルを 1 行拡張</translation>
   <translation id="898648024435045587">テーブルを拡張できませんでした。</translation>
   <translation id="2971217438178567590">発表者ノート</translation>
-  <translation id="6779078552986138602">単位を省略した値に使用する単位</translation>
   <translation id="1636139128726822552">ページ設定を適用できません。寸法とセクションの保護設定を確認してください。</translation>
   <translation id="5782486835894976422">グラフ タイトル</translation>
   <translation id="3229390413124600770">ページ設定</translation>
@@ -264,4 +256,34 @@
   <translation id="1119406941790230980">シート名</translation>
   <translation id="4680387555182330157">色（#RRGGBB）</translation>
   <translation id="5895706504818519720">シートを更新できません。シート名とブックの保護設定を確認してください。</translation>
+  <translation id="6573936343716443609">行数：<ph name="ROWS"/> × 列数：<ph name="COLUMNS"/></translation>
+  <translation id="1581421975490744305">数値の個数：<ph name="COUNT"/> · 合計：<ph name="SUM"/> · 平均：<ph name="AVERAGE"/></translation>
+  <translation id="1157258125434034593">選択範囲が大きすぎてコピーできません。範囲を小さくしてください。</translation>
+  <translation id="6512530991108346747">テーマの色</translation>
+  <translation id="3418164696229938942">標準の色</translation>
+  <translation id="6624579881759680452">その他の色…</translation>
+  <translation id="8968739844916954435">上</translation>
+  <translation id="3098322243928999351">下</translation>
+  <translation id="308433821944621289"><ph name="NUMBER"/> ページ</translation>
+  <translation id="710766724634119153">このドキュメントの XML の入れ子の深さが上限を超えています。</translation>
+  <translation id="8833485958008731545">エラー! ブックマークの自己参照が無効です。</translation>
+  <translation id="7138678301420049075">その他</translation>
+  <translation id="4476974263051914779">Codex で編集</translation>
+  <translation id="903201991022343217">新しい会話を開始</translation>
+  <translation id="3236172101160256373">下書きを新しい文書で開きますか？</translation>
+  <translation id="5601103149795250551">Codex で編集するには Codex CLI をインストールしてください。</translation>
+  <translation id="6586886442372059143">codex login を実行してから、もう一度お試しください。</translation>
+  <translation id="3016727134899792227">会話を再開できません。「新しい会話を開始」を選択してください。</translation>
+  <translation id="1066767189643138539">Codex はリクエストを完了できませんでした。もう一度お試しください。</translation>
+  <translation id="9100258415637727893">標準表示</translation>
+  <translation id="7016932324829830409">ページ レイアウト表示</translation>
+  <translation id="58005849138318422">改ページ プレビュー</translation>
+  <translation id="1027612780683515954">標準</translation>
+  <translation id="5854867655890282054">表題</translation>
+  <translation id="7560104693623247811">副題</translation>
+  <translation id="2702936602510059456">見出し <ph name="LEVEL"/></translation>
+  <translation id="7905415539216104121">表計算シートの編集内容を入力してください</translation>
+  <translation id="6611059808100234788"><ph name="PAGE"/> ページの置換件数：<ph name="COUNT"/> 件</translation>
+  <translation id="4382884793384699134">スライドの編集内容を入力してください</translation>
+  <translation id="5404761062712486367">一致 <ph name="MATCHED"/> 件 · 置換 <ph name="REPLACED"/> 件</translation>
 </translationbundle>

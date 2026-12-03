@@ -13,7 +13,7 @@
 
 namespace croffice::ooxml {
 
-enum class Ns { kOther, kWord, kSheet, kSheet2010, kExcel2006, kPresentation, kDrawing, kChart, kChart2010, kMath, kOfficeRel, kPackageRel, kTypes };
+enum class Ns { kOther, kWord, kSheet, kSheet2010, kExcel2006, kPresentation, kDrawing, kChart, kChart2010, kChart2012, kMath, kOfficeRel, kPackageRel, kTypes };
 Ns Namespace(std::string_view uri);
 
 struct Attribute {
@@ -72,7 +72,7 @@ struct XmlPart {
   bool ReadRows(const std::string& input, Node& data, bool retain,
                 WorksheetRowVisitor visit, size_t budget, std::optional<base::span<const size_t>> selected = std::nullopt);
   static std::unique_ptr<XmlPart> Parse(const std::string& input, size_t budget, bool stream_rows = false,
-                                        bool opening_sheet = false);
+                                        bool opening_sheet = false, bool* depth_exceeded = nullptr);
   std::string Serialize() const;
 };
 
