@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #include "crOffice/office_window.h"
+#include "crPlayer/media/cr_media_player.h"
+#include "media/base/media.h"
 #include "crOffice/office_settings.h"
 
 #include <clocale>
@@ -380,6 +382,7 @@ int CrOfficeMain() {
   base::PowerMonitor::GetInstance()->Initialize(
       std::make_unique<base::PowerMonitorDeviceSource>());
 
+  media::InitializeMediaLibrary();
   media::AudioManager::SetGlobalAppName("crOffice");
   media::FakeAudioLogFactory audio_log;
   auto audio_manager = media::AudioManager::Create(std::make_unique<media::AudioThreadImpl>(), &audio_log);
@@ -403,6 +406,7 @@ int CrOfficeMain() {
   // The last window quits from WindowClosing(). Drain deferred native widget
   // deletion while Views, input methods, Aura and Viz are still alive.
   base::RunLoop().RunUntilIdle();
+  crplayer::CrMediaPlayer::WaitForPendingShutdowns();
   if (audio_manager) CHECK(audio_manager->Shutdown());
   ui::LinuxUi::SetInstance(previous_linux_ui);
   ui::ShutdownInputMethod();

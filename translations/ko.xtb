@@ -286,4 +286,7 @@
   <translation id="6611059808100234788"><ph name="PAGE"/>페이지에서 바꾼 횟수: <ph name="COUNT"/></translation>
   <translation id="4382884793384699134">슬라이드 편집 내용을 입력하세요</translation>
   <translation id="5404761062712486367">일치 <ph name="MATCHED"/>개 · 바꿈 <ph name="REPLACED"/>개</translation>
+  <translation id="5481539921575269612">유효한 워크시트 이름을 입력하세요.</translation>
+  <translation id="5064534365079767140">같은 이름의 시트가 이미 있습니다.</translation>
+  <translation id="854609631827110050">표를 삽입하려면 먼저 편집 가능한 본문 단락에 커서를 놓으세요.</translation>
 </translationbundle>

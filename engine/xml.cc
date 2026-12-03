@@ -68,6 +68,8 @@ void Emit(const Node& node, std::string& out) {
 Ns Namespace(std::string_view uri) {
   if (uri == "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main") return Ns::kSheet2010;
   if (uri == "http://schemas.microsoft.com/office/excel/2006/main") return Ns::kExcel2006;
+  if (uri == "http://schemas.microsoft.com/office/spreadsheetml/2009/9/ac") return Ns::kSheetAc;
+  if (uri == "http://schemas.microsoft.com/office/drawing/2014/chartex") return Ns::kChartEx;
   if (uri == "http://schemas.microsoft.com/office/drawing/2012/chart") return Ns::kChart2012;
   if (uri == "http://schemas.microsoft.com/office/drawing/2007/8/2/chart") return Ns::kChart2010;
   constexpr std::string_view trans = "http://schemas.openxmlformats.org/";

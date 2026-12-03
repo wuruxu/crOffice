@@ -751,9 +751,30 @@ std::optional<OfficeDocument::SlideEffect::ColorAnimation> ReadColorAnimation(No
                                                animation->Attr("dir") == "ccw"};
 }
 
+Node* SlideVideoBehavior(Node* item, SlideVideoAction& action, base::TimeDelta& offset) {
+  if (item->Is(P, "video")) return item->First(P, "cMediaNode");
+  if (!item->Is(P, "cmd") || (!item->Attr("type").empty() && item->Attr("type") != "call")) return nullptr;
+  const auto command = base::ToLowerASCII(item->Attr("cmd"));
+  if (command.starts_with("playfrom(") && command.ends_with(')')) {
+    double seconds;
+    if (!base::StringToDouble(std::string_view(command).substr(9, command.size() - 10), &seconds) ||
+        !std::isfinite(seconds) || seconds < 0) return nullptr;
+    action = SlideVideoAction::kPlayFrom;
+    offset = base::Seconds(seconds);
+  } else if (command == "pause") action = SlideVideoAction::kPause;
+  else if (command == "resume") action = SlideVideoAction::kResume;
+  else if (command == "stop") action = SlideVideoAction::kStop;
+  else if (command == "togglepause") action = SlideVideoAction::kTogglePause;
+  else if (command != "play") return nullptr;
+  return item->First(P, "cBhvr");
+}
+
 void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, OfficeDocument::SlideBuild& build,
+                    std::vector<SlidePicture>& pictures,
                     base::span<const Block> blocks, size_t block_start) {
   if (!timing) return;
+  std::map<int, SlideVideoClip*> video_shapes;
+  for (auto& picture : pictures) if (!picture.video.part.empty()) video_shapes.emplace(picture.shape, &picture.video);
   struct TextSpan { int paragraph; size_t first, end, block; };
   std::map<int, std::vector<TextSpan>> text_spans;
   auto index_text = [&] {
@@ -781,6 +802,22 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
       }
     }
   }
+  // A media node can be dormant while commands in another sequence control it.
+  auto read_volume = [&](auto&& self, Node* item) -> void {
+    if (item->Is(P, "video")) {
+      auto* media = item->First(P, "cMediaNode");
+      auto* target = First(First(media, P, "tgtEl"), P, "spTgt");
+      auto found = targets.find(Attr(target, "spid"));
+      if (media && found != targets.end()) for (int shape : found->second) {
+        auto clip = video_shapes.find(shape);
+        if (clip != video_shapes.end())
+          clip->second->volume = Flag(media, "mute") ? 0.f : DrawingPercent(media->Attr("vol"), 1, 0, 1);
+      }
+      return;
+    }
+    for (const auto& child : item->children) self(self, child.get());
+  };
+  if (!video_shapes.empty()) read_volume(read_volume, timing);
   struct ParagraphBuild {
     bool background = false;
     bool has_ranges = false;
@@ -874,6 +911,18 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
       for (const auto& child : node->children) pending.push_back(child.get());
     }
   }
+  auto common_time = [](Node* item) {
+    if (auto* node = item->First(P, "cTn")) return node;
+    if (auto* behavior = item->First(P, "cBhvr")) return behavior->First(P, "cTn");
+    return First(item->First(P, "cMediaNode"), P, "cTn");
+  };
+  auto timed_delay = [](Node* condition) -> std::optional<int> {
+    if (!condition->Attr("evt").empty() || condition->First(P, "tn") || condition->First(P, "rtn")) return {};
+    const auto delay = condition->Attr("delay");
+    int ms = 0;
+    if (!delay.empty() && (!base::StringToInt(delay, &ms) || ms < 0)) return {};
+    return ms;
+  };
   for (auto [sequence_node, sequence_id] : sequences) {
     auto* owner_sequence = sequence_node->parent.get();
     if (owner_sequence && owner_sequence->Is(P, "seq")) {
@@ -914,19 +963,24 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
     if (!children) continue;
     int& steps = sequence_id ? build.interactive.at(sequence_id).steps : build.steps;
     for (const auto& group : children->children) {
-      auto* node = group->First(P, "cTn");
+      auto* node = common_time(group.get());
       if (!node) continue;
       bool automatic = false;
+      std::optional<int> relative_delay;
       int group_delay = 0;
       if (auto* start = node->First(P, "stCondLst")) {
-        for (auto* cond : start->All(P, "cond"))
+        for (auto* cond : start->All(P, "cond")) {
+          if (auto ms = timed_delay(cond)) relative_delay = std::min(relative_delay.value_or(*ms), *ms);
           if (cond->Attr("evt") == "onBegin" && Attr(First(cond, P, "tn"), "val") == sequence_node->Attr("id")) {
             int delay = Units(cond->Attr("delay"), 1, 0, 0, INT_MAX);
             group_delay = automatic ? std::min(group_delay, delay) : delay;
             automatic = true;
           }
+        }
       }
-      const int step = automatic ? (sequence_id ? 1 : 0) : steps + 1;
+      if (!automatic && relative_delay) group_delay = *relative_delay;
+      const int first_step = sequence_id ? 1 : 0;
+      const int step = automatic ? first_step : relative_delay ? std::max(first_step, steps) : steps + 1;
       // Resolve the local timeline within one click. Parallel siblings share a
       // start time, sequential siblings begin after the preceding node ends.
       std::map<Node*, int> starts;
@@ -939,8 +993,7 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
         const bool exclusive = common->parent && common->parent->Is(P, "excl");
         Node* previous_child = nullptr;
         if (children) for (const auto& item : children->children) {
-          auto* child = First(item.get(), P, "cTn");
-          if (!child) child = First(First(item.get(), P, "cBhvr"), P, "cTn");
+          auto* child = common_time(item.get());
           if (!child) continue;
           auto type = child->Attr("nodeType");
           int delay = 0;
@@ -1010,6 +1063,18 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
       std::map<std::tuple<int, int, int, int, int, bool, size_t>, OfficeDocument::SlideEffect> effects;
       size_t serial = 0;
       auto collect = [&](auto&& self, Node* item, bool visibility_effect, OfficeDocument::SlideEffect effect) -> void {
+        SlideVideoAction action = SlideVideoAction::kPlay;
+        base::TimeDelta offset;
+        if (auto* media = SlideVideoBehavior(item, action, offset)) {
+          auto* time = media->First(P, "cTn");
+          auto target = targets.find(Attr(First(media->First(P, "tgtEl"), P, "spTgt"), "spid"));
+          if (time && starts.contains(time) && target != targets.end()) for (int shape : target->second) {
+            if (!video_shapes.contains(shape)) continue;
+            build.video_cues.push_back({shape, sequence_id, step, starts.at(time), action, offset});
+            steps = std::max(step, steps);
+          }
+          return;
+        }
         if (item->Is(P, "anim") || item->Is(P, "animMotion")) {
           if (item->Is(P, "animMotion")) ReadMotionPath(item, page, effect);
           else ReadPositionAnimation(item, effect);
@@ -1092,6 +1157,10 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
             else if (filter == "wipe(right)") effect.wipe = Wipe::kRight;
             else if (filter == "wipe(up)") effect.wipe = Wipe::kUp;
             else if (filter == "wipe(down)") effect.wipe = Wipe::kDown;
+            else if (filter == "blinds(horizontal)") effect.wipe = Wipe::kBlindsHorizontal;
+            else if (filter == "blinds(vertical)") effect.wipe = Wipe::kBlindsVertical;
+            else if (filter == "checkerboard(across)") effect.wipe = Wipe::kCheckerAcross;
+            else if (filter == "checkerboard(down)") effect.wipe = Wipe::kCheckerDown;
             if (effect.wipe != Wipe::kNone) effect.wipe_ms = duration;
             if (auto it = starts.find(timing); it != starts.end()) effect.start_ms = it->second;
           }
@@ -1264,7 +1333,7 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
         }
         for (const auto& child : item->children) self(self, child.get(), visibility_effect, effect);
       };
-      collect(collect, node, false, {});
+      collect(collect, group.get(), false, {});
       for (const auto& [key, effect] : effects) {
         auto [shape, first, last, offset, start_ms, exit, behavior] = key;
         int click = base::ClampAdd(step, offset);
@@ -1273,6 +1342,38 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, gfx::Size page, O
       }
     }
   }
+  if (video_shapes.empty()) return;
+  std::set<int> sequenced;
+  for (const auto& cue : build.video_cues)
+    if (cue.action == SlideVideoAction::kPlay || cue.action == SlideVideoAction::kPlayFrom)
+      sequenced.insert(cue.shape);
+  auto standalone = [&](auto&& self, Node* item, int delay) -> void {
+    if (auto* common = common_time(item)) {
+      const auto kind = common->Attr("nodeType");
+      if (kind == "mainSeq" || kind == "interactiveSeq") return;
+      if (auto* list = common->First(P, "stCondLst")) {
+        std::optional<int> earliest;
+        for (auto* condition : list->All(P, "cond"))
+          if (auto ms = timed_delay(condition)) earliest = std::min(earliest.value_or(*ms), *ms);
+        if (!earliest) return;
+        delay = base::ClampAdd(delay, *earliest);
+      }
+      SlideVideoAction action = SlideVideoAction::kPlay;
+      base::TimeDelta offset;
+      if (auto* media = SlideVideoBehavior(item, action, offset)) {
+        auto* target = First(media->First(P, "tgtEl"), P, "spTgt");
+        auto it = targets.find(Attr(target, "spid"));
+        if (it != targets.end()) for (int shape : it->second)
+          if (video_shapes.contains(shape) && (!item->Is(P, "video") || !sequenced.contains(shape)))
+            build.video_cues.push_back({shape, 0, 0, delay, action, offset});
+        return;
+      }
+      item = common->First(P, "childTnLst");
+      if (!item) return;
+    }
+    for (const auto& child : item->children) self(self, child.get(), delay);
+  };
+  if (auto* list = timing->First(P, "tnLst")) standalone(standalone, list, 0);
 }
 
 void ApplyTextDirection(Node* properties, Block& block) {
@@ -1367,11 +1468,13 @@ void SlideParagraphStyle(const SlideLayout& layout, const SlideContent& content,
     auto* properties = First(body, A, "bodyPr");
     if (auto* warp = First(properties, A, "prstTxWarp")) {
       const auto preset = warp->Attr("prst");
-      const bool arch = preset == "textArchUp";
+      using Shape = Block::TextWarp::Shape;
+      const bool arch = preset == "textArchUp" || preset == "textArchDown" || preset == "textCircle";
       block.slide_warp.reset();
-      if (arch || preset == "textWave1") {
-        Block::TextWarp value{arch ? Block::TextWarp::Shape::kArchUp : Block::TextWarp::Shape::kWave1,
-                              arch ? 10800000 : 12500, 0};
+      if (arch || preset == "textWave1" || preset == "textWave2") {
+        Shape kind = preset == "textCircle" ? Shape::kCircle : preset == "textArchDown" ? Shape::kArchDown :
+                     preset == "textArchUp" ? Shape::kArchUp : preset == "textWave2" ? Shape::kWave2 : Shape::kWave1;
+        Block::TextWarp value{kind, arch ? (kind == Shape::kArchDown ? 0 : 10800000) : 12500, 0};
         if (auto* adjustments = warp->First(A, "avLst")) for (auto* guide : adjustments->All(A, "gd")) {
           const auto formula = guide->Attr("fmla");
           int n;
@@ -1506,6 +1609,26 @@ void Place(Model& model, SlideContent& content, Node* owner, const Placement& re
       content.rotation_origins.emplace(owner, std::pair(matrix.MapPoint(gfx::PointF(rect.size.width() / 2, rect.size.height() / 2)), angle / 60000.));
       matrix.Scale(rect.size.width() / block.bounds.width(), rect.size.height() / block.bounds.height());
       model.doc->slide_transforms.push_back(matrix);
+      if (!content.fixed_objects && !model.doc->sections.empty()) {
+        for (const auto& child : owner->children) {
+          auto* properties = First(child.get(), P, "cNvPr");
+          if (!properties) continue;
+          std::string type = "shape";
+          if (owner->Is(P, "grpSp")) type = "group";
+          else if (owner->Is(P, "pic")) type = "picture";
+          else if (owner->Is(P, "cxnSp")) type = "connector";
+          else if (owner->Is(P, "graphicFrame")) {
+            auto* data = First(First(owner, A, "graphic"), A, "graphicData");
+            type = "graphic";
+            if (First(data, A, "tbl")) type = "table";
+            else if (Attr(data, "uri").contains("chart")) type = "chart";
+          } else if (Flag(First(child.get(), P, "cNvSpPr"), "txBox")) type = "textBox";
+          model.doc->slide_shapes.emplace(entry->second, OfficeDocument::ShapeInfo{
+              model.doc->sections.size() - 1, properties->Attr("name"), std::move(type),
+              matrix.MapRect(gfx::RectF(block.bounds))});
+          break;
+        }
+      }
     }
     block.shape = entry->second;
     if (inserted && owner->Is(P, "sp") && rect.transform && !content.fixed_objects)
@@ -1628,7 +1751,6 @@ std::optional<uint32_t> LineColor(Node* line, const SlideColors& colors, std::op
   return fallback;
 }
 
-constexpr auto C = Ns::kChart;
 
 constexpr std::string_view kDiagramShape = "http://schemas.microsoft.com/office/drawing/2008/diagram";
 
@@ -2683,7 +2805,7 @@ bool ReadDiagramShapes(Model& model, Node* tree, const std::string& presentation
 bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLayout& inherited,
                 SlideContent& content, gfx::Transform parent, bool editable, GroupPaint group, Node* date_owner) {
   if (IsAlternate(*node)) {
-    if (auto* branch = SelectBranch(*node)) {
+    if (auto* branch = SelectBranch(*node, &*model.package, &content.links)) {
       for (const auto& child : branch->children)
         if (!Paragraphs(model, child.get(), path, inherited, content, parent, false, group)) return false;
     }
@@ -2730,6 +2852,13 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
   if (node->Is(P, "graphicFrame")) {
     auto* data = First(First(node, A, "graphic"), A, "graphicData");
     auto type = Attr(data, "uri");
+    if (!content.fixed_objects && data && !ChartReference(data)) {
+      if (auto placement = Bounds(node)) {
+        if (model.doc->slide_transforms.size() >= kMaxDocumentBlocks) return false;
+        Block frame;
+        Place(model, content, node, *placement, parent, frame);
+      }
+    }
     if (data && (type == "http://schemas.openxmlformats.org/drawingml/2006/diagram" ||
                  type == "http://purl.oclc.org/ooxml/drawingml/diagram")) {
       auto placement = Bounds(node);
@@ -2745,7 +2874,7 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
       }
       return true;
     }
-    if (auto* ref = First(data, C, "chart")) {
+    if (auto* ref = ChartReference(data)) {
       auto placement = Bounds(node);
       if (!placement || model.doc->slide_transforms.size() >= kMaxDocumentBlocks) return true;
       if (auto chart = ReadChart(model, content.links, ref, [&](Node* fill, size_t accent) {
@@ -3047,6 +3176,35 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
     pictures.push_back({std::move(image), box.shape, gif, std::move(mask), box.bounds.size(),
                         paint.picture_origin, paint.tile, ReadSoftEdge(effects)});
     auto& picture = pictures.back();
+    auto* nv = First(node->First(P, "nvPicPr"), P, "nvPr");
+    if (auto* extensions = First(nv, P, "extLst")) {
+      for (auto* entry : extensions->All(P, "ext")) {
+        for (const auto& media : entry->children) {
+          if (media->uri != "http://schemas.microsoft.com/office/powerpoint/2010/main" || media->Local() != "media") continue;
+          auto it = content.links.find(media->Attr("embed", Ns::kOfficeRel));
+          if (it != content.links.end() && !it->second.external &&
+              it->second.type == "http://schemas.microsoft.com/office/2007/relationships/media" &&
+              model.package->Type(it->second.target).starts_with("video/")) {
+            picture.video.part = it->second.target;
+            for (const auto& trim : media->children) {
+              if (trim->uri != media->uri || trim->Local() != "trim") continue;
+              auto stamp = [&](const char* attr) -> std::optional<base::TimeDelta> {
+                double ms;
+                if (!base::StringToDouble(trim->Attr(attr), &ms) || !std::isfinite(ms) || ms < 0) return {};
+                return base::Milliseconds(ms);
+              };
+              picture.video.start = stamp("st").value_or(base::TimeDelta());
+              picture.video.trim_end = stamp("end").value_or(base::TimeDelta());
+            }
+          }
+        }
+      }
+    }
+    if (picture.video.part.empty()) {
+      auto it = content.links.find(Attr(First(nv, A, "videoFile"), "link", Ns::kOfficeRel));
+      if (it != content.links.end() && it->second.Is("video") && model.package->Type(it->second.target).starts_with("video/"))
+        picture.video.part = it->second.target;
+    }
     picture.shadow = ReadShadow(effects, "outerShdw", content.colors, content.colors.Resolve(effect_ref, true));
     auto* line = First(shape_properties, A, "ln");
     auto* line_ref = First(style, A, "lnRef");
@@ -3422,8 +3580,14 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
     }
   if (date_paragraph && !Paragraphs(model, date_paragraph, path, inherited, content, parent, false, group, node))
     return false;
-  if (node->Is(P, "grpSp") && editable && !content.fixed_objects && !model.package->signed_package &&
-      !model.doc->opening_viewport && GroupAllowsMovement(node) && group_parent.IsInvertible() && std::cmp_less(first_member, model.doc->slide_transforms.size())) {
+  if ((node->Is(P, "sp") || node->Is(P, "cxnSp")) && !content.fixed_objects && !content.shapes.contains(node)) {
+    if (auto placement = ShapePlacement(node, inherited)) {
+      if (model.doc->slide_transforms.size() >= kMaxDocumentBlocks) return false;
+      Block frame;
+      Place(model, content, node, *placement, parent, frame);
+    }
+  }
+  if (node->Is(P, "grpSp") && !content.fixed_objects && std::cmp_less(first_member, model.doc->slide_transforms.size())) {
     if (model.doc->slide_transforms.size() >= kMaxDocumentBlocks) return false;
     auto* props = First(node, P, "grpSpPr");
     auto* xfrm = First(props, A, "xfrm");
@@ -3433,7 +3597,8 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
       placement.matrix.Translate(inner->x(), inner->y());
       Block frame;
       Place(model, content, node, placement, parent, frame);
-      if (frame.shape >= 0) {
+      if (frame.shape >= 0 && editable && !model.package->signed_package && !model.doc->opening_viewport &&
+          GroupAllowsMovement(node) && group_parent.IsInvertible()) {
         model.doc->group_first_shape.emplace(frame.shape, first_member);
         for (int id = first_member; id < frame.shape; ++id)
           model.doc->shape_parent_group.try_emplace(id, frame.shape);
@@ -3981,9 +4146,9 @@ bool Model::Slides(Node* root) {
     }
     if (auto* timing = part->First(P, "timing")) {
       OfficeDocument::SlideBuild build;
-      ReadSlideBuild(timing, content, {doc->paper_width, doc->paper_height}, build,
+      ReadSlideBuild(timing, content, {doc->paper_width, doc->paper_height}, build, doc->slide_pictures[section],
                      base::span(doc->blocks).subspan(block_start), block_start);
-      if (!build.animations.empty()) doc->slide_builds.emplace(section, std::move(build));
+      if (!build.animations.empty() || !build.video_cues.empty()) doc->slide_builds.emplace(section, std::move(build));
     }
   }
   if (root->First(P, "embeddedFontLst") && !saving) {

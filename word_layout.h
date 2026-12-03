@@ -36,6 +36,7 @@ struct WordPiece {
   bool beneath_text = false;
   bool ellipsis = false;
   std::optional<size_t> textbox_frame;
+  std::shared_ptr<const gfx::Transform> textbox_orientation;
   std::optional<gfx::Rect> cell_bounds;
   std::optional<gfx::Size> drop_cap_source;
   bool operator==(const WordPiece&) const = default;

@@ -6,6 +6,11 @@
 
 namespace croffice {
 
+base::ListValue ExcelSelectionTables(const OfficeDocument& model, size_t sheet, base::span<const CellRange> areas);
+
+std::optional<base::Value> ReadTableRules(const OfficeDocument& model, const SheetTable& table,
+                                          bool sort, std::string& error);
+std::optional<SheetOperand> ExcelKeyValue(const OfficeDocument& model, const Block& cell);
 bool HasExcelRowData(const Block& cell);
 
 std::optional<base::Value> RunExcelRangeOperation(OfficeDocument& model, const base::DictValue& request,

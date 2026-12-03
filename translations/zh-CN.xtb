@@ -286,4 +286,7 @@
   <translation id="6611059808100234788">第 <ph name="PAGE"/> 页已替换 <ph name="COUNT"/> 处</translation>
   <translation id="4382884793384699134">描述要对幻灯片进行的编辑</translation>
   <translation id="5404761062712486367">匹配 <ph name="MATCHED"/> 个单元格 · 已替换 <ph name="REPLACED"/> 个</translation>
+  <translation id="5481539921575269612">请输入有效的工作表名称。</translation>
+  <translation id="5064534365079767140">已存在同名工作表。</translation>
+  <translation id="854609631827110050">请先将光标放在可编辑的正文段落中，再插入表格。</translation>
 </translationbundle>

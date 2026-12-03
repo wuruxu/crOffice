@@ -199,6 +199,7 @@
       <message name="IDS_CROFFICE_KEEP_VALUE" desc="Spreadsheet cell validation">Keep value</message>
       <message name="IDS_CROFFICE_RUN_SCRIPT" desc="Document script file chooser title">Run script</message>
       <message name="IDS_CROFFICE_SCRIPT_ARGUMENT" desc="Word script diagnostic">Check the arguments passed to the script operation.</message>
+      <message name="IDS_CROFFICE_SCRIPT_TABLE_ANCHOR" desc="Word table insertion requires an editable body paragraph">Place the cursor in an editable body paragraph before inserting a table.</message>
       <message name="IDS_CROFFICE_SCRIPT_READ_ONLY" desc="Word script diagnostic">The script tried to edit protected content.</message>
       <message name="IDS_CROFFICE_SCRIPT_RANGE" desc="Word script diagnostic">The text range has changed. Get a new range and try again.</message>
       <message name="IDS_CROFFICE_SCRIPT_FAILED" desc="Word script error">The script could not be applied.</message>
@@ -268,6 +269,8 @@
       <message name="IDS_CROFFICE_AI_TOO_LONG" desc="Document editing">The instruction or resulting edit is too long.</message>
       <message name="IDS_CROFFICE_AI_STALE" desc="Document editing">The editing target changed. Send the instruction again.</message>
       <message name="IDS_CROFFICE_AI_UNCHANGED" desc="Document editing">The requested edit is already in place.</message>
+      <message name="IDS_CROFFICE_SHEET_INVALID_NAME" desc="Worksheet creation error">Choose a valid worksheet name.</message>
+      <message name="IDS_CROFFICE_SHEET_DUPLICATE_NAME" desc="Worksheet creation error">A sheet with that name already exists.</message>
       <message name="IDS_CROFFICE_SHEET_REPLACEMENTS" desc="Numbers of matching and modified Excel text cells">Matched <ph name="matched">$1<ex>5</ex></ph> · Replaced <ph name="replaced">$2<ex>4</ex></ph></message>
       <message name="IDS_CROFFICE_PAGE_REPLACEMENTS" desc="Status after a literal replacement on one captured Word page. Count may be zero.">Replacements on page <ph name="page">$1<ex>3</ex></ph>: <ph name="count">$2<ex>4</ex></ph></message>
       <message name="IDS_CROFFICE_AI_APPLIED" desc="Document editing">Edit applied.</message>

@@ -6,6 +6,7 @@
 #include <string>
 
 #include "base/functional/callback.h"
+#include "base/threading/sequence_bound.h"
 #include "base/values.h"
 #include "crOffice/ai_command_timing.h"
 
@@ -17,11 +18,20 @@ struct CodexReply {
   int error = 0;
 };
 
-// One cancellable turn. Only captured document context and the installed SDK are exposed by the
-// document tool. Tool calls never receive a pointer to a live editor.
-std::shared_ptr<std::atomic_bool> StartCodexTurn(
-    AiCommandTiming timing, std::string thread, std::string instruction, base::DictValue context,
-    base::OnceCallback<void(std::string)> thread_started, base::OnceCallback<void(CodexReply)> callback);
+// Owned by one editor tab. All transport state lives on its worker sequence.
+class CodexClient {
+ public:
+  CodexClient();
+  ~CodexClient();
+  void Reset();
+  std::shared_ptr<std::atomic_bool> StartTurn(
+      AiCommandTiming timing, std::string thread, std::string instruction, base::DictValue context,
+      base::OnceCallback<void(std::string)> thread_started, base::OnceCallback<void(CodexReply)> callback);
+
+ private:
+  class Server;
+  base::SequenceBound<Server> server_;
+};
 
 }  // namespace croffice
 

@@ -18,7 +18,18 @@ struct DocumentScriptResult {
   std::optional<size_t> page_replacements;
   std::map<size_t, Block> paragraphs;
   ScriptWordEdits word_edits;
+  std::map<size_t, std::string> paragraph_styles;
+  std::map<std::string, std::map<size_t, std::string>> story_styles;
+  std::optional<bool> refresh_toc;
+  std::map<std::string, bool> comment_resolutions;
+  std::map<int, uint32_t> shape_fills;
+  std::map<int, gfx::Vector2d> shape_offsets;
+  std::vector<WordChapterCut> chapter_moves;
   ScriptCells cells;
+  std::map<SheetTrack, double> track_sizes;
+  std::vector<DocumentEdits::TabAction> tab_actions;
+  std::unique_ptr<OfficeDocument> workbook;
+  std::vector<std::u16string> added_sheets;
   std::map<int, std::string> number_formats;
   std::u16string sheet_summary;
   std::map<size_t, CellStyle> cell_styles;
@@ -37,8 +48,14 @@ struct WordScriptPage {
   bool can_undo = false;
   bool can_redo = false;
   std::optional<CellRange> sheet_selection;
+  std::optional<int> selected_shape;
+  bool shape_fillable = false;
+  bool shape_alignable = false;
   std::optional<size_t> title;
   gfx::Range line = gfx::Range::InvalidRange();
+  std::vector<CellRange> sheet_selection_areas;
+  std::optional<size_t> table_anchor;
+  std::optional<DocumentEdits::WorkbookTabs> workbook_tabs;
 };
 
 std::u16string SheetDisplayText(const OfficeDocument& document, const Block& cell, const Calculation& calculated,

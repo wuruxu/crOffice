@@ -286,4 +286,7 @@
   <translation id="6611059808100234788">Substituições na página <ph name="PAGE"/>: <ph name="COUNT"/></translation>
   <translation id="4382884793384699134">Descreva a alteração desejada no slide</translation>
   <translation id="5404761062712486367">Correspondências <ph name="MATCHED"/> · Substituições <ph name="REPLACED"/></translation>
+  <translation id="5481539921575269612">Escolha um nome válido para a planilha.</translation>
+  <translation id="5064534365079767140">Já existe uma planilha com esse nome.</translation>
+  <translation id="854609631827110050">Posicione o cursor em um parágrafo editável do corpo do documento antes de inserir uma tabela.</translation>
 </translationbundle>

@@ -574,10 +574,11 @@ std::optional<std::u16string> WordPropertyField::FormatClock(base::Time instant)
   icu::Locale locale(language.empty() ? nullptr : language.c_str());
   const char* calendar_name = calendar == "h" ? (std::string_view(locale.getLanguage()) == "he" ? "hebrew" : "islamic-civil")
                               : calendar == "s" ? "indian" : "gregorian";
-  locale.setKeywordValue("calendar", calendar_name, status);
+  if (!calendar.empty() || (clock != Clock::kSaved && clock != Clock::kCreated))
+    locale.setKeywordValue("calendar", calendar_name, status);
   const auto pattern = WordDatePattern(picture, false);
   if (!picture.empty() && pattern.empty()) return {};
-  const bool date = clock == Clock::kDate;
+  const bool date = clock != Clock::kTime;
   auto formatter = std::unique_ptr<UDateFormat, decltype(&udat_close)>(udat_open(
       pattern.empty() ? (date ? UDAT_NONE : UDAT_SHORT) : UDAT_PATTERN,
       pattern.empty() ? (date ? UDAT_SHORT : UDAT_NONE) : UDAT_PATTERN,

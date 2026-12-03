@@ -286,4 +286,7 @@
   <translation id="6611059808100234788">عدد الاستبدالات في الصفحة <ph name="PAGE"/>: <ph name="COUNT"/></translation>
   <translation id="4382884793384699134">صِف التعديل المطلوب على الشريحة</translation>
   <translation id="5404761062712486367">الخلايا المطابقة <ph name="MATCHED"/> · الخلايا المستبدلة <ph name="REPLACED"/></translation>
+  <translation id="5481539921575269612">اختر اسمًا صالحًا لورقة العمل.</translation>
+  <translation id="5064534365079767140">توجد ورقة بهذا الاسم بالفعل.</translation>
+  <translation id="854609631827110050">ضع المؤشر في فقرة قابلة للتحرير في متن المستند قبل إدراج الجدول.</translation>
 </translationbundle>

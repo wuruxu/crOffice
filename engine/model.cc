@@ -35,7 +35,7 @@ std::string ThemeScript(const std::string& language) {
   return result == "Kore" ? "Hang" : result;
 }
 
-bool Understands(Node* choice, std::string_view prefix) {
+bool Understands(Node* choice, std::string_view prefix, Package* package, const Relationships* links) {
   const Node* element = choice;
   const std::string declaration = "xmlns:" + std::string(prefix);
   for (; element; element = element->parent) {
@@ -62,6 +62,14 @@ bool Understands(Node* choice, std::string_view prefix) {
         return SupportedSlideTransition(choice->First(P, "transition")) != nullptr;
       }
       Ns ns = Namespace(a.value);
+      if (ns == Ns::kChartEx || (a.value.starts_with("http://schemas.microsoft.com/office/drawing/2015/") && a.value.ends_with("/chartex"))) {
+        if (!package || !links) return false;
+        auto supported = [&](auto& self, Node* part) -> bool {
+          if (part->Is(Ns::kChartEx, "chart")) return HasExtendedChart(*package, *links, part);
+          return std::ranges::any_of(part->children, [&](const auto& child) { return self(self, child.get()); });
+        };
+        return supported(supported, choice);
+      }
       if (ns == Ns::kChart2010) {
         auto* style = choice->First(ns, "style");
         int id;
@@ -147,7 +155,7 @@ bool IsAlternate(const Node& node) {
   return node.uri == kMc && node.Local() == "AlternateContent";
 }
 
-Node* SelectBranch(Node& alternate) {
+Node* SelectBranch(Node& alternate, Package* package, const Relationships* links) {
   Node* fallback = nullptr;
   for (const auto& branch : alternate.children) {
     if (branch->uri != kMc) continue;
@@ -157,7 +165,7 @@ Node* SelectBranch(Node& alternate) {
     auto prefixes = base::SplitStringPiece(required, base::kWhitespaceASCII,
                                           base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
     if (!prefixes.empty() && std::ranges::all_of(prefixes, [&](auto prefix) {
-          return Understands(branch.get(), prefix);
+          return Understands(branch.get(), prefix, package, links);
         })) return branch.get();
   }
   return fallback;
@@ -531,18 +539,26 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
     return false;
   }
 
-  for (const auto& [position, value] : fields) {
+  WordFieldValues saved_dates;
+  if (!doc.last_word_save.is_null() && doc.has_property_fields && !doc.filling_forms)
+    saved_dates = OfficeDocument::SavedDateValues(doc.blocks, doc.last_word_save);
+  auto write_field = [&](const auto& position, const auto& value) {
     const auto [block, run] = position;
     if (doc.format != "docx" || doc.track_revisions || block >= doc.blocks.size() ||
         run >= doc.blocks[block].original.size()) return false;
     const auto& cached_run = doc.blocks[block].original[run];
-    if (cached_run.field_code.empty() || (!doc.reliable_page_fields && !cached_run.sequence_result && !cached_run.text_reference &&
+    if (cached_run.field_code.empty() || (!doc.reliable_page_fields && !cached_run.sequence_result && !cached_run.property_result && !cached_run.text_reference &&
         !cached_run.toc_page && cached_run.section_field != Run::SectionField::kNumber))
       return false;
     auto& binding = model.bindings[block];
     if (run >= binding.leaves.size() || !model.WriteWordField(binding.leaves[run], cached_run, value)) return false;
     model.modified.insert(binding.part);
-  }
+    return true;
+  };
+  for (const auto& [position, value] : fields)
+    if (!saved_dates.contains(position) && !write_field(position, value)) return false;
+  for (const auto& [position, value] : saved_dates)
+    if (doc.blocks[position.first].runs[position.second].text != value && !write_field(position, value)) return false;
 
   std::set<Node*> edited_diagram_paragraphs;
   for (const auto& [index, edit] : edits.blocks) {
@@ -633,7 +649,20 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
   for (const auto& [track, size] : edits.track_sizes)
     if (doc.format != "xlsx" || !model.WriteTrackSize(track, size, edits.automatic_track_sizes.contains(track))) return false;
   if (!edits.lookup_arrays.empty() && (doc.format != "xlsx" || !model.WriteLookupArrays(edits))) return false;
-  if (edits.extend_table && (doc.format != "xlsx" || !model.ExtendTable(edits.extend_table->first, edits.extend_table->second))) return false;
+  if (edits.extend_table) {
+    const auto [sheet, at] = *edits.extend_table;
+    if (doc.format != "xlsx") return false;
+    const auto table = std::ranges::find_if(doc.sheet_tables, [&](const auto& item) {
+      return item.second.sheet == sheet && item.second.range.Contains(at);
+    });
+    if (table == doc.sheet_tables.end()) return false;
+    const int rows = edits.append_table_rows.value_or(1);
+    if (rows < 1 || rows > 1048576 - table->second.range.last.row) return false;
+    for (int i = 0; i < rows; ++i) {
+      if (!model.ExtendTable(sheet, at, !edits.append_table_rows)) return false;
+      ++table->second.range.last.row;
+    }
+  }
   if (edits.filter && (doc.format != "xlsx" || !model.WriteValueFilter(*edits.filter))) return false;
   if (edits.refresh_pivots && (doc.format != "xlsx" || !model.RefreshPivotTables(root, edits))) return false;
   const bool filter_changed = edits.filter && (!edits.filter->reapply_sort || !model.modified.empty());

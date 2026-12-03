@@ -286,4 +286,7 @@
   <translation id="6611059808100234788">已在第 <ph name="PAGE"/> 頁取代 <ph name="COUNT"/> 處</translation>
   <translation id="4382884793384699134">描述要如何編輯投影片</translation>
   <translation id="5404761062712486367">符合 <ph name="MATCHED"/> 個儲存格 · 已取代 <ph name="REPLACED"/> 個</translation>
+  <translation id="5481539921575269612">請輸入有效的工作表名稱。</translation>
+  <translation id="5064534365079767140">已有同名工作表。</translation>
+  <translation id="854609631827110050">請先將游標放在可編輯的正文段落，再插入表格。</translation>
 </translationbundle>

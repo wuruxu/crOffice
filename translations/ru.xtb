@@ -286,4 +286,7 @@
   <translation id="6611059808100234788">Замен на странице <ph name="PAGE"/>: <ph name="COUNT"/></translation>
   <translation id="4382884793384699134">Опишите изменение слайда</translation>
   <translation id="5404761062712486367">Совпадений <ph name="MATCHED"/> · Замен <ph name="REPLACED"/></translation>
+  <translation id="5481539921575269612">Выберите допустимое имя листа.</translation>
+  <translation id="5064534365079767140">Лист с таким именем уже существует.</translation>
+  <translation id="854609631827110050">Перед вставкой таблицы поместите курсор в редактируемый абзац основного текста.</translation>
 </translationbundle>

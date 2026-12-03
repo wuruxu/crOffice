@@ -286,4 +286,7 @@
   <translation id="6611059808100234788">Remplacements sur la page <ph name="PAGE"/> : <ph name="COUNT"/></translation>
   <translation id="4382884793384699134">Décrivez la modification à apporter à la diapositive</translation>
   <translation id="5404761062712486367">Correspondances <ph name="MATCHED"/> · Remplacements <ph name="REPLACED"/></translation>
+  <translation id="5481539921575269612">Choisissez un nom de feuille valide.</translation>
+  <translation id="5064534365079767140">Une feuille porte déjà ce nom.</translation>
+  <translation id="854609631827110050">Placez le curseur dans un paragraphe modifiable du corps du document avant d’insérer un tableau.</translation>
 </translationbundle>

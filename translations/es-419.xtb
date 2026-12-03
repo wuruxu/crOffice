@@ -286,4 +286,7 @@
   <translation id="6611059808100234788">Reemplazos en la página <ph name="PAGE"/>: <ph name="COUNT"/></translation>
   <translation id="4382884793384699134">Describe el cambio que quieres hacer en la diapositiva</translation>
   <translation id="5404761062712486367">Coincidencias <ph name="MATCHED"/> · Reemplazos <ph name="REPLACED"/></translation>
+  <translation id="5481539921575269612">Elige un nombre de hoja válido.</translation>
+  <translation id="5064534365079767140">Ya existe una hoja con ese nombre.</translation>
+  <translation id="854609631827110050">Coloca el cursor en un párrafo editable del cuerpo del documento antes de insertar una tabla.</translation>
 </translationbundle>

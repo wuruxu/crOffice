@@ -112,7 +112,7 @@ class Model {
   void StampRevision(Node* change);
   bool WriteWordField(Node* leaf, const Run& run, const std::u16string& value);
   bool Workbook(Node* root);
-  bool AppendWorksheets(Node* root, size_t count);
+  bool AppendWorksheets(Node* root, const std::vector<std::u16string>& names);
   bool saving = false;
   std::map<std::pair<size_t, CellAddress>, Binding> addressed_edits;
   bool discard_row_bindings = false;
@@ -145,10 +145,11 @@ class Model {
                    const std::vector<PivotTrack>& rows, const std::vector<PivotTrack>& columns);
   bool WritePivotValue(size_t sheet, CellAddress address, std::optional<double> value, const std::string& error);
   bool FinishWorkbook(bool completed);
+  std::map<std::string, std::unique_ptr<OfficeDocument>> embedded_chart_workbooks;
   struct ChartSource { std::string part; raw_ptr<Node> reference; SheetCommand::RangeArgument range; };
   std::map<Node*, ChartSource> chart_sources;
   bool WriteChartCaches(const DocumentEdits& edits, bool all_sources = false);
-  bool ExtendTable(size_t sheet, CellAddress selection);
+  bool ExtendTable(size_t sheet, CellAddress selection, bool select_row);
   bool WriteValueFilter(const SheetValueFilter& filter);
   bool ReapplySort(size_t sheet, const WorksheetStyles::Filter& filter);
   bool EnsureStylesPart(std::string& path);
@@ -198,7 +199,9 @@ std::string ThemeTypeface(Node* group, std::string_view slot, const std::string&
 std::string ExternalOfficeLink(const std::string& address, const std::string& anchor = {});
 bool IsAlternate(const Node& node);
 bool SupportsWordShapeChoice(Node& choice);
-Node* SelectBranch(Node& alternate);
+Node* SelectBranch(Node& alternate, Package* package = nullptr, const Relationships* links = nullptr);
+Node* ChartReference(Node* graphic_data);
+bool HasExtendedChart(Package& package, const Relationships& links, Node* reference);
 Node* First(Node* node, Ns ns, std::string_view local);
 std::optional<TextOverflow> ReadTextOverflow(Node* body);
 std::string Attr(Node* node, std::string_view key, Ns ns = Ns::kOther);

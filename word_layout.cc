@@ -2323,6 +2323,22 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
     const auto offset = b.shape_anchor.Offset(*section, piece == page.pieces.end() ? gfx::Rect() :
         b.shape_anchor.layout_in_cell ? piece->cell_bounds.value_or(piece->bounds) : piece->bounds, page.number.value,
         piece != page.pieces.end() && doc.blocks[anchor_block].row >= 0);
+    std::shared_ptr<const gfx::Transform> rotation;
+    if (b.shape_anchor.orientation) {
+      const auto& frame = b.shape_anchor.cell_drawing;
+      const auto scaled = b.shape_anchor.relative_size.Resolve(*section, page.number.value, frame.size());
+      const double sx = frame.width() ? double(scaled.width()) / frame.width() : 1.;
+      const double sy = frame.height() ? double(scaled.height()) / frame.height() : 1.;
+      gfx::Transform placement;
+      placement.Translate(offset.x() + frame.x() * (1 - sx), offset.y() + frame.y() * (1 - sy));
+      placement.Scale(sx, sy);
+      gfx::Transform inverse;
+      if (placement.GetInverse(&inverse)) rotation = std::make_shared<gfx::Transform>(placement * *b.shape_anchor.orientation * inverse);
+    }
+    auto box_piece = [&](size_t block, gfx::Rect area, int source_y, int full, size_t character) {
+      place(anchor_page, block, area, source_y, full, character);
+      page_at(anchor_page).pieces.back().textbox_orientation = rotation;
+    };
     if (b.linked_textbox) {
       if (!indexed_textboxes_) IndexTextBoxes(doc);
       auto slices = textbox_slices_.find(i);
@@ -2332,7 +2348,7 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
         const int spare = std::max(0, bounds.height() - used);
         int y = bounds.y() + offset.y() + (b.bottom_anchor ? spare : b.center_anchor ? spare / 2 : 0);
         for (const auto& slice : slices->second) {
-          place(anchor_page, slice.block, gfx::Rect(bounds.x() + offset.x(), y, bounds.width(), slice.height),
+          box_piece(slice.block, gfx::Rect(bounds.x() + offset.x(), y, bounds.width(), slice.height),
                 0, slice.height, slice.begin);
           auto& visible = page_at(anchor_page).pieces.back();
           visible.textbox_frame = i;
@@ -2375,7 +2391,7 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
         };
         auto first_hidden = std::partition_point(boundaries.begin(), boundaries.end(), fits);
         const size_t cut = first_hidden == boundaries.begin() ? 0 : *std::prev(first_hidden);
-        place(anchor_page, i, gfx::Rect(bounds.x() + offset.x(), y, bounds.width(), remaining), 0, remaining, 0);
+        box_piece(i, gfx::Rect(bounds.x() + offset.x(), y, bounds.width(), remaining), 0, remaining, 0);
         auto& visible = page_at(anchor_page).pieces.back();
         visible.text_end = cut;
         visible.ellipsis = true;
@@ -2383,7 +2399,7 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
         break;
       }
       const int shown = b.shape_overflow == TextOverflow::kOverflow ? h : std::min(h, remaining);
-      place(anchor_page, i, gfx::Rect(bounds.x() + offset.x(), y, bounds.width(), shown), 0, h, 0);
+      box_piece(i, gfx::Rect(bounds.x() + offset.x(), y, bounds.width(), shown), 0, h, 0);
       y = base::ClampAdd(y, h);
     }
   };

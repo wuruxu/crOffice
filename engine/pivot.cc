@@ -199,7 +199,13 @@ struct RowHierarchy {
   int inner_field = -1;
   bool default_subtotal = true;
   std::set<int> subtotal_parents;
-  std::string subtotal_type;
+  // Explicit subtotal rows use distinct child keys below kHeader. Keep a
+  // separate default summary for header rows and percentage denominators.
+  static constexpr std::array<std::string_view, 11> functions = {
+      "sum", "count", "average", "max", "min", "product", "countNums", "stdDev", "stdDevp", "var", "varp"};
+  static int CustomChild(size_t index) { return kHeader - 1 - static_cast<int>(index); }
+  static std::string_view Function(int child) { return functions[kHeader - 1 - child]; }
+  std::set<int> custom_children;
   std::set<int> hidden, collapsed;
   std::map<std::pair<int, int>, int> keys;
   std::vector<std::pair<int, int>> members;
@@ -335,10 +341,11 @@ bool ReadAxis(Node* table, std::string_view fields_name, std::string_view items_
     return true;
   }
   auto entries = declaration->All(S, "field");
-  if (fields_name == "rowFields" && entries.size() == 3 && measure_count == 1)
+  if (fields_name == "rowFields" && entries.size() == 3 &&
+      std::ranges::all_of(entries, [](Node* field) { return Index(field, "x") >= 0; }))
     return ReadThreeLevelRows(table->First(S, items_name), entries, fields, aggregation, axis);
   if (entries.empty() || entries.size() > 2) return false;
-  if (fields_name == "rowFields" && measure_count == 1 && entries.size() == 2 &&
+  if (fields_name == "rowFields" && entries.size() == 2 &&
       Index(entries[0], "x") >= 0 && Index(entries[1], "x") >= 0) {
     auto& hierarchy = axis.hierarchy.emplace();
     axis.field = Index(entries[0], "x");
@@ -363,6 +370,8 @@ bool ReadAxis(Node* table, std::string_view fields_name, std::string_view items_
     auto* order = table->First(S, items_name);
     if (!order || parents.empty() || children.empty()) return false;
     std::vector<int> path;
+    int previous_parent = -1;
+    std::set<std::pair<int, int>> seen_subtotals;
     for (auto* line : order->All(S, "i")) {
       const auto type = line->Attr("t");
       const int repeat = Index(line, "r", 0);
@@ -373,18 +382,24 @@ bool ReadAxis(Node* table, std::string_view fields_name, std::string_view items_
         axis.displayed.push_back(-1);
         continue;
       }
-      const bool subtotal = type == "default" || (!type.empty() && type == SubtotalItemType(aggregation));
+      const auto custom = std::ranges::find(RowHierarchy::functions, type, SubtotalItemType);
+      const bool subtotal = type == "default" || custom != RowHierarchy::functions.end();
       if ((!type.empty() && type != "data" && !subtotal) || path.empty() ||
           path.size() > 2 || size_t(path[0]) >= parents.size()) return false;
       int parent = Index(parents[path[0]], "x");
       int child = subtotal ? RowHierarchy::kSubtotal : RowHierarchy::kHeader;
       if (subtotal) {
-        if (!hierarchy.subtotal_parents.insert(parent).second ||
-            (!hierarchy.subtotal_type.empty() && hierarchy.subtotal_type != type)) return false;
-        hierarchy.subtotal_type = type;
+        if (parent < 0 && parents[path[0]]->Attr("t") == type) parent = previous_parent;
+        if (custom != RowHierarchy::functions.end()) {
+          child = RowHierarchy::CustomChild(custom - RowHierarchy::functions.begin());
+          hierarchy.custom_children.insert(child);
+        }
+        if (!seen_subtotals.emplace(parent, child).second) return false;
+        hierarchy.subtotal_parents.insert(parent);
       }
       if (parent < 0) return false;
-      if (!subtotal && path.size() == 2) {
+      previous_parent = parent;
+      if (!subtotal && path.size() == 2 && path[1] != 1048832) {
         if (size_t(path[1]) >= children.size() || (child = Index(children[path[1]], "x")) < 0) return false;
       }
       axis.displayed.push_back(hierarchy.Key(parent, child));
@@ -440,8 +455,8 @@ bool ReadAxis(Node* table, std::string_view fields_name, std::string_view items_
 bool UpdateRowHierarchy(Node* table, const std::vector<Node*>& fields, Axis& rows) {
   auto& hierarchy = *rows.hierarchy;
   struct GroupRows {
-    std::vector<int> children;
-    bool header = false, subtotal = false, subtotal_first = false;
+    std::vector<int> children, leading_subtotals, trailing_subtotals;
+    bool header = false;
   };
   std::map<int, GroupRows> groups;
   std::vector<int> parents;
@@ -458,18 +473,18 @@ bool UpdateRowHierarchy(Node* table, const std::vector<Node*>& fields, Axis& row
     auto [parent, child] = hierarchy.members[key];
     auto& group = group_for(parent);
     if (child == RowHierarchy::kHeader) group.header = true;
-    else if (child == RowHierarchy::kSubtotal) {
-      group.subtotal = true;
-      group.subtotal_first = group.children.empty();
+    else if (child < 0) {
+      (group.children.empty() ? group.leading_subtotals : group.trailing_subtotals).push_back(child);
     } else {
       group.children.push_back(key);
       old_members.insert(key);
     }
   }
-  for (int parent : parents) if (!groups[parent].children.empty()) {
-    const auto& source = groups[parent];
-    layout.emplace(GroupRows{{}, source.header, source.subtotal, source.subtotal_first});
-    break;
+  for (int parent : parents) {
+    const auto& source = groups.at(parent);
+    if (!layout || !source.children.empty())
+      layout.emplace(GroupRows{{}, source.leading_subtotals, source.trailing_subtotals, source.header});
+    if (!source.children.empty()) break;
   }
   auto show_all = [](Node* field) {
     return field->Attr("showAll") == "1" || field->Attr("showAll") == "true";
@@ -488,11 +503,11 @@ bool UpdateRowHierarchy(Node* table, const std::vector<Node*>& fields, Axis& row
     if (!observed_parents.contains(parent) && !show_all(fields[rows.field])) continue;
     const auto& group = groups.at(parent);
     if (group.header) next.push_back(hierarchy.Key(parent, RowHierarchy::kHeader));
-    if (group.subtotal && group.subtotal_first) next.push_back(hierarchy.Key(parent, RowHierarchy::kSubtotal));
+    for (int child : group.leading_subtotals) next.push_back(hierarchy.Key(parent, child));
     if (!hierarchy.collapsed.contains(parent)) for (int key : group.children)
       if (rows.observed.contains(key) || show_all(fields[hierarchy.inner_field])) next.push_back(key);
-    if (group.subtotal && !group.subtotal_first) next.push_back(hierarchy.Key(parent, RowHierarchy::kSubtotal));
-    if (group.subtotal) hierarchy.subtotal_parents.insert(parent);
+    for (int child : group.trailing_subtotals) next.push_back(hierarchy.Key(parent, child));
+    if (!group.leading_subtotals.empty() || !group.trailing_subtotals.empty()) hierarchy.subtotal_parents.insert(parent);
   }
   if (grand) next.push_back(-1);
   if (next == rows.displayed) return true;
@@ -517,7 +532,8 @@ bool UpdateRowHierarchy(Node* table, const std::vector<Node*>& fields, Axis& row
     auto [parent, child] = hierarchy.members[key];
     if (!outer.contains(parent)) return false;
     x->SetAttr("v", base::NumberToString(outer.at(parent)));
-    if (child == RowHierarchy::kSubtotal) item->SetAttr("t", hierarchy.subtotal_type);
+    if (child == RowHierarchy::kSubtotal) item->SetAttr("t", "default");
+    if (child < RowHierarchy::kHeader) item->SetAttr("t", std::string(SubtotalItemType(RowHierarchy::Function(child))));
     if (child >= 0) {
       if (!inner.contains(child)) return false;
       item->Add("x")->SetAttr("v", base::NumberToString(inner.at(child)));
@@ -916,8 +932,13 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   const auto row_aggregation = measures.front().aggregation.empty() ? "sum" : measures.front().aggregation;
   if (!ReadAxis(table, "rowFields", "rowItems", fields, measures.size(), row_aggregation, rows) ||
       !ReadAxis(table, "colFields", "colItems", fields, measures.size(), row_aggregation, cols) ||
-      (rows.three_levels && !measures.front().display.empty() && measures.front().display != "normal" &&
-       measures.front().display != "percentOfTotal" && measures.front().display != "percentOfParentRow") ||
+      (rows.three_levels && std::ranges::any_of(measures, [&](const Measure& m) {
+        if (!m.display.empty() && m.display != "normal" && m.display != "percentOfTotal" && m.display != "percentOfParentRow") return true;
+        const auto subtotal = SubtotalItemType(m.aggregation.empty() ? std::string_view("sum") : std::string_view(m.aggregation));
+        return std::ranges::any_of(rows.three_levels->subtotal_types, [&](const auto& type) {
+          return !type.empty() && type != "default" && type != subtotal;
+        });
+      })) ||
       (!rows.measures.empty() && !cols.measures.empty()) ||
       (measures.size() > 1 && rows.measures.empty() && cols.measures.empty())) return false;
   struct CaptionFilter {
@@ -1191,6 +1212,13 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
     }
     if (!std::isfinite(static_cast<double>(group.value))) group.error = "#NUM!";
   };
+  auto group_function = [&](int row_key, const Measure& measure) -> std::string_view {
+    if (rows.hierarchy && row_key >= 0) {
+      int child = rows.hierarchy->members[row_key].second;
+      if (child < RowHierarchy::kHeader) return RowHierarchy::Function(child);
+    }
+    return measure.aggregation;
+  };
   auto accumulate = [&](int row_key, int col_key, int child_key, const std::array<int, 3>& path,
                         const std::vector<SheetOperand>& values, const std::vector<std::string>& errors) {
     int subtotal_key = -1, outer_subtotal = -1;
@@ -1214,6 +1242,14 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
     if (cols.field >= 0) cols.observed.insert(col_key);
     std::set<Group> totals{{row_key, col_key}, {row_key, -1}, {subtotal_key, col_key},
                            {subtotal_key, -1}, {-1, col_key}, {-1, -1}};
+    if (rows.hierarchy) {
+      const int parent = rows.hierarchy->members[row_key].first;
+      for (int child : rows.hierarchy->custom_children) {
+        const int key = rows.hierarchy->Key(parent, child);
+        totals.emplace(key, col_key);
+        totals.emplace(key, -1);
+      }
+    }
     if (outer_subtotal >= 0) {
       totals.emplace(outer_subtotal, col_key);
       totals.emplace(outer_subtotal, -1);
@@ -1231,10 +1267,12 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
         for (const auto& key : totals) ++summaries[i][key].count;
         continue;
       }
-      const auto& aggregation = measures[i].aggregation;
-      if (errors[measure].empty() && !std::holds_alternative<double>(values[measure]) &&
-          aggregation != "count" && aggregation != "countNums" && aggregation != "average" && !variance(aggregation)) continue;
-      for (const auto& key : totals) add_value(summaries[i][key], aggregation, values[measure], errors[measure]);
+      for (const auto& key : totals) {
+        auto aggregation = group_function(key.first, measures[i]);
+        if (errors[measure].empty() && !std::holds_alternative<double>(values[measure]) &&
+            aggregation != "count" && aggregation != "countNums" && aggregation != "average" && !variance(aggregation)) continue;
+        add_value(summaries[i][key], aggregation, values[measure], errors[measure]);
+      }
     }
     return true;
   };
@@ -1643,7 +1681,7 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
         if (stack.size() != 1 || !std::holds_alternative<double>(stack.back())) return false;
         group.value = std::get<double>(stack.back());
         if (!std::isfinite(static_cast<double>(group.value))) group.error = "#NUM!";
-      } else finish_value(group, measure.aggregation);
+      } else finish_value(group, group_function(key.first, measure));
     }
     const bool running_percent = measure.display == "percentOfRunningTotal";
     const bool running = measure.display == "runTotal" || running_percent;
@@ -1703,7 +1741,7 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
               if (subtotal == axis.hierarchy->keys.end()) continue;
               member = subtotal->second;
             }
-            partition = inner ? parent : std::max(child, RowHierarchy::kSubtotal);
+            partition = inner ? parent : child == RowHierarchy::kHeader ? RowHierarchy::kSubtotal : child;
           }
           if (seen.insert(member).second) partitions[partition].push_back(member);
         }
@@ -2024,6 +2062,7 @@ bool Model::ReadPivotTables(const std::string& path, WorksheetStyles& styles) {
     auto area = CellRange::Parse(Attr(table->First(S, "location"), "ref"));
     if (!area) continue;
     auto& pivot = styles.pivots.emplace_back(WorksheetStyles::PivotTable{rel.target, *area});
+    pivot.name = DecodeSheetString(table->Attr("name"));
     ReadPageFilters(*this, table, pivot);
     ReadPivotResults(*this, table, pivot);
     if (table->Attr("fieldPrintTitles") == "1" || table->Attr("fieldPrintTitles") == "true") {

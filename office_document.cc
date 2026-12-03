@@ -17,6 +17,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "third_party/abseil-cpp/absl/cleanup/cleanup.h"
+#include "base/i18n/char_iterator.h"
 #include "third_party/icu/source/common/unicode/uchar.h"
 #include "third_party/icu/source/common/unicode/utf16.h"
 #include "third_party/icu/source/i18n/unicode/unum.h"
@@ -321,7 +322,7 @@ bool Run::UsesComplexStyle(int32_t character) const {
          (character >= 0x590 && character <= 0x8ff);
 }
 
-bool CharacterFormat::Apply(Run& run, std::u16string_view text) const {
+bool CharacterFormat::Apply(Run& run, std::u16string_view text, bool all_scripts) const {
   bool changed = false;
   if (underline && (run.underline != *underline || run.slide_underline != Run::LinePattern::kSolid)) {
     run.underline = *underline;
@@ -335,7 +336,7 @@ bool CharacterFormat::Apply(Run& run, std::u16string_view text) const {
   if (rgb && run.rgb != rgb) { run.rgb = rgb; changed = true; }
   if (bold || italic) {
     // DrawingML has one bold/italic attribute for all scripts in a run.
-    bool latin = run.drawing_text, complex = run.drawing_text;
+    bool latin = run.drawing_text || all_scripts, complex = latin;
     for (int32_t pos = 0; pos < static_cast<int32_t>(text.size()) && !(latin && complex);) {
       UChar32 cp;
       U16_NEXT(text, pos, static_cast<int32_t>(text.size()), cp);
@@ -777,6 +778,84 @@ std::optional<std::u16string> OfficeDocument::StyleReference(const Run& run, siz
   return value.substr(begin, end_offset == run.caption->cached_length ? value.npos : boundary(end_offset) - begin);
 }
 
+namespace {
+bool WordFieldWildcard(std::u16string_view value, std::u16string_view pattern) {
+  // Work in Unicode scalars so a question mark can consume a supplementary character.
+  auto scalars = [](std::u16string_view input) {
+    std::u32string folded;
+    for (base::i18n::UTF16CharIterator it(input); !it.end(); it.Advance())
+      folded.push_back(static_cast<char32_t>(u_foldCase(it.get(), U_FOLD_CASE_DEFAULT)));
+    return folded;
+  };
+  const auto text = scalars(value);
+  const auto mask = scalars(pattern);
+  size_t i = 0, j = 0, star = mask.npos, retry = 0;
+  while (i < text.size()) {
+    if (j < mask.size() && mask[j] == U'*') {
+      if (text.size() - i > 128) return false;
+      star = j++;
+      retry = i;
+    } else if (j < mask.size() && (mask[j] == U'?' || mask[j] == text[i])) {
+      ++i;
+      ++j;
+    } else if (star != mask.npos) {
+      j = star + 1;
+      i = ++retry;
+    } else return false;
+  }
+  return mask.find_first_not_of(U'*', j) == mask.npos;
+}
+}  // namespace
+
+std::u16string WordPropertyField::ResultSlice(const Run& run, const std::u16string& result_text) const {
+  auto boundary = [&](size_t offset) {
+    offset = std::min(offset, result_text.size());
+    if (offset && offset < result_text.size() && U16_IS_TRAIL(result_text[offset]) && U16_IS_LEAD(result_text[offset-1])) --offset;
+    return offset;
+  };
+  const size_t first = boundary(run.reference_offset);
+  const size_t next = run.reference_offset + run.text.size();
+  const bool last = next == cached_length &&
+      (!run.text.empty() || (!next && run.field_code != "continuation"));
+  return result_text.substr(first, last ? result_text.npos : boundary(next) - first);
+}
+
+WordFieldValues OfficeDocument::SavedDateValues(const std::vector<Block>& story, base::Time instant) {
+  WordFieldValues values;
+  if (instant.is_null()) return values;
+  std::map<const WordPropertyField*, std::optional<std::u16string>> formatted;
+  for (size_t i = 0; i < story.size(); ++i) {
+    const auto& runs = story[i].runs;
+    for (size_t j = 0; j < runs.size(); ++j) {
+      const auto& field = runs[j].property_result;
+      if (!field || field->clock != WordPropertyField::Clock::kSaved) continue;
+      auto [it, inserted] = formatted.try_emplace(field.get());
+      if (inserted) it->second = field->FormatClock(instant);
+      if (it->second) values.emplace(std::pair{i, j}, field->ResultSlice(runs[j], *it->second));
+    }
+  }
+  return values;
+}
+
+bool OfficeDocument::AcceptWordSaveTime(base::Time instant) {
+  if (instant.is_null()) return false;
+  last_word_save = instant;
+  if (!has_property_fields || filling_forms) return false;
+  bool changed = false;
+  auto apply = [&](std::vector<Block>& story) {
+    for (auto& [position, value] : SavedDateValues(story, instant)) {
+      auto& block = story[position.first];
+      auto& run = block.runs[position.second];
+      changed |= run.sequence_result.value_or(run.text) != value;
+      run.sequence_result = value;
+      if (run.origin < block.original.size()) block.original[run.origin].sequence_result = std::move(value);
+    }
+  };
+  apply(blocks);
+  for (auto& [part, story] : word_stories) apply(story);
+  return changed;
+}
+
 void OfficeDocument::UpdateWordFields(bool layout_results_changed, bool clocks_only) {
   const auto instant = base::Time::Now();
   std::map<const WordPropertyField*, std::optional<std::u16string>> results;
@@ -792,8 +871,8 @@ void OfficeDocument::UpdateWordFields(bool layout_results_changed, bool clocks_o
     auto a = field_locale->Parse(base::UTF16ToUTF8(*left)), b = field_locale->Parse(base::UTF16ToUTF8(*right));
     const auto& op = condition.comparison;
     int cmp = a && b ? (*a > *b) - (*a < *b) : base::i18n::FoldCase(*left).compare(base::i18n::FoldCase(*right));
-    // Preserve the saved value for Word's wildcard comparison syntax.
-    if (condition.right.quoted && (op == "=" || op == "<>") && right->find_first_of(u"*?") != right->npos) return {};
+    if ((op == "=" || op == "<>") && condition.right.quoted && right->find_first_of(u"*?") != right->npos)
+      cmp = WordFieldWildcard(*left, *right) ? 0 : 1;
     bool yes = op == "=" ? cmp == 0 : op == "<>" ? cmp != 0 : op == "<" ? cmp < 0 :
                op == "<=" ? cmp <= 0 : op == ">" ? cmp > 0 : cmp >= 0;
     return yes ? condition.yes : condition.no;
@@ -803,25 +882,21 @@ void OfficeDocument::UpdateWordFields(bool layout_results_changed, bool clocks_o
     for (auto& block : story) for (auto& run : block.runs) {
       if (!run.property_result) continue;
       const auto& field = *run.property_result;
+      if (filling_forms && !field.form_clock) continue;
       const auto* text = field.value.get();
       if (field.clock != WordPropertyField::Clock::kNone || field.condition) {
         if (clocks_only && field.condition) continue;
+        if (field.metadata_time.is_null() && (field.clock == WordPropertyField::Clock::kCreated ||
+            (field.clock == WordPropertyField::Clock::kSaved && last_word_save.is_null()))) continue;
         auto [it, inserted] = results.try_emplace(&field);
-        if (inserted) it->second = field.condition ? evaluate(*field.condition) : field.FormatClock(instant);
+        if (inserted) it->second = field.condition ? evaluate(*field.condition) : field.FormatClock(
+            field.clock == WordPropertyField::Clock::kSaved && !last_word_save.is_null() ? last_word_save :
+            field.metadata_time.is_null() ? instant : field.metadata_time);
         if (!it->second) continue;
         text = &*it->second;
       } else if (clocks_only) continue;
       const auto& value = *text;
-      auto boundary = [&](size_t offset) {
-        offset = std::min(offset, value.size());
-        if (offset && offset < value.size() && U16_IS_TRAIL(value[offset]) && U16_IS_LEAD(value[offset-1])) --offset;
-        return offset;
-      };
-      const size_t first = boundary(run.reference_offset);
-      const size_t next = run.reference_offset + run.text.size();
-      const bool last = next == run.property_result->cached_length &&
-          (!run.text.empty() || (!next && run.field_code != "continuation"));
-      auto updated = value.substr(first, last ? value.npos : boundary(next) - first);
+      auto updated = field.ResultSlice(run, value);
       result_changed |= run.sequence_result != updated;
       run.sequence_result = std::move(updated);
       if (run.origin < block.original.size()) block.original[run.origin].sequence_result = run.sequence_result;
@@ -848,8 +923,7 @@ void OfficeDocument::UpdateWordFields(bool layout_results_changed, bool clocks_o
       }
 }
 
-namespace {
-void RefreshWordTableAggregates(std::vector<Block>& blocks, const std::set<size_t>& tables) {
+void OfficeDocument::RefreshWordTableAggregates(const std::set<size_t>& tables) {
   const WordFieldLocale locale;
   struct Cell {
     std::vector<size_t> paragraphs;
@@ -903,7 +977,7 @@ void RefreshWordTableAggregates(std::vector<Block>& blocks, const std::set<size_
     cell.paragraphs.push_back(i);
     for (const auto& run : block.runs) {
       if (!run.table_aggregate) continue;
-      has_ranges |= !run.table_aggregate->ranges.empty();
+      has_ranges |= !run.table_aggregate->ranges.empty() || !run.table_aggregate->expression.empty();
       for (size_t d : run.table_aggregate->directions) {
         if (!cell.uses[d]) ++lines[d][{block.formula_table, d < 2 ? block.formula_row : block.column}].remaining;
         cell.uses[d] = true;
@@ -916,13 +990,21 @@ void RefreshWordTableAggregates(std::vector<Block>& blocks, const std::set<size_
     nodes[input].users.push_back(user);
   };
   std::map<const Run*, std::vector<size_t>> range_inputs;
+  std::map<const WordTableAggregate::Operand*, size_t> references;
+  std::map<std::string, std::string> bookmark_names;
+  OfficeDocument calculator;
+  calculator.format = "xlsx";
+  calculator.sections.emplace_back();
+  calculator.worksheet_styles.emplace_back();
+  calculator.reserved_cells.emplace_back();
   if (has_ranges) {
+    for (const auto& [name, start] : bookmarks) bookmark_names.emplace(base::ToUpperASCII(name), name);
     // Vertical merge continuations have grid addresses but share their anchor's value.
     std::map<size_t, const Cell*> anchors;
     std::map<Key, const Cell*> grid;
     for (const auto& [key, cell] : cells) {
       grid.emplace(key, &cell);
-      anchors.emplace(blocks[cell.paragraphs.front()].source_index, &cell);
+      for (auto i : cell.paragraphs) anchors.emplace(blocks[i].source_index, &cell);
     }
     for (const auto& block : blocks) {
       if (!block.merge_anchor || !tables.contains(block.formula_table)) continue;
@@ -934,6 +1016,28 @@ void RefreshWordTableAggregates(std::vector<Block>& blocks, const std::set<size_
       const auto table = std::get<0>(key);
       for (size_t i : cell.paragraphs) for (const auto& run : blocks[i].runs) {
         if (!run.table_aggregate) continue;
+        for (const auto& token : run.table_aggregate->expression) {
+          auto* operand = std::get_if<WordTableAggregate::Operand>(&token);
+          if (!operand) continue;
+          const Cell* input = nullptr;
+          if (operand->cell) {
+            const auto address = *operand->cell;
+            auto it = grid.upper_bound({table, address.row, address.column});
+            if (it != grid.begin()) {
+              --it;
+              const auto& [owner, row, col] = it->first;
+              if (owner == table && row == address.row &&
+                  address.column < col + blocks[it->second->paragraphs.front()].grid_span) input = it->second;
+            }
+          } else if (auto name = bookmark_names.find(operand->bookmark); name != bookmark_names.end()) {
+            size_t index = BookmarkBlock(bookmarks.at(name->second));
+            if (index < blocks.size()) {
+              auto it = anchors.find(blocks[index].source_index);
+              if (it != anchors.end()) input = it->second;
+            }
+          }
+          if (input) { references[operand] = input->node; depend(cell.node, input->node); }
+        }
         for (const auto& range : run.table_aggregate->ranges) {
           std::set<size_t> counted;
           auto it = grid.lower_bound({table, range.first.row, 0});
@@ -999,6 +1103,7 @@ void RefreshWordTableAggregates(std::vector<Block>& blocks, const std::set<size_
     ready.pop_back();
     if (const auto* cell = node.cell) {
       std::u16string text;
+      bool keep_cached_field = false;
       for (auto i : cell->paragraphs) {
         auto& block = blocks[i];
         if (!text.empty()) text += u' ';
@@ -1006,17 +1111,46 @@ void RefreshWordTableAggregates(std::vector<Block>& blocks, const std::set<size_
           if (run.table_aggregate || run.field_code == "AGGREGATE_CONTINUATION") {
             std::u16string raw;
             if (run.table_aggregate) {
+              keep_cached_field = false;
               Values inputs;
               for (double n : run.table_aggregate->literals) inputs.Include({n, n, n, n, 1});
               for (size_t d : run.table_aggregate->directions) inputs.Include(nodes[cell->inputs[d]].values);
               if (auto it = range_inputs.find(&run); it != range_inputs.end())
                 for (size_t input : it->second) inputs.Include(nodes[input].values);
-              const double value = inputs.Result(run.table_aggregate->kind);
+              double value = inputs.Result(run.table_aggregate->kind);
+              if (!run.table_aggregate->expression.empty()) {
+                std::string expression;
+                for (const auto& token : run.table_aggregate->expression) {
+                  if (auto* literal = std::get_if<std::string>(&token)) { expression += *literal; continue; }
+                  const auto& operand = std::get<WordTableAggregate::Operand>(token);
+                  std::optional<double> number;
+                  if (operand.cell) {
+                    if (auto ref = references.find(&operand); ref != references.end() && nodes[ref->second].values.count)
+                      number = nodes[ref->second].values.sum;
+                  } else if (auto name = bookmark_names.find(operand.bookmark); name != bookmark_names.end()) {
+                    auto saved = BookmarkText(name->second);
+                    if (saved) number = locale.Parse(base::UTF16ToUTF8(base::TrimWhitespace(*saved, base::TRIM_ALL)));
+                  }
+                  if (!number) { expression.clear(); break; }
+                  expression += "(" + base::NumberToString(*number) + ")";
+                }
+                auto command = ParseCellArithmetic(expression, calculator, 0);
+                auto calculated = command ? calculator.Summarize(0, *command) : std::nullopt;
+                if (!calculated) {
+                  keep_cached_field = true;
+                  if (!run.hidden) text += run.sequence_result.value_or(run.text);
+                  continue;
+                }
+                value = *calculated;
+              }
               raw = base::NumberToString16(value);
               if (auto dot = raw.find(u'.'); dot != raw.npos)
                 raw.replace(dot, 1, base::UTF8ToUTF16(locale.decimal));
               run.sequence_result = run.table_number_format.empty() ? raw :
                   OfficeDocument::FormatNumberCode(value, run.table_number_format, false).value_or(raw);
+            } else if (keep_cached_field) {
+              if (!run.hidden) text += run.sequence_result.value_or(run.text);
+              continue;
             } else run.sequence_result = std::u16string();
             if (!run.hidden) text += raw;
             if (run.origin < block.original.size()) block.original[run.origin].sequence_result = run.sequence_result;
@@ -1033,7 +1167,6 @@ void RefreshWordTableAggregates(std::vector<Block>& blocks, const std::set<size_
   }
   // A circular field and the fields depending on it retain their stored results.
 }
-}  // namespace
 
 void OfficeDocument::RefreshCaptionFields() {
   referenced_paragraphs.clear();
@@ -1114,7 +1247,7 @@ void OfficeDocument::RefreshCaptionFields() {
         block.original[run.origin].sequence_result = run.sequence_result;
     }
   }
-  if (!formula_tables.empty()) RefreshWordTableAggregates(blocks, formula_tables);
+  if (!formula_tables.empty()) RefreshWordTableAggregates(formula_tables);
 }
 
 void OfficeDocument::NumberSlideParagraphs(base::span<Block> paragraphs) {
@@ -1392,7 +1525,7 @@ Cursor OfficeDocument::Join(Cursor cursor, size_t right) {
 bool OfficeDocument::StructuralHistory(bool redo) const {
   if (redo ? !can_redo() : !can_undo()) return false;
   const auto& change = history_[redo ? position_ : position_ - 1];
-  return change.story_part.empty() && (!change.previous_auto_sizes.empty() || change.resized_track || change.sheet_structure || !change.script_cells.empty() || !change.inserted.empty() || !change.new_paragraphs.empty());
+  return change.story_part.empty() && (!change.previous_auto_sizes.empty() || !change.script_sizes.empty() || change.resized_track || change.sheet_structure || !change.script_cells.empty() || !change.inserted.empty() || !change.new_paragraphs.empty());
 }
 
 std::string OfficeDocument::StoryHistory(bool redo) const {
@@ -1789,17 +1922,19 @@ void OfficeDocument::ScriptParagraph::Swap(Block& block) {
   std::swap(format, static_cast<ParagraphFormat&>(block));
   patch.swap(block.paragraph_patch);
   tabs.swap(block.position_tabs);
+  cell_fill.swap(block.cell_fill);
+  edited_cell_fill.swap(block.edited_cell_fill);
 }
 
-bool OfficeDocument::CommitSlideText(size_t section, const std::map<size_t, Block>& paragraphs) {
-  if (format != "pptx" || opening_viewport || section >= sections.size()) return false;
+bool OfficeDocument::CommitSlideText(const std::map<size_t, Block>& paragraphs) {
+  if (format != "pptx" || opening_viewport) return false;
   if (paragraphs.empty()) return true;
   Cursor anchor{paragraphs.begin()->first, gfx::Range(0)};
   Change change{anchor, anchor, {}, {}};
   for (const auto& [id, edited] : paragraphs) {
     if (id >= blocks.size()) return false;
     const auto& source = blocks[id];
-    if (source.section != section || source.slide_fixed || !source.editable || edited.shape != source.shape) return false;
+    if (source.section != edited.section || source.slide_fixed || !source.editable || edited.shape != source.shape) return false;
     if (source.runs != edited.runs)
       change.script.emplace(id, ScriptParagraph{edited.runs, source, source.paragraph_patch, source.position_tabs});
   }
@@ -1810,11 +1945,34 @@ bool OfficeDocument::CommitSlideText(size_t section, const std::map<size_t, Bloc
   return true;
 }
 
+std::optional<DocumentEdits> OfficeDocument::WordScriptChanges(Cursor cursor, std::map<size_t, Block> paragraphs,
+                                                             ScriptWordEdits edits) const {
+  // Fold deferred script edits and the editor's unsaved paragraphs into the same
+  // source-index representation used by Save, without touching live undo history.
+  OfficeDocument draft;
+  draft.format = format;
+  draft.blocks = blocks;
+  draft.word_sections = word_sections;
+  draft.word_stories = word_stories;
+  draft.default_word_paragraph = default_word_paragraph;
+  draft.original_even_headers = original_even_headers;
+  draft.even_headers = even_headers;
+  draft.new_stories_ = new_stories_;
+  draft.next_table_id_ = next_table_id_;
+  if (cursor.block == SIZE_MAX) cursor = {0, gfx::Range(0)};
+  if (!draft.CommitScriptEdits(cursor, cursor, std::move(paragraphs), std::move(edits))) return {};
+  auto changes = draft.Changes();
+  changes.refresh_bound_controls = refresh_bound_controls;
+  for (size_t i = 0; i < checkboxes.size(); ++i)
+    if (checkboxes[i].current != checkboxes[i].original) changes.checkboxes.emplace(i, checkboxes[i].current);
+  return changes;
+}
+
 bool OfficeDocument::CommitScriptEdits(Cursor before, Cursor after, std::map<size_t, Block> paragraphs, ScriptWordEdits edits) {
   if (format != "docx" || before.block >= blocks.size() || after.block != before.block) return false;
   Change change{before, after, {}, {}};
   auto same = [](const Block& old, const Block& updated) {
-    return old.runs == updated.runs && old.alignment == updated.alignment &&
+    return old.cell_mark_format == updated.cell_mark_format && old.edited_cell_fill == updated.edited_cell_fill && old.runs == updated.runs && old.alignment == updated.alignment &&
            old.position_tabs == updated.position_tabs && old.paragraph_patch == updated.paragraph_patch;
   };
   auto& stories = edits.stories;
@@ -1828,7 +1986,7 @@ bool OfficeDocument::CommitScriptEdits(Cursor before, Cursor after, std::map<siz
     if (!same(blocks[index], updated))
       change.script.emplace(index, ScriptParagraph{std::move(updated.runs), std::move(static_cast<ParagraphFormat&>(updated)),
                                                   std::move(updated.paragraph_patch),
-                                                  std::move(updated.position_tabs)});
+                                                  std::move(updated.position_tabs), updated.cell_fill, updated.edited_cell_fill});
   }
   for (const auto& [section, page] : edits.pages) {
     if (section >= word_sections.size() || !word_sections[section].setup_editable) return false;
@@ -2004,23 +2162,41 @@ bool OfficeDocument::CanMoveChapter(size_t heading, size_t target) const {
   return true;
 }
 
+bool OfficeDocument::ValidWorksheetName(std::u16string_view name) {
+  return !name.empty() && name.size() <= 31 && name.find_first_of(u"[]:*?/\\") == name.npos &&
+      name.front() != u'\'' && name.back() != u'\'' && base::i18n::FoldCase(name) != u"history" &&
+      std::ranges::none_of(name, [](char16_t c) { return c < 32 || c == 0xfffe || c == 0xffff; });
+}
+
+bool OfficeDocument::CanAddNamedWorksheet(const std::u16string& name) const {
+  const auto key = base::i18n::FoldCase(name);
+  return CanAddWorksheet() && ValidWorksheetName(name) && !sheet_by_name.contains(key) && !other_tab_names.contains(key);
+}
+
+bool OfficeDocument::AddWorksheet(std::u16string name) {
+  if (!CanAddNamedWorksheet(name)) return false;
+  AppendWorksheet(name);
+  if (script_revision_) {
+    script_revision_ = ++next_revision_;
+  } else {
+    Change change{};
+    change.added_worksheets.push_back(std::move(name));
+    Record(std::move(change));
+  }
+  return true;
+}
+
 bool OfficeDocument::AddWorksheet() {
   if (!CanAddWorksheet()) return false;
-  Change change{};
-  size_t suffix = sections.size() + 1;
-  for (;;) {
-    change.added_worksheet = u"Sheet" + base::NumberToString16(suffix++);
-    const auto key = base::i18n::FoldCase(change.added_worksheet);
-    if (!sheet_by_name.contains(key) && !other_tab_names.contains(key)) break;
+  for (size_t suffix = sections.size() + 1;; ++suffix) {
+    auto name = u"Sheet" + base::NumberToString16(suffix);
+    if (CanAddNamedWorksheet(name)) return AddWorksheet(std::move(name));
   }
-  AppendWorksheet(change.added_worksheet);
-  Record(std::move(change));
-  return true;
 }
 
 bool OfficeDocument::WorksheetHistory(bool redo) const {
   if (redo ? !can_redo() : !can_undo()) return false;
-  return !history_[redo ? position_ : position_ - 1].added_worksheet.empty();
+  return !history_[redo ? position_ : position_ - 1].added_worksheets.empty();
 }
 
 bool OfficeDocument::CanFormatSheetCell(size_t section) const {
@@ -2241,19 +2417,23 @@ bool OfficeDocument::CanResizeTrack(SheetTrack track) const {
       track.index >= 0 && track.index < 16384 && styles.format_columns_allowed;
 }
 
-void OfficeDocument::SwapTrackSize(Change& change) {
-  const auto track = *change.resized_track;
+void OfficeDocument::SwapTrackSize(SheetTrack track, double& previous_size, bool& previous_size_overridden) {
   auto& styles = worksheet_styles[track.sheet];
   auto& sizes = track.axis == SheetAxis::kRow ? styles.resized_rows : styles.resized_columns;
   const auto it = sizes.find(track.index);
   const bool overridden = it != sizes.end();
   double current = overridden ? it->second : 0.;
   if (track.axis == SheetAxis::kRow)
-    current = styles.row_geometry.SetHeight(track.index, change.previous_size);
-  if (change.previous_size_overridden) sizes[track.index] = change.previous_size;
+    current = styles.row_geometry.SetHeight(track.index, previous_size);
+  if (previous_size_overridden) sizes[track.index] = previous_size;
   else if (overridden) sizes.erase(it);
-  change.previous_size = current;
-  change.previous_size_overridden = overridden;
+  previous_size = current;
+  previous_size_overridden = overridden;
+}
+
+void OfficeDocument::SwapScriptSizes(Change& change) {
+  for (auto& [track, state] : change.script_sizes)
+    SwapTrackSize(track, state.first, state.second);
 }
 
 bool OfficeDocument::ResizeTrack(SheetTrack track, double size) {
@@ -2263,7 +2443,7 @@ bool OfficeDocument::ResizeTrack(SheetTrack track, double size) {
   change.resized_track = track;
   change.previous_size = size;
   change.previous_size_overridden = true;
-  SwapTrackSize(change);
+  SwapTrackSize(track, change.previous_size, change.previous_size_overridden);
   if (change.previous_size_overridden && change.previous_size == size) return false;
   Record(std::move(change));
   return true;
@@ -2526,7 +2706,7 @@ void OfficeDocument::RecalculateAfterEdit(uint64_t previous_revision) {
 
 void OfficeDocument::Record(Change change) {
   const auto previous_revision = CellValueRevision();
-  if (format == "xlsx" && !change.resized_track && change.added_worksheet.empty() && change.script_cells.empty()) {
+  if (format == "xlsx" && !change.resized_track && change.script_sizes.empty() && change.added_worksheets.empty() && change.script_cells.empty()) {
     const auto& cell = blocks.at(change.after.block);
     if (change.previous != change.next) FitCellTrack(cell, change);
     change.sheet_cell.emplace(cell.section, CellAddress{cell.row, cell.column});
@@ -2534,7 +2714,7 @@ void OfficeDocument::Record(Change change) {
     if (transient_blank_ == change.sheet_cell) transient_blank_.reset();
   }
   change.revision = ++next_revision_;
-  change.cell_value_revision = change.resized_track ? CellValueRevision() : change.revision;
+  change.cell_value_revision = (change.resized_track || (!change.script_sizes.empty() && change.script_cells.empty() && change.added_worksheets.empty())) ? CellValueRevision() : change.revision;
   history_.erase(history_.begin() + position_, history_.end());
   history_.push_back(std::move(change));
   ++position_;
@@ -2547,7 +2727,8 @@ std::optional<Cursor> OfficeDocument::Undo() {
   absl::Cleanup recalculate = [this, before = CellValueRevision()] { RecalculateAfterEdit(before); };
   auto& edit = history_[--position_];
   if (edit.sheet_cell && lookup_candidates_) lookup_candidates_->insert(*edit.sheet_cell);
-  if (!edit.added_worksheet.empty()) lookup_candidates_.reset();
+  if (!edit.added_worksheets.empty()) lookup_candidates_.reset();
+  SwapScriptSizes(edit);
   SwapAutoSizes(edit);
   if (edit.shape_offset) {
     SwapShapeOffset(edit);
@@ -2565,23 +2746,26 @@ std::optional<Cursor> OfficeDocument::Undo() {
     for (auto& [id, value] : edit.form_changes) std::swap(checkboxes[id].current, value);
     return {};
   }
-  if (!edit.added_worksheet.empty()) {
-    const size_t sheet = sections.size() - 1;
-    const size_t first = CellPosition(sheet, {1, 0});
+  if (!edit.added_worksheets.empty()) {
+    if (!edit.script_cells.empty()) SwapSheetCells(edit.script_cells);
+    const size_t first_sheet = sections.size() - edit.added_worksheets.size();
+    const size_t first = CellPosition(first_sheet, {1, 0});
     edit.new_paragraphs.assign(std::make_move_iterator(blocks.begin() + first), std::make_move_iterator(blocks.end()));
     blocks.resize(first);
-    if (transient_blank_ && transient_blank_->first == sheet) transient_blank_.reset();
+    if (transient_blank_ && transient_blank_->first >= first_sheet) transient_blank_.reset();
     conditional_syntax_.clear();
     conditional_expressions_.Clear();
     formula_syntax_.Clear();
     parsed_formulas_.Clear();
-    sheet_by_name.erase(base::i18n::FoldCase(sections.back()));
-    sections.pop_back();
-    visible_sheets.pop_back();
-    worksheet_styles.pop_back();
-    reserved_cells.pop_back();
-    sheet_locked.pop_back();
-    --added_worksheets_;
+    for (const auto& name : edit.added_worksheets) {
+      sheet_by_name.erase(base::i18n::FoldCase(name));
+      sections.pop_back();
+      visible_sheets.pop_back();
+      worksheet_styles.pop_back();
+      reserved_cells.pop_back();
+      sheet_locked.pop_back();
+      --added_worksheets_;
+    }
     return {};
   }
   if (edit.sheet_cell)
@@ -2591,11 +2775,13 @@ std::optional<Cursor> OfficeDocument::Undo() {
     if (edit.previous == edit.next) return edit.before;
   }
   if (edit.resized_track) {
-    SwapTrackSize(edit);
+    SwapTrackSize(*edit.resized_track, edit.previous_size, edit.previous_size_overridden);
     return {};
   }
   if (!edit.script_cells.empty()) {
     SwapSheetCells(edit.script_cells);
+  } else if (!edit.script_sizes.empty()) {
+    return {};
   } else if (edit.IsScript()) {
     SwapScript(edit, false);
   } else if (!edit.pages.empty()) {
@@ -2621,7 +2807,9 @@ std::optional<Cursor> OfficeDocument::Redo() {
   absl::Cleanup recalculate = [this, before = CellValueRevision()] { RecalculateAfterEdit(before); };
   auto& edit = history_[position_++];
   if (edit.sheet_cell && lookup_candidates_) lookup_candidates_->insert(*edit.sheet_cell);
+  for (const auto& name : edit.added_worksheets) AppendWorksheet(name);
   SwapAutoSizes(edit);
+  SwapScriptSizes(edit);
   if (edit.shape_offset) {
     SwapShapeOffset(edit);
     return {};
@@ -2638,11 +2826,11 @@ std::optional<Cursor> OfficeDocument::Redo() {
     for (auto& [id, value] : edit.form_changes) std::swap(checkboxes[id].current, value);
     return {};
   }
-  if (!edit.added_worksheet.empty()) {
-    AppendWorksheet(edit.added_worksheet);
+  if (!edit.added_worksheets.empty()) {
     blocks.insert(blocks.end(), std::make_move_iterator(edit.new_paragraphs.begin()),
                   std::make_move_iterator(edit.new_paragraphs.end()));
     edit.new_paragraphs.clear();
+    if (!edit.script_cells.empty()) SwapSheetCells(edit.script_cells);
     return {};
   }
   if (edit.sheet_cell)
@@ -2653,11 +2841,13 @@ std::optional<Cursor> OfficeDocument::Redo() {
     if (edit.previous == edit.next) return edit.before;
   }
   if (edit.resized_track) {
-    SwapTrackSize(edit);
+    SwapTrackSize(*edit.resized_track, edit.previous_size, edit.previous_size_overridden);
     return {};
   }
   if (!edit.script_cells.empty()) {
     SwapSheetCells(edit.script_cells);
+  } else if (!edit.script_sizes.empty()) {
+    return {};
   } else if (edit.IsScript()) {
     SwapScript(edit, true);
   } else if (!edit.pages.empty()) {
@@ -2679,7 +2869,7 @@ std::optional<Cursor> OfficeDocument::Redo() {
   return edit.after;
 }
 
-DocumentEdits OfficeDocument::Changes() const {
+DocumentEdits OfficeDocument::Changes(const std::map<size_t, Block>* slide_text) const {
   DocumentEdits changes;
   for (const auto& [shape, offset] : shape_offsets)
     if (!offset.IsZero()) changes.shape_offsets.emplace(shape, offset);
@@ -2688,7 +2878,7 @@ DocumentEdits OfficeDocument::Changes() const {
   for (const auto& [shape, rgb] : shape_fills)
     if (rgb) changes.shape_fills.emplace(shape, *rgb);
   changes.refresh_bound_controls = refresh_bound_controls;
-  changes.added_worksheets = added_worksheets_;
+  changes.added_worksheets.assign(sections.end() - added_worksheets_, sections.end());
   for (size_t i = 0; i < checkboxes.size(); ++i)
     if (checkboxes[i].current != checkboxes[i].original) changes.checkboxes.emplace(i, checkboxes[i].current);
   changes.enable_even_headers = even_headers && !original_even_headers;
@@ -2762,17 +2952,25 @@ DocumentEdits OfficeDocument::Changes() const {
       continue;
     }
     const bool split = i + 1 < blocks.size() && blocks[i + 1].source_index == first.source_index;
-    if (!split && first.paragraph_patch.empty() && first.alignment == first.original_alignment && first.runs == first.original) continue;
+    auto script_runs = [&](size_t index) -> const std::vector<Run>& {
+      if (slide_text) {
+        auto it = slide_text->find(index);
+        if (it != slide_text->end()) return it->second.runs;
+      }
+      return blocks[index].runs;
+    };
+    if (!split && !first.cell_mark_format && !first.edited_cell_fill && first.paragraph_patch.empty() && first.alignment == first.original_alignment && script_runs(i) == first.original) continue;
     if (format == "xlsx" && first.source_index >= kMaxDocumentBlocks && first.Text().empty() && first.runs.front().input_type != CellInputType::kText &&
         !worksheet_styles[first.section].scalars->contains({first.row, first.column})) continue;
     auto& edit = edits[first.source_index];
+    edit.cell_fill = first.edited_cell_fill;
     if (format == "xlsx" && first.source_index >= kMaxDocumentBlocks)
       edit.new_cell.emplace(first.section, CellAddress{first.row, first.column});
-    edit.runs = first.runs;
+    edit.runs = script_runs(i);
     auto append_properties = [&](const Block& paragraph) {
       if (format == "docx" || format == "pptx")
         edit.paragraphs.push_back({paragraph.alignment == paragraph.original_alignment ? "" : paragraph.alignment,
-                                   paragraph.paragraph_patch, paragraph.bidi});
+                                   paragraph.paragraph_patch, paragraph.bidi, paragraph.cell_mark_format});
     };
     append_properties(first);
     const Block* previous = &first;
@@ -2788,7 +2986,8 @@ DocumentEdits OfficeDocument::Changes() const {
       boundary.origin = edit.runs.back().origin;
       boundary.split_style = right.style == previous->style ? "" : right.style;
       edit.runs.push_back(std::move(boundary));
-      edit.runs.insert(edit.runs.end(), right.runs.begin(), right.runs.end());
+      const auto& runs = script_runs(i);
+      edit.runs.insert(edit.runs.end(), runs.begin(), runs.end());
       append_properties(right);
       previous = &right;
     }

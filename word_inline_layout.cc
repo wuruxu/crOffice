@@ -774,6 +774,10 @@ MathBox MeasureMathCell(const WordMatrix& matrix, base::span<const WordMatrix::T
       box.width = column + surplus + glyph(term.close, column);
       continue;
     }
+    if (term.kind == WordMatrix::Term::kBox) {
+      box.Place(measure(term.base, font), x, 0);
+      continue;
+    }
     if (term.kind == WordMatrix::Term::kPhantom) {
       auto body = measure(term.base, font);
       if (!term.phantom_visible) {

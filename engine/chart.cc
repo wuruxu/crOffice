@@ -1,5 +1,7 @@
 #include "crOffice/engine/model.h"
 
+#include "base/i18n/case_conversion.h"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -208,16 +210,223 @@ bool WriteCategoryLevels(Node* ref, const SheetCommand::RangeArgument& source, c
 
 std::string ChartWorkbookPart(Package& package, const std::string& chart, Node* root) {
   auto* external = First(root, C, "externalData");
+  if (!external) external = First(First(root, Ns::kChartEx, "chartData"), Ns::kChartEx, "externalData");
   Relationships links;
   if (!external || !package.ReadLinks(chart, links)) return {};
   auto it = links.find(external->Attr("id", Ns::kOfficeRel));
-  if (it == links.end() || !it->second.Is("package") ||
+  if (it == links.end() || it->second.external || !it->second.Is("package") ||
       package.Type(it->second.target) != "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") return {};
   return it->second.target;
 }
 
+Node* ChartReference(Node* graphic_data) {
+  auto* ref = First(graphic_data, C, "chart");
+  return ref ? ref : First(graphic_data, Ns::kChartEx, "chart");
+}
+
+namespace {
+constexpr auto CX = Ns::kChartEx;
+Node* ChartExPart(Package& package, const Relationships& links, Node* ref) {
+  auto rel = links.find(Attr(ref, "id", Ns::kOfficeRel));
+  if (rel == links.end() || rel->second.external ||
+      rel->second.type != "http://schemas.microsoft.com/office/2014/relationships/chartEx" ||
+      package.Type(rel->second.target) != "application/vnd.ms-office.chartex+xml") return nullptr;
+  return package.Part(rel->second.target);
+}
+
+Node* ExtendedSeries(Node* root, Node*& pareto_line) {
+  auto* region = First(First(First(root, CX, "chart"), CX, "plotArea"), CX, "plotAreaRegion");
+  auto series = region ? region->All(CX, "series") : std::vector<Node*>();
+  if (series.size() == 2) {
+    for (size_t i = 0; i < series.size(); ++i) {
+      if (series[i]->Attr("layoutId") != "paretoLine") continue;
+      const size_t owner = 1-i;
+      const auto index = series[i]->Attr("ownerIdx");
+      size_t parsed = 0;
+      if ((!index.empty() && (!base::StringToSizeT(index, &parsed) || parsed != owner)) ||
+          series[owner]->Attr("layoutId") != "clusteredColumn") return nullptr;
+      pareto_line = series[i];
+      return series[owner];
+    }
+  }
+  if (series.size() != 1) return nullptr;
+  auto* item = series.front();
+  const auto layout = item->Attr("layoutId");
+  if (layout == "waterfall" || (layout == "clusteredColumn" && First(item->First(CX, "layoutPr"), CX, "binning"))) return item;
+  return nullptr;
+}
+
+struct ExtendedChartData {
+  Node* series;
+  Node* values;
+  Node* categories;
+  size_t count;
+  std::optional<OfficeChart::Histogram> histogram;
+  Node* pareto_line;
+};
+
+std::optional<ExtendedChartData> ExtendedDimensions(Node* root) {
+  Node* pareto_line = nullptr;
+  auto* series = ExtendedSeries(root, pareto_line);
+  auto* source = First(root, CX, "chartData");
+  auto id = Attr(First(series, CX, "dataId"), "val");
+  if (!source || !series || id.empty()) return {};
+  Node* values = nullptr;
+  Node* categories = nullptr;
+  for (auto* data : source->All(CX, "data")) {
+    if (data->Attr("id") != id) continue;
+    for (const auto& dim : data->children) {
+      if (dim->Is(CX, "numDim") && dim->Attr("type") == "val") values = dim.get();
+      if ((dim->Is(CX, "strDim") || dim->Is(CX, "numDim")) && dim->Attr("type") == "cat") categories = dim.get();
+    }
+    break;
+  }
+  size_t count = 0;
+  if (!values) return {};
+  auto* cache = values->First(CX, "lvl");
+  if (cache && (!base::StringToSizeT(cache->Attr("ptCount"), &count) || count > kMaxDocumentBlocks)) return {};
+  if ((!count || !First(cache, CX, "pt")) && !values->First(CX, "f")) return {};
+  ExtendedChartData result{series, values, categories, count, {}, pareto_line};
+  if (auto* binning = First(series->First(CX, "layoutPr"), CX, "binning"); binning && series->Attr("layoutId") == "clusteredColumn") {
+    auto& bin = result.histogram.emplace();
+    if (auto* width = binning->First(CX, "binSize")) {
+      bin.width = ParseSheetNumber(width->Value());
+      if (!bin.width || *bin.width <= 0) return {};
+    }
+    if (auto* number = binning->First(CX, "binCount")) {
+      int n;
+      if (bin.width || !base::StringToInt(number->Value(), &n) || n < 1 || n > 32768) return {};
+      bin.count = n;
+    }
+    bin.closed_left = binning->Attr("intervalClosed") == "l";
+    bin.underflow = ParseSheetNumber(binning->Attr("underflow"));
+    bin.overflow = ParseSheetNumber(binning->Attr("overflow"));
+    if (bin.underflow && bin.overflow && *bin.underflow >= *bin.overflow) return {};
+  }
+  return result;
+}
+
+std::shared_ptr<OfficeChart> ReadExtendedChart(Model& model, const std::string& path, Node* root, std::optional<size_t> sheet, base::FunctionRef<std::optional<uint32_t>(Node*, size_t)> color) {
+  auto data = ExtendedDimensions(root);
+  if (!data) return {};
+  auto [series, value_dim, category_dim, count, histogram, pareto_line] = std::move(*data);
+  auto* values = value_dim->First(CX, "lvl");
+  auto* categories = First(category_dim, CX, "lvl");
+  const OfficeDocument* embedded = nullptr;
+  const OfficeDocument* book = sheet ? &*model.doc : nullptr;
+  std::string part;
+  if (!sheet && model.doc->format != "xlsx" && (value_dim->First(CX, "f") || First(category_dim, CX, "f"))) {
+    part = ChartWorkbookPart(*model.package, path, root);
+    if (!part.empty()) {
+      auto [it, inserted] = model.embedded_chart_workbooks.try_emplace(part);
+      if (inserted) it->second = OfficeDocument::ReadChartWorkbook(*model.package->data, part);
+      embedded = it->second.get();
+    }
+    book = embedded;
+  }
+  auto bind = [&](Node* dim) -> OfficeChart::Reference {
+    auto ref = book ? ChartSourceRange(dim, *book, sheet.value_or(0)) : OfficeChart::Reference{};
+    if (ref && sheet && model.saving) model.chart_sources.try_emplace(dim, Model::ChartSource{path, dim, *ref});
+    return ref;
+  };
+  auto numbers = bind(value_dim), labels = bind(category_dim);
+  if (numbers) count = size_t(numbers->cells.Width()) * numbers->cells.Height();
+  if (!count || (pareto_line && !histogram && !category_dim)) return {};
+  auto result = std::make_shared<OfficeChart>();
+  if (pareto_line) result->series.reserve(2);
+  result->vertical = true;
+  result->grid = true;
+  result->visible_only = false;
+  result->groups.push_back({{}, {}, false, false, OfficeChart::Grouping::kClustered, 50, 0});
+  result->categories.resize(count);
+  auto& output = result->series.emplace_back();
+  output.rgb = color(nullptr, 0).value_or(0xff4472c4) | 0xff000000;
+  output.invert_negative = !histogram && !pareto_line;
+  output.negative_fill = color(nullptr, 1).value_or(0xffed7d31) | 0xff000000;
+  output.values.resize(count);
+  output.value_source = numbers;
+  output.category_source = labels;
+  result->embedded_workbook = part;
+  output.source_format = Attr(values, "formatCode");
+  result->axis_format = output.source_format;
+  if (categories) for (auto* pt : categories->All(CX, "pt")) {
+    size_t at;
+    if (base::StringToSizeT(pt->Attr("idx"), &at) && at < count) result->categories[at] = base::UTF8ToUTF16(pt->Value());
+  }
+  if (values) for (auto* pt : values->All(CX, "pt")) {
+    size_t at;
+    if (base::StringToSizeT(pt->Attr("idx"), &at) && at < count) output.values[at] = ParseSheetNumber(pt->Value());
+  }
+  auto* totals = First(series->First(CX, "layoutPr"), CX, "subtotals");
+  if (totals) for (auto* idx : totals->All(CX, "idx")) {
+    size_t at;
+    if (base::StringToSizeT(idx->Attr("val"), &at) && at < count) {
+      output.waterfall_totals.insert(at);
+      output.bar_points[at].fill = color(nullptr, 2).value_or(0xffa5a5a5) | 0xff000000;
+    }
+  }
+  if (!categories && !labels) for (size_t i = 0; i < count; ++i) result->categories[i] = base::NumberToString16(i + 1);
+  if (pareto_line) {
+    auto raw = std::make_shared<OfficeChart::Pareto>();
+    raw->categories = std::move(result->categories);
+    raw->samples = std::move(output.values);
+    result->pareto = raw;
+    result->histogram = std::move(histogram);
+    result->groups.push_back({{}, {}, true, true, OfficeChart::Grouping::kClustered, 0, 0});
+    auto& line = result->series.emplace_back();
+    line.plot_group = 1;
+    auto* stroke = First(pareto_line->First(CX, "spPr"), A, "ln");
+    line.rgb = color(First(stroke, A, "solidFill"), 1).value_or(0xffed7d31) | 0xff000000;
+    auto& axis = result->secondary_axis.emplace();
+    axis.minimum = 0.;
+    axis.maximum = 1.;
+    axis.format = "0%";
+    axis.source_linked = false;
+    result->secondary_value_display.edge = "r";
+    result->secondary_category_display.hidden = true;
+    if (!result->UpdatePareto(raw->categories, raw->samples)) return {};
+  } else if (histogram) {
+    result->histogram = std::move(histogram);
+    result->histogram->cached_samples = std::move(output.values);
+    result->groups.front().gap = 0;
+    result->source_linked = false;
+    result->axis_format = "0";
+    if (!result->BinHistogram(result->histogram->cached_samples)) return {};
+  } else if (!output.UpdateWaterfallBases()) return {};
+  for (auto* point : series->All(CX, "dataPt")) {
+    size_t at;
+    auto* fill = First(point->First(CX, "spPr"), A, "solidFill");
+    if (fill && base::StringToSizeT(point->Attr("idx"), &at) && at < count)
+      if (auto rgb = color(fill, 0)) output.bar_points[at].fill = *rgb;
+  }
+  auto* title = First(First(root, CX, "chart"), CX, "title");
+  auto* tx = First(title, CX, "tx");
+  if (auto* rich = First(tx, CX, "rich")) for (auto* para : rich->All(A, "p")) {
+    if (!result->title.empty()) result->title += u' ';
+    for (auto* run : para->All(A, "r")) result->title += base::UTF8ToUTF16(Value(run->First(A, "t")));
+  }
+  if (result->title.empty()) result->title = base::UTF8ToUTF16(Value(First(First(tx, CX, "txData"), CX, "v")));
+  if (embedded) *result = embedded->ResolveSheetChart(*result);
+  return result;
+}
+}  // namespace
+
+bool HasExtendedChart(Package& package, const Relationships& links, Node* ref) {
+  auto* root = ChartExPart(package, links, ref);
+  auto data = ExtendedDimensions(root);
+  if (!data || (data->pareto_line && !data->histogram && !data->categories)) return false;
+  if (data->count && First(data->values->First(CX, "lvl"), CX, "pt")) return true;
+  if (package.Type(package.main).find("spreadsheetml.") != std::string::npos) return true;
+  return !ChartWorkbookPart(package, links.at(ref->Attr("id", Ns::kOfficeRel)).target, root).empty();
+}
+
 std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links, Node* reference,
                                       base::FunctionRef<std::optional<uint32_t>(Node*, size_t)> color, std::optional<size_t> sheet) {
+  if (reference && reference->Is(CX, "chart")) {
+    auto* part = ChartExPart(*model.package, links, reference);
+    if (!part) return {};
+    return ReadExtendedChart(model, links.at(reference->Attr("id", Ns::kOfficeRel)).target, part, sheet, color);
+  }
   auto rel = links.find(Attr(reference, "id", Ns::kOfficeRel));
   if (rel == links.end() || !rel->second.Is("chart") ||
       !ContentType(*model.package, rel->second.target, "drawingml.chart")) return {};
@@ -1283,6 +1492,128 @@ std::vector<double> OfficeChart::DateAxis::Ticks(double first, double last, bool
   return ticks;
 }
 
+bool OfficeChart::UpdatePareto(const std::vector<std::u16string>& labels, const std::vector<std::optional<double>>& samples) {
+  struct Bucket { std::u16string label; long double value; };
+  std::vector<Bucket> buckets;
+  auto& bars = series.front().values;
+  auto& cumulative = series.back().values;
+  cumulative.clear();
+  if (histogram) {
+    if (!BinHistogram(samples)) return false;
+    for (size_t i = 0; i < categories.size(); ++i) buckets.push_back({std::move(categories[i]), bars[i].value_or(0)});
+  } else {
+    std::map<std::u16string, size_t> positions;
+    for (size_t i = 0; i < std::min(samples.size(), labels.size()); ++i) {
+      if (!samples[i] || !std::isfinite(*samples[i])) continue;
+      auto [it, inserted] = positions.try_emplace(base::i18n::FoldCase(labels[i]), buckets.size());
+      if (inserted) buckets.push_back({labels[i], 0});
+      buckets[it->second].value += *samples[i];
+    }
+  }
+  std::ranges::stable_sort(buckets, std::greater<>(), &Bucket::value);
+  categories.clear();
+  bars.clear();
+  long double total = 0;
+  for (const auto& bucket : buckets) {
+    if (!std::isfinite(static_cast<double>(bucket.value))) return false;
+    total += bucket.value;
+  }
+  long double running = 0;
+  for (auto& bucket : buckets) {
+    categories.push_back(std::move(bucket.label));
+    bars.push_back(static_cast<double>(bucket.value));
+    running += bucket.value;
+    cumulative.push_back(total ? std::optional<double>(running / total) : std::nullopt);
+  }
+  return true;
+}
+
+bool OfficeChart::BinHistogram(const std::vector<std::optional<double>>& samples) {
+  const auto& bin = *histogram;
+  auto& frequencies = series.front().values;
+  categories.clear();
+  frequencies.clear();
+  long double smallest = 0, largest = 0, mean = 0, squares = 0;
+  size_t observed = 0;
+  for (auto value : samples) {
+    if (!value || !std::isfinite(*value)) continue;
+    smallest = observed ? std::min(smallest, static_cast<long double>(*value)) : *value;
+    largest = observed ? std::max(largest, static_cast<long double>(*value)) : *value;
+    const long double delta = *value - mean;
+    mean += delta / ++observed;
+    squares += delta * (*value - mean);
+  }
+  if (!observed) return true;
+  const long double low = bin.underflow.value_or(static_cast<double>(smallest));
+  const long double high = bin.overflow.value_or(static_cast<double>(largest));
+  const int extras = int(bin.underflow.has_value()) + int(bin.overflow.has_value());
+  int count = 0;
+  long double width = 0;
+  if (high >= low) {
+    if (bin.count) {
+      count = std::max(1, *bin.count - extras);
+      width = (high-low) / count;
+    } else {
+      width = bin.width ? *bin.width :
+          observed > 1 ? 3.5L * std::sqrt(squares / (observed-1)) / std::cbrt(static_cast<long double>(observed)) : 0;
+      const long double bins = width > 0 ? (high-low) / width : 1;
+      const long double nearest = std::round(bins);
+      const long double tolerance = std::numeric_limits<double>::epsilon() * std::max(1.L, bins) * 4;
+      const long double n = std::abs(bins-nearest) <= tolerance ? nearest : std::ceil(bins);
+      if (!std::isfinite(n) || n > 32768) return false;
+      count = std::max(1, static_cast<int>(n));
+    }
+    if (!width && count > 1) count = 1;
+  }
+  auto number = [&](double x) {
+    auto formatted = OfficeDocument::FormatNumberCode(x, series.front().source_format, date1904);
+    return formatted.value_or(base::NumberToString16(x));
+  };
+  std::vector<double> ends;
+  if (bin.underflow) categories.push_back((bin.closed_left ? u"< " : u"≤ ") + number(*bin.underflow));
+  for (int i = 0; i < count; ++i) {
+    double first = i ? ends.back() : static_cast<double>(low);
+    long double edge = low + width * (i+1);
+    if (i+1 == count && (bin.count || bin.overflow)) edge = high;
+    if (std::abs(edge) > std::numeric_limits<double>::max()) edge = high;
+    ends.push_back(static_cast<double>(edge));
+    const bool first_included = bin.closed_left || (!bin.underflow && !i);
+    const bool last_included = !bin.closed_left || (!bin.overflow && i+1 == count);
+    categories.push_back((first_included ? u"[" : u"(") + number(first) + u", " + number(ends.back()) +
+                         (last_included ? u"]" : u")"));
+  }
+  if (bin.overflow) categories.push_back((bin.closed_left ? u"≥ " : u"> ") + number(*bin.overflow));
+  frequencies.assign(categories.size(), 0.);
+  for (auto value : samples) {
+    if (!value || !std::isfinite(*value)) continue;
+    size_t index;
+    if (bin.underflow && (bin.closed_left ? *value < low : *value <= low)) index = 0;
+    else if (bin.overflow && (bin.closed_left ? *value >= high : *value > high)) index = frequencies.size()-1;
+    else {
+      if (ends.empty()) continue;
+      auto it = bin.closed_left ? std::ranges::upper_bound(ends, *value) : std::ranges::lower_bound(ends, *value);
+      index = size_t(bin.underflow.has_value()) + std::min<size_t>(it-ends.begin(), ends.size()-1);
+    }
+    ++*frequencies[index];
+  }
+  return true;
+}
+
+bool OfficeChart::Series::UpdateWaterfallBases() {
+  waterfall_bases.assign(values.size(), 0.);
+  double balance = 0;
+  for (size_t i = 0; i < values.size(); ++i) {
+    if (!values[i]) continue;
+    if (waterfall_totals.contains(i)) balance = *values[i];
+    else {
+      waterfall_bases[i] = balance;
+      balance += *values[i];
+    }
+    if (!std::isfinite(balance)) return false;
+  }
+  return true;
+}
+
 OfficeChart OfficeDocument::ResolveSheetChart(const OfficeChart& source) const {
   OfficeChart chart = source;
   chart.date1904 = date1904;
@@ -1302,6 +1633,45 @@ OfficeChart OfficeDocument::ResolveSheetChart(const OfficeChart& source) const {
       return true;
     });
   };
+  if (chart.pareto) {
+    const auto& bars = chart.series.front();
+    if (!bars.category_source && !bars.value_source) return chart;
+    const auto& cache = *chart.pareto;
+    auto labels = cache.categories;
+    auto samples = cache.samples;
+    const bool use_cache = !CellValueRevision() && !calculation_generation();
+    if (bars.value_source) {
+      samples.assign(extent(bars.value_source), {});
+      read(bars.value_source, [&](size_t i, const Block& cell, const Calculation& value) {
+        if (value) {
+          if (auto* number = std::get_if<double>(&value->value)) samples[i] = *number;
+        } else if (cell.HasStoredFormula() && use_cache && i < cache.samples.size()) samples[i] = cache.samples[i];
+      });
+    }
+    if (bars.category_source && !chart.histogram) {
+      labels.assign(extent(bars.category_source), {});
+      read(bars.category_source, [&](size_t i, const Block& cell, const Calculation& value) {
+        if (value) labels[i] = base::UTF8ToUTF16(value->Serialize());
+        else if (cell.HasStoredFormula() && use_cache && i < cache.categories.size()) labels[i] = cache.categories[i];
+      });
+    }
+    chart.UpdatePareto(labels, samples);
+    return chart;
+  }
+  if (chart.histogram) {
+    const auto& ref = chart.series.front().value_source;
+    if (ref) {
+      std::vector<std::optional<double>> samples(extent(ref));
+      read(ref, [&](size_t i, const Block& cell, const Calculation& value) {
+        if (value) {
+          if (auto* number = std::get_if<double>(&value->value)) samples[i] = *number;
+        } else if (cell.HasStoredFormula() && !CellValueRevision() && !calculation_generation() &&
+                   i < chart.histogram->cached_samples.size()) samples[i] = chart.histogram->cached_samples[i];
+      });
+      chart.BinHistogram(samples);
+    }
+    return chart;
+  }
   auto label = [&](const Block& cell, const Calculation& value, std::string_view code = {}) -> std::u16string {
     if (!value) return {};
     if (auto* number = std::get_if<double>(&value->value)) {
@@ -1480,6 +1850,7 @@ OfficeChart OfficeDocument::ResolveSheetChart(const OfficeChart& source) const {
         }
       });
     }
+    if (!series.waterfall_bases.empty() && !series.UpdateWaterfallBases()) return true;
     series.cached_na_blanks.clear();
     size_t count = std::max(series.values.size(), extent(series.category_source));
     visible.resize(std::max(visible.size(), count));

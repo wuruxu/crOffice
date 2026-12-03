@@ -1,5 +1,7 @@
 #include "crOffice/script/excel_range.h"
 
+#include "crOffice/engine/model.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -196,6 +198,23 @@ class RangeOperation {
       return base::Value(Headers(range, header + 1, range.last.row, names));
     }
     if (op == "excelQuery") return Query(range);
+    if (op == "excelReadPage") return ReadPage(range);
+    if (op == "excelClearConstants") {
+      std::vector<CellAddress> cells;
+      const auto& styles = model_.worksheet_styles[sheet_];
+      if (!model_.VisitStoredSheetCells(sheet_, range, [&](const Block& cell) {
+            const CellAddress at{cell.row, cell.column};
+            if (!HasExcelRowData(cell) || IsFormula(model_, cell) || model_.IsLookupChild(sheet_, at) ||
+                std::ranges::any_of(styles.data_tables, [&](const auto& entry) { return entry.second.results.Contains(at); }) ||
+                std::ranges::any_of(styles.array_results, [&](CellRange area) { return area.Contains(at); })) return true;
+            if (cells.size() == kMaxCells) return false;
+            cells.push_back(at);
+            return true;
+          })) return Fail("Clear at most 65536 populated cells at a time.");
+      for (const auto at : cells)
+        if (!Write(at, {}, CellInputType::kBlank)) return {};
+      return base::Value(true);
+    }
     if (op == "excelFind" || op == "excelReplace") return Search(range, op == "excelReplace");
     if (range.CellCount() > kMaxCells) return Fail("Use at most 65536 cells per edit or format read.");
     if (op == "excelFillFormula") {
@@ -271,7 +290,10 @@ class RangeOperation {
     return ids;
   }
 
+  using Row = std::map<int, SheetOperand>;
+  bool VisitRows(CellRange range, std::set<int> needed, base::FunctionRef<bool(int, Row&)> visit);
   Result Query(CellRange range);
+  Result ReadPage(CellRange range);
   Result Search(CellRange range, bool replace);
   Result Copy(CellRange destination);
 
@@ -284,79 +306,66 @@ class RangeOperation {
   std::string& error_;
 };
 
-Result RangeOperation::Query(CellRange range) {
-  const auto* metrics = req_.FindList("metrics");
-  const auto* filters = req_.FindList("conditions");
-  const auto value_col = req_.FindInt("valueColumn");
-  const auto group_col = req_.FindInt("groupColumn");
+bool RangeOperation::VisitRows(CellRange range, std::set<int> needed, base::FunctionRef<bool(int, Row&)> visit) {
+  const auto reject = [&](const char* reason) { error_ = reason; return false; };
   const auto valid = [&](int c) { return c >= range.first.column && c <= range.last.column; };
-  if (!metrics || metrics->empty() || metrics->size() > 6 || !value_col || !valid(*value_col) ||
-      (group_col && !valid(*group_col)) || !filters || filters->size() > 32) return Fail("Invalid query columns or metrics.");
-  bool needs_value = false;
-  for (const auto& item : *metrics) {
-    const auto* key = item.GetIfString();
-    if (!key || (*key != "sum" && *key != "count" && *key != "min" && *key != "max" &&
-                 *key != "rowCount" && *key != "average")) return Fail("Unknown summary metric.");
-    needs_value |= *key != "rowCount";
-  }
+  const auto* filters = req_.FindList("conditions");
+  if (!filters || filters->size() > 32) return reject("Invalid filter conditions.");
   std::vector<Condition> conditions;
-  std::set<int> needed;
-  if (needs_value) needed.insert(*value_col);
-  if (group_col) needed.insert(*group_col);
   for (const auto& item : *filters) {
     const auto* spec = item.GetIfDict();
-    if (!spec) return Fail("Invalid condition.");
+    if (!spec) return reject("Invalid condition.");
     const auto col = spec->FindInt("column");
     const auto* op = spec->FindString("op");
     const auto* raw = spec->Find("value");
-    if (!col || !valid(*col) || !op || !raw) return Fail("Invalid condition.");
+    if (!col || !valid(*col) || !op || !raw) return reject("Invalid condition.");
     SheetOperand value;
     if (raw->is_string()) value = base::UTF8ToUTF16(raw->GetString());
     else if (auto number = raw->GetIfDouble()) value = *number;
     else if (raw->is_bool()) value = raw->GetBool();
-    else if (!raw->is_none()) return Fail("Expected a scalar condition value.");
+    else if (!raw->is_none()) return reject("Expected a scalar condition value.");
     if (*op == "contains") {
-      if (!raw->is_string()) return Fail("contains requires a string.");
+      if (!raw->is_string()) return reject("contains requires a string.");
     } else if (*op != "eq" && *op != "ne") {
       if ((*op != "gt" && *op != "gte" && *op != "lt" && *op != "lte") ||
-          (!raw->is_string() && !raw->GetIfDouble())) return Fail("Invalid comparison.");
+          (!raw->is_string() && !raw->GetIfDouble())) return reject("Invalid comparison.");
     }
     needed.insert(*col);
     conditions.push_back({*col, *op, std::move(value)});
   }
-  std::map<SheetOperand, Statistics> groups;
-  if (!group_col) groups.try_emplace(SheetOperand{});
   std::map<int, SheetOperand> row;
   std::set<int> unavailable;
+  const bool visible = req_.FindBool("visibleRows").value_or(false);
   int current_row = 0;
+  bool hidden = false;
   bool populated = false;
-  size_t group_units = 0;
-  const SheetOperand blank;
   const auto finish_row = [&] {
     if (!populated) return true;
     for (const auto& condition : conditions)
       if (!unavailable.contains(condition.column) && !condition.Matches(row[condition.column])) return true;
+    // A matching lookahead row can start the next page even if a projected
+    // value there cannot be read. Filter values must still be known.
+    if (std::ranges::any_of(conditions, [&](const Condition& c) { return unavailable.contains(c.column); })) {
+      error_ = "Unavailable filter value on row " + base::NumberToString(current_row) + ".";
+      return false;
+    }
+    if (!visit(current_row, row)) return false;
     if (!unavailable.empty()) {
       error_ = "Unavailable or erroneous value at " + CellAddress{current_row, *unavailable.begin()}.Name() + ".";
       return false;
     }
-    const auto& key = group_col ? row[*group_col] : blank;
-    auto [it, inserted] = groups.try_emplace(key);
-    if (inserted) {
-      if (const auto* s = std::get_if<std::u16string>(&key)) group_units += s->size();
-      if (groups.size() > 65536 || group_units > kPayloadLimit / 2) return false;
-    }
-    it->second.Add(row[*value_col]);
     return true;
   };
   if (!req_.FindBool("empty").value_or(false) && !model_.VisitSheetCells(sheet_, range, [&](const Block& cell) {
         if (current_row != cell.row) {
           if (!finish_row()) return false;
           current_row = cell.row;
+          hidden = visible && model_.worksheet_styles[sheet_].RowHidden(current_row);
           row.clear();
           unavailable.clear();
           populated = false;
         }
+        if (hidden) return true;
         populated |= HasExcelRowData(cell);
         if (needed.contains(cell.column)) {
           auto v = ValueOf(model_, cell);
@@ -364,8 +373,81 @@ Result RangeOperation::Query(CellRange range) {
           else unavailable.insert(cell.column);
         }
         return true;
+      })) return false;
+  return finish_row();
+}
+
+Result RangeOperation::ReadPage(CellRange range) {
+  const auto* columns = req_.FindList("columns");
+  const auto limit = req_.FindInt("limit");
+  const auto cursor = req_.FindInt("cursor");
+  if (!columns || columns->empty() || columns->size() > 16384 || !limit || *limit < 1 ||
+      static_cast<size_t>(*limit) > kMaxCells / columns->size()) return Fail("Invalid projection or page size.");
+  if (cursor) {
+    if (*cursor < range.first.row || *cursor > range.last.row) return Fail("Page cursor outside the source range.");
+    range.first.row = *cursor;
+  }
+  std::vector<int> projection;
+  for (const auto& column : *columns) {
+    auto c = column.GetIfInt();
+    if (!c || *c < range.first.column || *c > range.last.column) return Fail("Invalid projection column.");
+    projection.push_back(*c);
+  }
+  base::ListValue rows;
+  std::optional<int> next;
+  size_t units = 0;
+  const bool complete = VisitRows(range, {projection.begin(), projection.end()}, [&](int number, Row& row) {
+    if (rows.size() == static_cast<size_t>(*limit)) { next = number; return false; }
+    size_t row_units = 0;
+    for (int col : projection)
+      if (const auto* text = std::get_if<std::u16string>(&row[col])) row_units += text->size();
+    if (units + row_units > kPayloadLimit / 2) {
+      if (rows.empty()) error_ = "Read fewer columns from this row.";
+      else next = number;
+      return false;
+    }
+    units += row_units;
+    base::ListValue values;
+    for (int col : projection) values.Append(Json(row[col]));
+    rows.Append(base::DictValue().Set("rowNumber", number).Set("values", std::move(values)));
+    return true;
+  });
+  if (!complete && !next) return Fail(error_.empty() ? "Cannot read worksheet rows." : error_);
+  return base::Value(base::DictValue().Set("rows", std::move(rows))
+      .Set("nextCursor", next ? base::Value(*next) : base::Value()));
+}
+
+Result RangeOperation::Query(CellRange range) {
+  const auto* metrics = req_.FindList("metrics");
+  const auto value_col = req_.FindInt("valueColumn");
+  const auto group_col = req_.FindInt("groupColumn");
+  const auto valid = [&](int c) { return c >= range.first.column && c <= range.last.column; };
+  if (!metrics || metrics->empty() || metrics->size() > 6 || !value_col || !valid(*value_col) ||
+      (group_col && !valid(*group_col))) return Fail("Invalid query columns or metrics.");
+  bool needs_value = false;
+  for (const auto& item : *metrics) {
+    const auto* key = item.GetIfString();
+    if (!key || (*key != "sum" && *key != "count" && *key != "min" && *key != "max" &&
+                 *key != "rowCount" && *key != "average")) return Fail("Unknown summary metric.");
+    needs_value |= *key != "rowCount";
+  }
+  std::set<int> needed;
+  if (needs_value) needed.insert(*value_col);
+  if (group_col) needed.insert(*group_col);
+  std::map<SheetOperand, Statistics> groups;
+  if (!group_col) groups.try_emplace(SheetOperand{});
+  size_t group_units = 0;
+  const SheetOperand blank;
+  if (!VisitRows(range, std::move(needed), [&](int row_number, Row& row) {
+        const auto& key = group_col ? row[*group_col] : blank;
+        auto [it, inserted] = groups.try_emplace(key);
+        if (inserted) {
+          if (const auto* text = std::get_if<std::u16string>(&key)) group_units += text->size();
+          if (groups.size() > 65536 || group_units > kPayloadLimit / 2) return false;
+        }
+        it->second.Add(row[*value_col]);
+        return true;
       })) return Fail(error_.empty() ? "Query exceeds the group limit." : error_);
-  if (!finish_row()) return Fail(error_.empty() ? "Query exceeds the group limit." : error_);
   base::ListValue rows;
   std::u16string preview;
   const bool needs_sum = std::ranges::any_of(*metrics, [](const base::Value& m) { return m.GetString() == "sum"; });
@@ -501,6 +583,113 @@ Result RangeOperation::Copy(CellRange destination) {
 }
 
 }  // namespace
+
+std::optional<SheetOperand> ExcelKeyValue(const OfficeDocument& model, const Block& cell) {
+  if (IsLiteralText(model, cell)) return cell.CellValueText();
+  return ValueOf(model, cell);
+}
+
+base::ListValue ExcelSelectionTables(const OfficeDocument& model, size_t sheet, base::span<const CellRange> areas) {
+  base::ListValue tables;
+  for (const auto& [id, table] : model.sheet_tables) {
+    if (table.sheet != sheet) continue;
+    std::vector<bool> selected(table.column_names.size(), false);
+    for (const auto& area : areas) {
+      if (area.first.row > table.range.last.row || area.last.row < table.range.first.row) continue;
+      const int left = std::max(area.first.column, table.range.first.column);
+      const int right = std::min(area.last.column, table.range.last.column);
+      for (int col = left; col <= right; ++col) selected[col - table.range.first.column] = true;
+    }
+    if (std::ranges::find(selected, true) == selected.end()) continue;
+    base::ListValue columns, selected_columns;
+    for (size_t i = 0; i < table.column_names.size(); ++i) {
+      columns.Append(table.column_names[i]);
+      if (selected[i]) selected_columns.Append(table.column_names[i]);
+    }
+    tables.Append(base::DictValue().Set("name", table.display_name).Set("address", Address(table.range))
+        .Set("columnNames", std::move(columns)).Set("selectedColumns", std::move(selected_columns)));
+  }
+  return tables;
+}
+
+// Read saved rules from the addressed table part. The calculation model folds
+// filter strings for matching and does not retain all of Excel's sort options.
+std::optional<base::Value> ReadTableRules(const OfficeDocument& model, const SheetTable& table,
+                                          bool sort, std::string& error) {
+  if (!model.snapshot) return {};
+  ooxml::Package package(*model.snapshot);
+  constexpr auto ns = ooxml::S;
+  auto* root = package.Part(table.part);
+  if (!root || !root->Is(ns, "table")) {
+    error = "Could not read the Excel table definition.";
+    return {};
+  }
+  auto flag = [](const ooxml::Node& node, const char* key) {
+    const auto raw = node.Attr(key);
+    return raw == "1" || raw == "true";
+  };
+  auto attributes = [](const ooxml::Node& node) {
+    base::DictValue values;
+    for (const auto& attr : node.attrs)
+      if (attr.uri.empty()) values.Set(attr.name, attr.value);
+    return values;
+  };
+  auto* filter = root->First(ns, "autoFilter");
+  if (sort) {
+    auto* state = filter ? filter->First(ns, "sortState") : nullptr;
+    if (!state) state = root->First(ns, "sortState");
+    if (!state) return base::Value();
+    const bool horizontal = flag(*state, "columnSort");
+    const auto area = CellRange::Parse(state->Attr("ref"));
+    const int first = table.range.first.row + table.headers, last = table.range.last.row - table.totals;
+    bool simple = !horizontal && !flag(*state, "caseSensitive") && state->Attr("sortMethod").empty() &&
+                  area && area->first.column == table.range.first.column && area->last.column == table.range.last.column &&
+                  area->first.row <= first && area->last.row >= last;
+    std::set<int> seen;
+    base::ListValue keys;
+    for (auto* key : state->All(ns, "sortCondition")) {
+      const auto range = CellRange::Parse(key->Attr("ref"));
+      const int col = range ? range->first.column - table.range.first.column : -1;
+      const bool named = !horizontal && col >= 0 && size_t(col) < table.column_names.size();
+      auto by = key->Attr("sortBy");
+      if (by.empty()) by = "value";
+      simple &= named && seen.insert(col).second && by == "value" && key->Attr("customList").empty() &&
+                key->Attr("dataOption").empty() &&
+                key->First(ns, "extLst") == nullptr;
+      keys.Append(base::DictValue().Set("column", named ? base::Value(table.column_names[col]) : base::Value())
+          .Set("order", flag(*key, "descending") ? "descending" : "ascending")
+          .Set("by", by).Set("attributes", attributes(*key)));
+    }
+    simple &= !keys.empty() && keys.size() < 64;
+    return base::Value(base::DictValue().Set("keys", std::move(keys)).Set("attributes", attributes(*state))
+        .Set("canExtend", simple && !state->First(ns, "extLst")));
+  }
+  base::ListValue rules;
+  if (filter) for (auto* item : filter->All(ns, "filterColumn")) {
+    int col;
+    if (!base::StringToInt(item->Attr("colId"), &col) || col < 0 || size_t(col) >= table.column_names.size()) {
+      error = "Invalid table filter column.";
+      return {};
+    }
+    for (const auto& rule : item->children) {
+      if (rule->name.empty() || rule->name.front() == '#') continue;
+      auto data = base::DictValue().Set("column", table.column_names[col])
+          .Set("kind", std::string(rule->Local())).Set("attributes", attributes(*rule));
+      base::ListValue values, details;
+      for (const auto& member : rule->children) {
+        if (member->name.empty() || member->name.front() == '#') continue;
+        if (member->Is(ns, "filter")) values.Append(ooxml::DecodeSheetString(member->Attr("val")));
+        else details.Append(base::DictValue().Set("kind", std::string(member->Local())).Set("attributes", attributes(*member)));
+      }
+      if (rule->Is(ns, "filters") && flag(*rule, "blank")) values.Append("");
+      data.Set("canExtendValues", rule->Is(ns, "filters") && details.empty() && !item->First(ns, "extLst"));
+      data.Set("values", std::move(values));
+      data.Set("details", std::move(details));
+      rules.Append(std::move(data));
+    }
+  }
+  return base::Value(std::move(rules));
+}
 
 std::optional<base::Value> RunExcelRangeOperation(OfficeDocument& model, const base::DictValue& request,
     Writes& writes, std::u16string& summary, std::string& error) {

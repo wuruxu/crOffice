@@ -381,10 +381,14 @@ std::unique_ptr<OfficeDocument> OfficeDocument::Open(const base::FilePath& sourc
 }
 
 std::unique_ptr<OfficeDocument> OfficeDocument::OpenChartWorkbook(std::shared_ptr<const PackageData> source, std::string part) {
+  return source ? ReadChartWorkbook(*source, part) : nullptr;
+}
+
+std::unique_ptr<OfficeDocument> OfficeDocument::ReadChartWorkbook(const PackageData& source, const std::string& part) {
   auto data = std::make_shared<PackageData>();
-  if (!source || !source->parts.contains(part) || source->PartSize(part) > kArchiveLimit) return nullptr;
+  if (!source.parts.contains(part) || source.PartSize(part) > kArchiveLimit) return nullptr;
   std::string storage;
-  const auto* bytes = source->ReadPart(part, storage);
+  const auto* bytes = source.ReadPart(part, storage);
   if (!bytes) return nullptr;
   if (bytes == &storage) data->original = std::move(storage);
   else data->original = *bytes;
@@ -392,7 +396,9 @@ std::unique_ptr<OfficeDocument> OfficeDocument::OpenChartWorkbook(std::shared_pt
   ooxml::Package package(*data);
   auto workbook = std::make_unique<OfficeDocument>();
   std::map<std::string, std::string> unused;
-  if (!package.Load() || package.signed_package || !ooxml::ReadModel(package, *workbook, {}, unused) ||
+  if (!package.Load() || package.signed_package ||
+      package.Type(package.main) != "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" ||
+      !ooxml::ReadModel(package, *workbook, {}, unused) ||
       workbook->format != "xlsx") return nullptr;
   workbook->snapshot = std::move(data);
   workbook->RecalculateOnOpen();
@@ -446,7 +452,7 @@ bool ooxml::WriteChartWorkbook(Package& package, const DocumentEdits::ChartWorkb
   bool linked = false;
   size_t point_count = 0;
   for (const auto& [path, part] : package.data->parts) {
-    if (!ContentType(package, path, "drawingml.chart")) continue;
+    if (!ContentType(package, path, "drawingml.chart") && package.Type(path) != "application/vnd.ms-office.chartex+xml") continue;
     auto* root = package.Part(path);
     if (!root || ChartWorkbookPart(package, path, root) != edit.part) continue;
     linked = true;
@@ -477,7 +483,8 @@ bool ooxml::WriteChartWorkbook(Package& package, const DocumentEdits::ChartWorkb
         if (touched) model.modified.insert(path);
         continue;
       }
-      if (node->Is(Ns::kChart, "strRef") || node->Is(Ns::kChart, "numRef") || node->Is(Ns::kChart2012, "datalabelsRange")) {
+      if (node->Is(Ns::kChart, "strRef") || node->Is(Ns::kChart, "numRef") || node->Is(Ns::kChart2012, "datalabelsRange") ||
+          ((node->Is(Ns::kChartEx, "numDim") || node->Is(Ns::kChartEx, "strDim")) && node->First(Ns::kChartEx, "f"))) {
         auto range = ChartSourceRange(node, values, 0);
         if (!range && node->Is(Ns::kChart2012, "datalabelsRange")) continue;  // Keep cached external labels.
         if (!range) return false;
@@ -519,7 +526,12 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ReviewPreview(std::shared_ptr<co
 
 std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_ptr<const PackageData> source,
     DocumentEdits changes, DocumentEdits action) {
-  if (!source || ((source->archive || source->archive_source) && !action.chart_workbook && !action.slide_action)) return nullptr;
+  auto tab_actions = std::exchange(action.tab_actions, {});
+  const bool slide_batch = !tab_actions.empty() && std::ranges::all_of(tab_actions, [](const auto& item) {
+    return std::holds_alternative<DocumentEdits::SlideAction>(item);
+  });
+  if (!source || ((source->archive || source->archive_source) && !action.chart_workbook && !action.slide_action && action.shape_fills.empty() && action.shape_offsets.empty() && !slide_batch))
+    return nullptr;
   auto data = std::make_shared<PackageData>();
   data->parts = source->parts;
   data->archive_source = source->archive ? source : source->archive_source;
@@ -547,14 +559,29 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
     const auto& edit = *action.slide_action;
     edited_slide = edit.kind == DocumentEdits::SlideAction::Kind::kMove ? edit.destination : edit.slide;
   }
-  const auto sheet_action = action.sheet_action;
+  auto sheet_action = action.sheet_action;
+  bool moved_sheet = sheet_action && sheet_action->kind == DocumentEdits::SheetAction::Kind::kMove;
+  const bool reordered_chapters = !action.chapter_moves.empty();
   const bool refreshed_contents = action.toc.has_value();
   const bool refreshed_pivots = action.refresh_pivots;
   const auto filter_sheet = action.filter ? std::optional(action.filter->sheet) : std::nullopt;
   const auto extended = action.extend_table;
   const auto pivot_sheet = action.pivot_sheet;
   changed = false;
-  if (!apply(std::move(action))) return nullptr;
+  if ((!action.empty() || tab_actions.empty()) && !apply(std::move(action))) return nullptr;
+  for (auto& tab : tab_actions) {
+    DocumentEdits step;
+    if (auto* sheet = std::get_if<DocumentEdits::SheetAction>(&tab)) {
+      moved_sheet |= sheet->kind == DocumentEdits::SheetAction::Kind::kMove;
+      sheet_action = *sheet;
+      step.sheet_action = std::move(*sheet);
+    } else {
+      auto& slide = std::get<DocumentEdits::SlideAction>(tab);
+      edited_slide = slide.kind == DocumentEdits::SlideAction::Kind::kMove ? slide.destination : slide.slide;
+      step.slide_action = std::move(slide);
+    }
+    if (!apply(std::move(step))) return nullptr;
+  }
   auto result = std::make_unique<OfficeDocument>();
   if (!changed) return result;
   std::map<std::string, std::string> unused;
@@ -564,6 +591,7 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
   result->snapshot = std::move(data);
   if (result->format == "xlsx") result->IndexFormulaDependencies();
   result->updated_contents = refreshed_contents;
+  result->chapters_reordered = reordered_chapters;
   if (sheet_action && sheet_action->kind != DocumentEdits::SheetAction::Kind::kHide)
     result->editor_sheet = sheet_action->kind == DocumentEdits::SheetAction::Kind::kMove ?
         sheet_action->destination : sheet_action->sheet;
@@ -571,7 +599,7 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
   if (filter_sheet) result->opening_sheet = filter_sheet;
   if (pivot_sheet) result->opening_sheet = pivot_sheet;
   if (extended) result->opening_sheet = extended->first;
-  if ((refreshed_pivots || filter_sheet || extended || (sheet_action && sheet_action->kind == DocumentEdits::SheetAction::Kind::kMove)) && !result->manual_calculation) result->RecalculateWorkbook(true);
+  if ((refreshed_pivots || filter_sheet || extended || moved_sheet) && !result->manual_calculation) result->RecalculateWorkbook(true);
   ++result->calculation_generation_;
   return result;
 }
@@ -591,11 +619,14 @@ SaveResult OfficeDocument::Write(std::shared_ptr<const PackageData> snapshot, ba
   if (!expected) return {};
   std::map<std::string, std::string> replacements;
   std::set<std::string> removed;
+  base::Time word_save_time;
   if (!changes.empty() || !fields.empty()) {
     OfficeDocument model;
     ooxml::Package package(*snapshot);
-    if (!package.Load() || package.signed_package ||
-        !ooxml::ReadModel(package, model, std::move(changes), replacements, fields)) return {};
+    if (!package.Load() || package.signed_package) return {};
+    if (ooxml::ContentType(package, package.main, "wordprocessingml.document.main"))
+      model.last_word_save = word_save_time = base::Time::Now();
+    if (!ooxml::ReadModel(package, model, std::move(changes), replacements, fields)) return {};
     removed = std::move(package.removed_parts);
   }
   base::FilePath temp;
@@ -612,7 +643,7 @@ SaveResult OfficeDocument::Write(std::shared_ptr<const PackageData> snapshot, ba
   if (!current->empty() && (!base::GetPosixFilePermissions(destination, &mode) ||
                             !base::SetPosixFilePermissions(temp, mode & 0777))) return {};
   if (!base::ReplaceFile(temp, destination, nullptr)) return {};
-  return {std::move(*digest), false};
+  return {std::move(*digest), false, word_save_time};
 }
 
 namespace ooxml {
