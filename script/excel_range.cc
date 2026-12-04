@@ -215,7 +215,8 @@ bool VisitRows(const OfficeDocument& model, const base::DictValue& request, size
         if (current_row != cell.row) {
           if (!finish_row()) return false;
           current_row = cell.row;
-          hidden = visible && model.worksheet_styles[sheet].RowHidden(current_row);
+          hidden = visible && (model.worksheet_styles[sheet].RowHidden(current_row) ||
+                               model.worksheet_styles[sheet].filtered_rows.contains(current_row));
           row.clear();
           unavailable.clear();
           populated = false;
@@ -306,6 +307,7 @@ class RangeOperation {
     if (op == "excelFormulaErrors") return FormulaErrors(range);
     if (op == "excelDataValidation") return DataValidation(range);
     if (op == "excelQuery") return Query(range);
+    if (op == "excelCrossTab") return CrossTab(range);
     if (op == "excelReadPage") return ReadPage(range);
     if (op == "excelClearConstants") {
       std::vector<CellAddress> cells;
@@ -418,6 +420,7 @@ class RangeOperation {
   }
 
   Result Query(CellRange range);
+  Result CrossTab(CellRange range);
   Result AdjustDecimals(CellRange range);
   Result ConditionalFormats(CellRange range);
   Result Hyperlinks(CellRange range);
@@ -586,6 +589,59 @@ Result RangeOperation::ReadPage(CellRange range) {
   if (!complete && !next) return Fail(error_.empty() ? "Cannot read worksheet rows." : error_);
   return base::Value(base::DictValue().Set("rows", std::move(rows))
       .Set("nextCursor", next ? base::Value(*next) : base::Value()));
+}
+
+Result RangeOperation::CrossTab(CellRange range) {
+  const auto row_col = req_.FindInt("rowColumn"), col_col = req_.FindInt("groupColumn");
+  const auto amount = req_.FindInt("valueColumn");
+  const auto* name = req_.FindString("rowName");
+  const auto* metric = req_.FindString("metric");
+  auto valid = [&](std::optional<int> col) {
+    return col && *col >= range.first.column && *col <= range.last.column;
+  };
+  if (!name || !metric || !valid(row_col) || !valid(col_col) ||
+      !((*metric == "rowCount" && !amount) || (*metric == "sum" && valid(amount))))
+    return Fail("Invalid cross-tab columns or metric.");
+  std::set<int> needed{*row_col, *col_col};
+  if (amount) needed.insert(*amount);
+  std::map<SheetOperand, size_t> rows, columns;
+  size_t units = name->size();
+  auto index = [&](auto& keys, const SheetOperand& key) {
+    auto [it, added] = keys.try_emplace(key, keys.size());
+    if (added) {
+      if (const auto* text = std::get_if<std::u16string>(&key)) units += text->size() * sizeof(char16_t);
+    }
+    return it->second;
+  };
+  std::map<std::pair<size_t, size_t>, long double> totals;
+  if (!VisitRows(model_, req_, sheet_, error_, range, std::move(needed), [&](int, Row& row) {
+        const size_t r = index(rows, row[*row_col]);
+        const size_t c = index(columns, row[*col_col]);
+        if (columns.size() >= 16384 || rows.size() + 1 > kMaxCells / (columns.size() + 1) ||
+            units > kPayloadLimit) return false;
+        auto& total = totals[{r, c}];
+        if (!amount) ++total;
+        else if (const auto* n = std::get_if<double>(&row[*amount])) total += *n;
+        return true;
+      })) return Fail(error_.empty() ? "The cross-tab exceeds the worksheet output limit." : error_);
+  base::ListValue matrix, header;
+  header.Append(*name);
+  for (size_t i = 0; i < columns.size(); ++i) header.Append(base::Value());
+  for (const auto& [key, c] : columns) header[c + 1] = Json(key);
+  matrix.Append(std::move(header));
+  for (size_t i = 0; i < rows.size(); ++i) {
+    base::ListValue line;
+    line.Append(base::Value());
+    for (size_t j = 0; j < columns.size(); ++j) line.Append(0);
+    matrix.Append(std::move(line));
+  }
+  for (const auto& [key, r] : rows) matrix[r + 1].GetList()[0] = Json(key);
+  for (const auto& [position, total] : totals) {
+    const double value = static_cast<double>(total);
+    if (!std::isfinite(value)) return Fail("Summary exceeds the numeric range.");
+    matrix[position.first + 1].GetList()[position.second + 1] = base::Value(value);
+  }
+  return base::Value(std::move(matrix));
 }
 
 Result RangeOperation::Query(CellRange range) {

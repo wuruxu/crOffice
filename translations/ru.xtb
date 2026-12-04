@@ -289,4 +289,15 @@
   <translation id="5481539921575269612">Выберите допустимое имя листа.</translation>
   <translation id="5064534365079767140">Лист с таким именем уже существует.</translation>
   <translation id="854609631827110050">Перед вставкой таблицы поместите курсор в редактируемый абзац основного текста.</translation>
+  <translation id="7613313948474091755">✦ ИИ</translation>
+  <translation id="4478756138087737256">ИИ · Добавлено строк: <ph name="ROWS"/> · Изменено ячеек: <ph name="CELLS"/> · Абзацев: <ph name="PARAGRAPHS"/></translation>
+  <translation id="1483493594462132177">Отправить</translation>
+  <translation id="3509422916887294698">Применение изменений…</translation>
+  <translation id="4821701167830068608">Изменения отменены.</translation>
+  <translation id="2738689051722586841">Новый документ создан.</translation>
+  <translation id="970802306117091916">Показать последнее изменение</translation>
+  <translation id="1993115895145959218">Изменений: <ph name="TOTAL"/> · На экране: <ph name="VISIBLE"/></translation>
+  <translation id="3642079249143887569">Пароль для изменения диапазона</translation>
+  <translation id="6815044817642927100">Неверный пароль диапазона</translation>
+  <translation id="6736494162504728073">Не удалось обновить заметку.</translation>
 </translationbundle>

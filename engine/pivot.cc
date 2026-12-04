@@ -174,7 +174,7 @@ double BinCoordinate(double delta, double interval) {
 
 struct RangeGroup {
   size_t source;
-  enum class Unit { kMonth, kQuarter, kYear, kDays, kCalendarDay, kRange } unit;
+  enum class Unit { kMonth, kQuarter, kYear, kDays, kCalendarDay, kHour, kMinute, kSecond, kRange } unit;
   double start, end;
   int first_year;
   std::vector<SheetOperand> labels;
@@ -835,6 +835,9 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
     if (group_by == "months") unit = RangeGroup::Unit::kMonth;
     else if (group_by == "quarters") unit = RangeGroup::Unit::kQuarter;
     else if (group_by == "years") unit = RangeGroup::Unit::kYear;
+    else if (group_by == "hours") unit = RangeGroup::Unit::kHour;
+    else if (group_by == "minutes") unit = RangeGroup::Unit::kMinute;
+    else if (group_by == "seconds") unit = RangeGroup::Unit::kSecond;
     else if (days) unit = RangeGroup::Unit::kDays;
     else if (numeric) unit = RangeGroup::Unit::kRange;
     else return false;
@@ -868,6 +871,8 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
         unit = RangeGroup::Unit::kCalendarDay;
       else if (buckets != span) return false;
     } else if (buckets != (unit == RangeGroup::Unit::kYear ? old_last - old_year + 1 :
+                           unit == RangeGroup::Unit::kHour ? 24 :
+                           unit == RangeGroup::Unit::kMinute || unit == RangeGroup::Unit::kSecond ? 60 :
                            unit == RangeGroup::Unit::kQuarter ? 4 : 12)) return false;
     int prepend = 0, append = 0;
     if ((use_start || use_end) && range->cells.Height() > 1) {
@@ -916,7 +921,8 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
           auto iso = ExcelTimestamp(value, model.doc->date1904);
           if (!iso) return false;
           props->SetAttr(lower ? "startDate" : "endDate", *iso);
-          label = iso->substr(0, 10);
+          label = (unit == RangeGroup::Unit::kHour || unit == RangeGroup::Unit::kMinute ||
+                   unit == RangeGroup::Unit::kSecond) ? *iso : iso->substr(0, 10);
         }
         auto* endpoint = lower ? members.front() : members.back();
         const char sign = lower ? '<' : '>';
@@ -1033,7 +1039,7 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   if (!ReadAxis(table, "rowFields", "rowItems", fields, measures.size(), row_aggregation, rows) ||
       !ReadAxis(table, "colFields", "colItems", fields, measures.size(), row_aggregation, cols) ||
       (rows.three_levels && std::ranges::any_of(measures, [&](const Measure& m) {
-        if (!m.display.empty() && m.display != "normal" && m.display != "percentOfTotal" && m.display != "percentOfParentRow") return true;
+        if (!m.display.empty() && m.display != "normal" && m.display != "percentOfTotal" && m.display != "percentOfCol" && m.display != "percentOfRow" && m.display != "percentOfParentRow") return true;
         const auto subtotal = SubtotalItemType(m.aggregation.empty() ? std::string_view("sum") : std::string_view(m.aggregation));
         return std::ranges::any_of(rows.three_levels->subtotal_types, [&](const auto& type) {
           return !type.empty() && type != "default" && type != subtotal;
@@ -1521,6 +1527,14 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
           const auto date = ExcelCalendarDate(position, model.doc->date1904);
           const sys_days leap_day(year(2000) / date.month() / date.day());
           key = !model.doc->date1904 && position == 60 ? 60 : 1 + (leap_day - sys_days(year(2000)/1/1)).count();
+        } else if (dates.unit == RangeGroup::Unit::kHour || dates.unit == RangeGroup::Unit::kMinute ||
+                   dates.unit == RangeGroup::Unit::kSecond) {
+          // Recover the clock component without losing a second to serial-date roundoff.
+          const double clock = (position - std::floor(position)) * 86400.;
+          const double roundoff = (std::nextafter(position, position + 1.) - position) * 43200.;
+          const int seconds = std::min(86399, base::ClampFloor(std::nextafter(clock + roundoff, clock + 1.)));
+          key = 1 + (dates.unit == RangeGroup::Unit::kHour ? seconds / 3600 :
+                     dates.unit == RangeGroup::Unit::kMinute ? seconds / 60 % 60 : seconds % 60);
         } else if (dates.unit == RangeGroup::Unit::kRange || dates.unit == RangeGroup::Unit::kDays) {
           const double offset = BinCoordinate(position - dates.start, dates.interval);
           key = 1 + std::min(base::ClampFloor(offset), static_cast<int>(dates.labels.size()) - 3);

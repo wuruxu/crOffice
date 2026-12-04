@@ -289,4 +289,15 @@
   <translation id="5481539921575269612">Escolha um nome válido para a planilha.</translation>
   <translation id="5064534365079767140">Já existe uma planilha com esse nome.</translation>
   <translation id="854609631827110050">Posicione o cursor em um parágrafo editável do corpo do documento antes de inserir uma tabela.</translation>
+  <translation id="7613313948474091755">✦ IA</translation>
+  <translation id="4478756138087737256">IA · Linhas adicionadas: <ph name="ROWS"/> · Células editadas: <ph name="CELLS"/> · Parágrafos: <ph name="PARAGRAPHS"/></translation>
+  <translation id="1483493594462132177">Enviar</translation>
+  <translation id="3509422916887294698">Aplicando a edição…</translation>
+  <translation id="4821701167830068608">Edição cancelada.</translation>
+  <translation id="2738689051722586841">Novo documento criado.</translation>
+  <translation id="970802306117091916">Ver a última alteração</translation>
+  <translation id="1993115895145959218">Alterações: <ph name="TOTAL"/> · Na tela: <ph name="VISIBLE"/></translation>
+  <translation id="3642079249143887569">Senha para editar este intervalo</translation>
+  <translation id="6815044817642927100">Senha do intervalo incorreta</translation>
+  <translation id="6736494162504728073">Não foi possível atualizar a nota.</translation>
 </translationbundle>

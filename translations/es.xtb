@@ -289,4 +289,15 @@
   <translation id="5481539921575269612">Elige un nombre de hoja válido.</translation>
   <translation id="5064534365079767140">Ya existe una hoja con ese nombre.</translation>
   <translation id="854609631827110050">Coloca el cursor en un párrafo editable del cuerpo del documento antes de insertar una tabla.</translation>
+  <translation id="7613313948474091755">✦ IA</translation>
+  <translation id="4478756138087737256">IA · Filas añadidas: <ph name="ROWS"/> · Celdas editadas: <ph name="CELLS"/> · Párrafos: <ph name="PARAGRAPHS"/></translation>
+  <translation id="1483493594462132177">Enviar</translation>
+  <translation id="3509422916887294698">Aplicando la modificación…</translation>
+  <translation id="4821701167830068608">Modificación cancelada.</translation>
+  <translation id="2738689051722586841">Se ha creado un documento nuevo.</translation>
+  <translation id="970802306117091916">Ver el último cambio</translation>
+  <translation id="1993115895145959218">Cambios: <ph name="TOTAL"/> · En pantalla: <ph name="VISIBLE"/></translation>
+  <translation id="3642079249143887569">Contraseña para editar este rango</translation>
+  <translation id="6815044817642927100">La contraseña del rango es incorrecta</translation>
+  <translation id="6736494162504728073">No se pudo actualizar la nota.</translation>
 </translationbundle>

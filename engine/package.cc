@@ -376,12 +376,12 @@ std::unique_ptr<OfficeDocument> OfficeDocument::Open(const base::FilePath& sourc
     return nullptr;
   }
   document->snapshot = data;
+  document->path = source.empty() ? source : base::MakeAbsoluteFilePathNoResolveSymbolicLinks(source).value_or(source);
   if (document->update_fields_on_open || document->has_property_fields)
     document->UpdateWordFields(false, !document->update_fields_on_open);
   if (document->format == "xlsx") document->RecalculateOnOpen();
   if (document->format == "pptx") ReadBulletSizes(*data, *document);
   document->digest = base::HexEncode(crypto::hash::Sha256(data->original));
-  document->path = source;
   return document;
 }
 
@@ -494,7 +494,7 @@ bool ooxml::WriteChartWorkbook(Package& package, const DocumentEdits::ChartWorkb
         if (!range && node->Is(Ns::kChart2012, "datalabelsRange")) continue;  // Keep cached external labels.
         if (!range) return false;
         const auto& cells = range->cells;
-        point_count += 1 + cells.last.row - cells.first.row + cells.last.column - cells.first.column;
+        point_count += cells.CellCount();
         if (point_count > 4 * kMaxDocumentBlocks) return false;
         model.chart_sources.emplace(node, Model::ChartSource{path, node, *range});
       } else for (const auto& child : node->children) pending.push_back(child.get());
@@ -536,7 +536,7 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
   const bool slide_batch = !tab_actions.empty() && std::ranges::all_of(tab_actions, [](const auto& item) {
     return std::holds_alternative<DocumentEdits::SlideAction>(item);
   });
-  if (!source || ((source->archive || source->archive_source) && action.chart_workbooks.empty() && !action.slide_action && action.shape_fills.empty() && action.shape_offsets.empty() && action.picture_sizes.empty() && !slide_batch))
+  if (!source || ((source->archive || source->archive_source) && action.chart_workbooks.empty() && !action.slide_action && !action.note_text && action.shape_fills.empty() && action.shape_offsets.empty() && action.picture_sizes.empty() && !slide_batch))
     return nullptr;
   auto data = std::make_shared<PackageData>();
   data->parts = source->parts;
@@ -544,11 +544,15 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
   data->replaced_parts = source->replaced_parts;
   // Read the action against a snapshot containing all pending cell or text edits.
   bool changed = false;
+  std::set<std::pair<size_t, int>> inserted_word_rows;
+  const auto grants = changes.range_grants;
   auto apply = [&](DocumentEdits edits) {
+    edits.range_grants = grants;
     ooxml::Package package(*data);
     OfficeDocument model;
     std::map<std::string, std::string> parts;
     if (!package.Load() || package.signed_package || !ooxml::ReadModel(package, model, std::move(edits), parts)) return false;
+    inserted_word_rows = std::move(model.inserted_word_rows);
     for (const auto& name : package.removed_parts) data->parts.erase(name);
     for (auto& [name, bytes] : parts) {
       auto& part = data->parts[name];
@@ -561,6 +565,8 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
   };
   if (!changes.empty() && !apply(std::move(changes))) return nullptr;
   std::optional<size_t> edited_slide;
+  if (action.note_text && action.note_text->first.kind == NoteKind::kSpeaker)
+    edited_slide = action.note_text->first.id;
   if (action.slide_action) {
     const auto& edit = *action.slide_action;
     edited_slide = edit.kind == DocumentEdits::SlideAction::Kind::kMove ? edit.destination : edit.slide;
@@ -595,10 +601,13 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
   if (!changed) return result;
   std::map<std::string, std::string> unused;
   ooxml::Package package(*data);
-  if (!package.Load() || !ooxml::ReadModel(package, *result, {}, unused)) return nullptr;
+  DocumentEdits session;
+  session.range_grants = grants;
+  if (!package.Load() || !ooxml::ReadModel(package, *result, std::move(session), unused)) return nullptr;
   if (result->format == "pptx") ReadBulletSizes(*data, *result);
   result->snapshot = std::move(data);
   if (result->format == "xlsx") result->IndexFormulaDependencies();
+  if (!reordered_chapters && !refreshed_contents) result->inserted_word_rows = std::move(inserted_word_rows);
   result->updated_contents = refreshed_contents;
   result->chapters_reordered = reordered_chapters;
   if (sheet_action && sheet_action->kind != DocumentEdits::SheetAction::Kind::kHide)
@@ -615,8 +624,9 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
 
 SaveResult OfficeDocument::Write(std::shared_ptr<const PackageData> snapshot, base::FilePath source,
                                 base::FilePath destination, std::string expected_digest,
-                                DocumentEdits changes, WordFieldValues fields) {
+                                DocumentEdits changes, WordFieldValues fields, bool refresh_file_name) {
   if (destination.empty()) return {};
+  const auto display_path = base::MakeAbsoluteFilePathNoResolveSymbolicLinks(destination).value_or(destination);
   auto existing = base::MakeAbsoluteFilePath(destination);
   if (!existing.empty()) destination = existing;
   struct stat src, dst;
@@ -629,8 +639,9 @@ SaveResult OfficeDocument::Write(std::shared_ptr<const PackageData> snapshot, ba
   std::map<std::string, std::string> replacements;
   std::set<std::string> removed;
   base::Time word_save_time;
-  if (!changes.empty() || !fields.empty()) {
+  if (!changes.empty() || !fields.empty() || refresh_file_name) {
     OfficeDocument model;
+    model.path = display_path;
     ooxml::Package package(*snapshot);
     if (!package.Load() || package.signed_package) return {};
     if (ooxml::ContentType(package, package.main, "wordprocessingml.document.main"))

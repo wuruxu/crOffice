@@ -293,9 +293,9 @@ bool ParseParagraph(const base::DictValue& dict, ParagraphPatch& patch) {
 class Session {
  public:
   Session(std::map<size_t, Block> blocks, std::unique_ptr<OfficeDocument> model, WordScriptPage page,
-          Cursor cursor, std::optional<CharacterFormat> typing, std::unique_ptr<gfx::FontList> default_font)
+          Cursor cursor, std::optional<CharacterFormat> typing, std::unique_ptr<gfx::FontList> default_font, bool codex)
       : blocks_(std::move(blocks)), model_(std::move(model)), page_(std::move(page)), default_font_(std::move(default_font)),
-        next_id_(blocks_.empty() ? 0 : blocks_.rbegin()->first + 1), cursor_(cursor), typing_(std::move(typing)) {
+        track_ranges_(codex && model_->format == "docx"), next_id_(blocks_.empty() ? 0 : blocks_.rbegin()->first + 1), cursor_(cursor), typing_(std::move(typing)) {
     if (model_->format == "pptx") {
       live_offsets_ = model_->shape_offsets;
       std::set<int> seen;
@@ -365,6 +365,7 @@ class Session {
     }
     base::ListValue areas;
     for (const auto& area : page_.sheet_selection_areas) areas.Append(area.first.Name() + ":" + area.last.Name());
+    if (!page_.selected_chart_id.empty()) out.Set("selectedChartId", page_.selected_chart_id);
     out.Set("selectionAreas", std::move(areas));
     out.Set("sheets", std::move(sheets));
     out.Set("sheetCount", static_cast<int>(model_->sections.size()));
@@ -387,12 +388,23 @@ class Session {
   DocumentScriptResult Finish(std::string error) {
     if (!error.empty()) result_.error = std::move(error);
     if (result_.error.empty()) {
+      result_.report_only = !result_.report.empty() && !has_writes_;
       for (size_t id = 0; id < model_->checkboxes.size(); ++id) {
         const auto& field = model_->checkboxes[id];
         if (field.original != field.current) result_.form_values.emplace(id, field.current);
       }
       for (const auto& part : changed_stories_)
         result_.word_edits.stories.parts.emplace(part, std::move(model_->word_stories.at(part)));
+      for (auto& [id, ranges] : result_.word_feedback_ranges) {
+        std::ranges::sort(ranges);
+        size_t count = 0;
+        for (gfx::Range range : ranges) {
+          if (count && (range == ranges[count - 1] || range.start() < ranges[count - 1].end())) {
+            ranges[count - 1].set_end(std::max(ranges[count - 1].end(), range.end()));
+          } else ranges[count++] = range;
+        }
+        ranges.resize(count);
+      }
       result_.cursor = cursor_;
       result_.typing = std::move(typing_);
       for (const auto& [action, first] : appended_cells_) {
@@ -614,6 +626,37 @@ class Session {
       }
       return output + pos - old;
     };
+    if (track_ranges_ && id < original_count_) {
+      auto& previous = result_.word_feedback_ranges[id];
+      std::vector<gfx::Range> written;
+      written.reserve(matches.size());
+      size_t old_end = 0, new_end = 0;
+      for (const auto& match : matches) {
+        const size_t start = new_end + match.start() - old_end;
+        new_end = start + length;
+        old_end = match.end();
+        written.emplace_back(start, new_end);
+      }
+      // Earlier operations used the coordinates before this batch. Translate
+      // their endpoints without rescanning every match for every endpoint.
+      auto translate = [&](size_t pos, bool right) -> size_t {
+        auto next = std::ranges::upper_bound(matches, pos, {}, &gfx::Range::start);
+        if (next == matches.begin()) return pos;
+        const size_t i = next - matches.begin() - 1;
+        if (pos == matches[i].start())
+          return right && matches[i].is_empty() ? written[i].end() : written[i].start();
+        if (pos < matches[i].end()) return right ? written[i].start() : written[i].end();
+        return written[i].end() + pos - matches[i].end();
+      };
+      for (auto& range : previous) {
+        // An insertion at an adjacent boundary belongs to the new change.
+        const size_t start = translate(range.start(), true);
+        const size_t end = translate(range.end(), false);
+        range = gfx::Range(std::min(start, end), std::max(start, end));
+      }
+      if (previous.empty()) previous = std::move(written);
+      else previous.insert(previous.end(), written.begin(), written.end());
+    }
     if (id == cursor_.block) {
       cursor_.selection = gfx::Range(remap(cursor_.selection.start(), false), remap(cursor_.selection.end(), false));
       typing_.reset();
@@ -662,16 +705,18 @@ class Session {
       return Fail("Search and replacement must be single-line text.");
     const auto* options = req.FindDict("options");
     std::string occurrence = "all";
-    bool whole_word = false;
+    bool whole_word = false, match_case = true;
     if (options) {
       for (const auto [key, value] : *options) {
         if (key == "wholeWord" && value.is_bool()) whole_word = value.GetBool();
+        else if (key == "matchCase" && value.is_bool() && model_->format == "docx") match_case = value.GetBool();
         else if (key == "occurrence" && value.is_string()) occurrence = value.GetString();
         else return Fail("Unknown replacement option.");
       }
       if (occurrence != "all" && occurrence != "first" && occurrence != "even" && occurrence != "odd")
         return Fail("Unknown occurrence filter.");
     }
+    const auto pattern = match_case ? needle : base::i18n::FoldCase(needle);
     size_t matched = 0, replaced = 0;
     Ranges targets;
     std::optional<std::vector<size_t>> chapter_ids;
@@ -730,8 +775,31 @@ class Session {
       }
       auto scan = [&](size_t begin, size_t end) {
         const auto segment = std::u16string_view(text).substr(begin, end - begin);
-        for (size_t pos = 0; (pos = segment.find(needle, pos)) != segment.npos; pos += needle.size()) {
-          const size_t start = begin + pos, stop = start + needle.size();
+        std::u16string folded;
+        std::vector<size_t> offsets;
+        auto haystack = segment;
+        if (!match_case) {
+          offsets.push_back(0);
+          for (size_t i = 0; i < segment.size();) {
+            const size_t length = U16_IS_LEAD(segment[i]) && i + 1 < segment.size() &&
+                U16_IS_TRAIL(segment[i + 1]) ? 2 : 1;
+            if (segment[i] < 128) folded.push_back(base::ToLowerASCII(segment[i]));
+            else folded += base::i18n::FoldCase(segment.substr(i, length));
+            i += length;
+            offsets.resize(folded.size() + 1, std::u16string_view::npos);
+            offsets.back() = i;
+          }
+          haystack = folded;
+        }
+        for (size_t pos = 0; (pos = haystack.find(pattern, pos)) != haystack.npos;) {
+          const size_t after = pos + pattern.size();
+          if (!match_case && (offsets[pos] == segment.npos || offsets[after] == segment.npos)) {
+            ++pos;
+            continue;
+          }
+          const size_t start = begin + (match_case ? pos : offsets[pos]);
+          const size_t stop = begin + (match_case ? after : offsets[after]);
+          pos = after;
           if (boundaries && !(boundaries->IsStartOfWord(start) && boundaries->IsEndOfWord(stop))) continue;
           ++matched;
           if ((occurrence == "first" && matched != 1) || (occurrence == "even" && matched % 2) ||
@@ -750,12 +818,25 @@ class Session {
       if (matches.empty()) continue;
       if (!replacement_arg) {
         for (const auto& match : matches) found.Append(Target(id, match));
-      } else if (needle != replacement) {
+      } else {
+        std::erase_if(matches, [&](gfx::Range match) {
+          return std::u16string_view(text).substr(match.start(), match.length()) == replacement;
+        });
+        if (matches.empty()) continue;
         if (!block.editable) return Fail("A match is in a read-only paragraph.", IDS_CROFFICE_SCRIPT_READ_ONLY);
-        if (replacement.size() > needle.size()) {
-          const size_t growth = replacement.size() - needle.size();
-          if (matches.size() > remaining_growth_ / growth) return Fail("The replacement exceeds the script text limit.");
-          remaining_growth_ -= matches.size() * growth;
+        size_t offset = 0;
+        auto match = matches.begin();
+        for (const auto& run : block.runs) {
+          while (match != matches.end() && match->end() <= offset) ++match;
+          offset += run.text.size();
+          if (match != matches.end() && match->start() < offset && !run.text.empty() && run.IsProtectedField())
+            return Fail("A match is in protected text.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+        }
+        for (const auto& span : matches) {
+          if (replacement.size() <= span.length()) continue;
+          const size_t growth = replacement.size() - span.length();
+          if (growth > remaining_growth_) return Fail("The replacement exceeds the script text limit.");
+          remaining_growth_ -= growth;
         }
         OfficeDocument::RewriteRanges(block, matches, replacement, nullptr);
         TextChanged(id, matches, replacement.size());
@@ -1016,18 +1097,44 @@ class Session {
   }
 
   std::optional<base::Value> ReadSheetRange(const base::DictValue& req, size_t sheet, CellRange range, bool paged) {
-    const int width = range.Width(), last_row = range.last.row;
-    const int max_rows = 65536 / width;
-    if (paged) {
-      const int first = req.FindInt("cursor").value_or(range.first.row);
-      const int limit = req.FindInt("limit").value_or(std::min(256, max_rows));
-      if (first < range.first.row || first > last_row || limit < 1 || limit > max_rows)
-        return Fail("Specify a cursor within the range and at most 65536 cells per page.");
-      range.first.row = first;
-      range.last.row = std::min(last_row, first + limit - 1);
+    const bool visible = paged && req.FindBool("visibleOnly").value_or(false);
+    const auto& styles = model_->worksheet_styles.at(sheet);
+    std::vector<int> columns;
+    base::ListValue column_addresses;
+    for (int col = range.first.column; col <= range.last.column; ++col) {
+      if (visible) {
+        const auto hidden = styles.hidden_columns.lower_bound(col);
+        if (hidden != styles.hidden_columns.end() && hidden->second <= col) continue;
+        auto name = CellAddress{1, col}.Name();
+        name.pop_back();
+        column_addresses.Append(std::move(name));
+      }
+      columns.push_back(col);
     }
-    const int height = range.last.row - range.first.row + 1;
-    if (height > max_rows) return Fail("Read at most 65536 cells per range or use readPage.");
+    const int width = columns.size();
+    const int max_rows = width ? 65536 / width : 65536;
+    const int first = paged ? req.FindInt("cursor").value_or(range.first.row) : range.first.row;
+    const int limit = paged ? req.FindInt("limit").value_or(std::min(256, max_rows)) : range.last.row - first + 1;
+    if (first < range.first.row || first > range.last.row || limit < 1 || limit > max_rows)
+      return Fail("Specify a cursor within the range and at most 65536 cells per page.");
+    std::vector<int> row_numbers;
+    int next = first;
+    while (width && next <= range.last.row) {
+      if (visible && styles.RowHidden(next)) {
+        next = std::max(next + 1, styles.row_geometry.RowAtOffset(styles.row_geometry.Offset(next)));
+        continue;
+      }
+      if (visible && styles.filtered_rows.contains(next)) { ++next; continue; }
+      if (static_cast<int>(row_numbers.size()) == limit) break;
+      row_numbers.push_back(next++);
+    }
+    const int last_row = range.last.row;
+    if (!width) next = last_row + 1;
+    const int height = row_numbers.size();
+    if (height) {
+      range.first.row = row_numbers.front();
+      range.last.row = row_numbers.back();
+    }
     const auto* fields = req.FindList("fields");
     if (!fields || fields->empty() || (paged && fields->size() > 3)) return Fail("Select values, formulas or text.");
     base::DictValue out;
@@ -1049,9 +1156,17 @@ class Session {
     auto* formulas = out.FindList("formulas");
     size_t payload = 0;
     int returned = height;
-    const bool complete = model_->VisitSheetCells(sheet, range, [&](const Block& cell) {
+    const bool complete = !height || model_->VisitSheetCells(sheet, range, [&](const Block& cell) {
       if (cell.runs.empty() && !cell.HasStoredFormula() && !cell.sheet_formula) return true;
-      const int r = cell.row - range.first.row, c = cell.column - range.first.column;
+      int r = cell.row - range.first.row, c = cell.column - range.first.column;
+      if (visible) {
+        const auto row = std::ranges::lower_bound(row_numbers, cell.row);
+        const auto column = std::ranges::lower_bound(columns, cell.column);
+        if (row == row_numbers.end() || *row != cell.row || column == columns.end() || *column != cell.column)
+          return true;
+        r = row - row_numbers.begin();
+        c = column - columns.begin();
+      }
       if (formulas) {
         auto formula = model_->FormulaTooltip(cell);
         if (!formula.empty()) {
@@ -1100,13 +1215,16 @@ class Session {
     base::ListValue rows;
     for (int i = 0; i < returned; ++i) {
       base::DictValue row;
-      row.Set("rowNumber", range.first.row + i);
+      row.Set("rowNumber", row_numbers[i]);
       for (auto [name, matrix] : out) row.Set(name, std::move(matrix.GetList()[i]));
       rows.Append(std::move(row));
     }
-    const int next = range.first.row + returned;
-    return base::Value(base::DictValue().Set("rows", std::move(rows))
-        .Set("nextCursor", next <= last_row ? base::Value(next) : base::Value()));
+    if (returned < height) next = row_numbers[returned];
+    base::DictValue page;
+    page.Set("rows", std::move(rows));
+    page.Set("nextCursor", next <= last_row ? base::Value(next) : base::Value());
+    if (visible) page.Set("columnAddresses", std::move(column_addresses));
+    return base::Value(std::move(page));
   }
 
   std::optional<base::Value> SheetRange(const base::DictValue& req, const std::string& op) {
@@ -1292,8 +1410,14 @@ class Session {
     if (!templates || templates->size() != size_t(count) || !values || values->size() > size_t(count) ||
         (column && *cols == 63) || blocks_.size() + size_t(count) > kMaxDocumentBlocks)
       return Fail("The new row or column exceeds the table or document limits.");
+    const bool insert = op == "insertWordRow";
+    const int position = insert ? req.FindInt("position").value_or(-1) : *rows;
+    const int donor_row = insert ? req.FindInt("donor").value_or(-1) : *rows - 1;
+    if (insert && (position < 0 || position > *rows || donor_row < 0 || donor_row >= *rows ||
+                   (position != donor_row && position != donor_row + 1))) return Fail("Invalid row insertion point.");
     appended_cells_.emplace_back(actions.size(), next_id_);
-    actions.push_back({column ? Kind::kAppendColumn : Kind::kAppendRow, size_t(*id), *rows, *cols, 0, {}});
+    actions.push_back({column ? Kind::kAppendColumn : Kind::kAppendRow, size_t(*id), *rows, *cols, 0, {},
+                       position, donor_row});
     base::ListValue ids;
     for (int i = 0; i < count; ++i) {
       const auto& item = (*templates)[i];
@@ -1306,7 +1430,7 @@ class Session {
       cell.inserted_table = anchor.inserted_table;
       cell.section = anchor.section;
       cell.cell_fill = donor.cell_fill;
-      cell.row = column ? i : *rows;
+      cell.row = column ? i : position;
       cell.column = column ? *cols : i;
       Run run = cell.mark;
       if (!donor.runs.empty()) {
@@ -1682,6 +1806,30 @@ class Session {
     return base::Value(base::DictValue().Set("matched", static_cast<int>(updates.size())).Set("modified", modified));
   }
 
+  static std::optional<SheetValueFilter::Custom> CustomTableFilter(const base::DictValue& req) {
+    const auto* op = req.FindString("op");
+    if (!op) return {};
+    static constexpr std::pair<std::string_view, std::string_view> ops[] = {
+        {"eq", "equal"}, {"ne", "notEqual"}, {"lt", "lessThan"}, {"lte", "lessThanOrEqual"},
+        {"gt", "greaterThan"}, {"gte", "greaterThanOrEqual"}, {"contains", "equal"}};
+    const auto it = std::ranges::find(ops, *op, [](const auto& pair) { return pair.first; });
+    if (it == std::end(ops)) return {};
+    std::u16string criterion;
+    if (const auto* text = Literal(req, "value")) {
+      const bool contains = *op == "contains";
+      if (contains) criterion.push_back(u'*');
+      for (char16_t ch : base::UTF8ToUTF16(*text)) {
+        if ((contains || *op == "eq" || *op == "ne") && (ch == u'~' || ch == u'*' || ch == u'?'))
+          criterion.push_back(u'~');
+        criterion.push_back(ch);
+      }
+      if (contains) criterion.push_back(u'*');
+    } else if (const auto n = req.FindDouble("value"); n && std::isfinite(*n) && *op != "contains") {
+      criterion = base::NumberToString16(*n);
+    } else return {};
+    return SheetValueFilter::Custom{std::string(it->second), std::move(criterion)};
+  }
+
   std::optional<base::Value> EditTable(const base::DictValue& req, const std::string& op) {
     const auto sheet = req.FindInt("sheet");
     const auto* name = req.FindString("table");
@@ -1725,7 +1873,26 @@ class Session {
       const auto col = field ? TableColumn(table, *field) : std::nullopt;
       if (!col) return Fail("Unknown table filter column.");
       filter.header.column = *col;
-      if (op == "tableColorFilter") {
+      if (op == "tableCustomFilter") {
+        const auto* terms = req.FindList("conditions");
+        const auto* logic = req.FindString("logic");
+        if (!terms || terms->empty() || terms->size() > 2 || !logic || (*logic != "and" && *logic != "or"))
+          return Fail("Supply one comparison or two comparisons joined by AND or OR.");
+        filter.match_all = terms->size() == 2 && *logic == "and";
+        for (const auto& item : *terms) {
+          auto term = item.is_dict() ? CustomTableFilter(item.GetDict()) : std::nullopt;
+          if (!term) return Fail("Invalid table filter operator or comparison value.");
+          filter.comparisons.push_back(std::move(*term));
+        }
+      } else if (op == "tableTopBottomFilter") {
+        const auto* direction = req.FindString("direction");
+        const auto count = req.FindInt("count");
+        const auto percent = req.FindBool("percent");
+        if (!direction || (*direction != "top" && *direction != "bottom") || !count || !percent ||
+            *count < 1 || *count > (*percent ? 100 : 500))
+          return Fail("Choose top or bottom and 1–500 items or 1–100 percent.");
+        filter.rank = SheetValueFilter::Rank{*direction == "top", *count, *percent};
+      } else if (op == "tableColorFilter") {
         const auto* by = req.FindString("by");
         const auto* color = req.Find("color");
         const auto rgb = color ? ParseRgbColor(*color) : std::nullopt;
@@ -1757,6 +1924,235 @@ class Session {
     action.filter = std::move(filter);
     if (!FlushWorkbookTabs(false, std::move(action))) return {};
     return base::Value(true);
+  }
+
+  static OfficeChart::Reference RectangularChartSource(const OfficeChart& chart) {
+    if (chart.series.empty() || !chart.series.front().category_source) return {};
+    const auto& categories = *chart.series.front().category_source;
+    const auto& labels = categories.cells;
+    if (labels.Width() != 1 || labels.first.row == 1) return {};
+    int column = labels.first.column;
+    for (const auto& series : chart.series) {
+      ++column;
+      CellAddress header{labels.first.row - 1, column};
+      const CellRange values{{labels.first.row, column}, {labels.last.row, column}};
+      if (!series.category_source || series.category_source->sheet != categories.sheet ||
+          series.category_levels_source || series.category_source->cells != labels ||
+          !series.value_source || series.value_source->sheet != categories.sheet || series.value_source->cells != values ||
+          !series.name_source || series.name_source->sheet != categories.sheet ||
+          series.name_source->cells != CellRange{header, header}) return {};
+    }
+    return SheetCommand::RangeArgument{categories.sheet, {{labels.first.row - 1, labels.first.column}, {labels.last.row, column}}};
+  }
+
+  base::Value DescribeSheetChart(const SheetDrawing& drawing) const {
+    const auto& chart = *drawing.picture.chart;
+    std::string type = "other";
+    if (drawing.chart_type == SheetDrawing::ChartType::kClusteredColumn) type = "columnClustered";
+    if (drawing.chart_type == SheetDrawing::ChartType::kStackedColumn) type = "columnStacked";
+    base::DictValue result;
+    result.Set("id", drawing.chart_id);
+    result.Set("title", chart.title);
+    result.Set("type", std::move(type));
+    result.Set("source", base::Value());
+    if (const auto source = RectangularChartSource(chart); source && source->sheet < model_->sections.size()) {
+      result.Set("source", base::DictValue().Set("worksheetName", model_->sections[source->sheet])
+          .Set("address", source->cells.first.Name() + ":" + source->cells.last.Name()));
+    }
+    result.Set("placement", base::Value());
+    if (drawing.two_cell && !drawing.group_member)
+      result.Set("placement", base::DictValue().Set("from", drawing.from.cell.Name()).Set("to", drawing.to.cell.Name()));
+    return base::Value(std::move(result));
+  }
+
+  std::optional<base::Value> SheetCharts(const base::DictValue& req, const std::string& op) {
+    const auto sheet = req.FindInt("sheet");
+    if (!sheet || *sheet < 0 || !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet)) ||
+        model_->worksheet_styles[*sheet].chart_sheet) return Fail("Expected a visible worksheet.");
+    const auto& drawings = model_->worksheet_styles[*sheet].drawings;
+    if (op == "sheetSelectedChart") {
+      if (page_.selected_chart_id.empty()) return base::Value();
+      const auto found = std::ranges::find(drawings, page_.selected_chart_id, &SheetDrawing::chart_id);
+      return found != drawings.end() && found->picture.chart ? DescribeSheetChart(*found) : base::Value();
+    }
+    if (op == "sheetCharts") {
+      base::ListValue items;
+      for (const auto& drawing : drawings)
+        if (drawing.picture.chart && !drawing.chart_id.empty()) items.Append(DescribeSheetChart(drawing));
+      return base::Value(std::move(items));
+    }
+    const bool create = op == "sheetAddChart";
+    const auto* id = req.FindString("id");
+    if (!create && (!id || id->empty())) return Fail("Expected an existing worksheet chart.");
+    if (op == "sheetChartData" || op == "sheetChartSeries") {
+      const auto found = std::ranges::find(drawings, *id, &SheetDrawing::chart_id);
+      if (found == drawings.end() || !found->picture.chart) return Fail("Expected a current worksheet chart.");
+      const bool series_handles = op == "sheetChartSeries";
+      if (series_handles && found->chart_type == SheetDrawing::ChartType::kOther)
+        return Fail("Choose a clustered or stacked column chart.");
+      const auto chart = model_->ResolveSheetChart(*found->picture.chart, /*include_hidden=*/series_handles);
+      base::ListValue result;
+      if (series_handles) {
+        std::set<uint32_t> ids;
+        for (const auto& series : chart.series) {
+          if (!series.series_id || !ids.insert(*series.series_id).second) return Fail("Chart series IDs are missing or ambiguous.");
+          result.Append(base::DictValue().Set("id", base::NumberToString(*series.series_id)).Set("name", series.name));
+        }
+        return base::Value(std::move(result));
+      }
+      size_t points = 0, units = 0;
+      for (const auto& series : chart.series) {
+        const size_t count = std::max(series.values.size(), chart.categories.size());
+        points += count;
+        units += series.name.size();
+        if (points > 65536 || units > (8u << 20)) return Fail("Chart data exceeds the result limit.");
+        base::ListValue labels, values;
+        for (size_t i = 0; i < count; ++i) {
+          const auto label = i < chart.categories.size() ? std::u16string_view(chart.categories[i]) : std::u16string_view();
+          units += label.size();
+          if (units > (8u << 20)) return Fail("Chart labels exceed the result limit.");
+          labels.Append(std::u16string(label));
+          const auto value = i < series.values.size() ? series.values[i] : std::nullopt;
+          values.Append(value && std::isfinite(*value) ? base::Value(*value) : base::Value());
+        }
+        result.Append(base::DictValue().Set("index", static_cast<int>(result.size())).Set("name", series.name)
+            .Set("hasValueSource", series.value_source.has_value()).Set("categories", std::move(labels)).Set("values", std::move(values)));
+      }
+      return base::Value(std::move(result));
+    }
+    if (model_->opening_viewport || model_->sheet_locked[*sheet])
+      return Fail("This worksheet is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    DocumentEdits action;
+    auto& edit = action.sheet_chart.emplace();
+    edit.sheet = *sheet;
+    if (!create) edit.id = *id;
+    if (auto* type = req.FindString("type")) {
+      if (*type != "columnClustered" && *type != "columnStacked") return Fail("Expected a supported column chart type.");
+      edit.type = *type;
+    }
+    if (auto* title = req.FindString("title")) {
+      auto text = base::UTF8ToUTF16(*title);
+      if (!PlainText(text) || text.size() > 32767) return Fail("Expected a single-line chart title.");
+      edit.title = *title;
+    }
+    if (const auto* axis = req.FindDict("categoryAxis")) {
+      if (axis->contains("labelRotation")) {
+        edit.category_label_rotation = axis->FindInt("labelRotation");
+        if (!edit.category_label_rotation || *edit.category_label_rotation < -90 || *edit.category_label_rotation > 90)
+          return Fail("Category axis label rotation must be a whole number from -90 to 90.");
+      }
+      if (const auto* interval = axis->Find("labelInterval")) {
+        if (!interval->is_none() && (!interval->is_int() || interval->GetInt() < 1)) return Fail("Invalid category label interval.");
+        edit.category_label_interval = interval->GetIfInt().value_or(0);
+      }
+    }
+    if (const auto* axis = req.FindDict("valueAxis")) {
+      for (const auto [key, value] : *axis) {
+        if (key != "minimum" && key != "maximum" && key != "majorUnit") return Fail("Unknown value axis option.");
+        const auto number = value.GetIfDouble();
+        if (!value.is_none() && (!number || !std::isfinite(*number) || (key == "majorUnit" && *number <= 0)))
+          return Fail("Invalid value axis setting.");
+        edit.value_axis.emplace(key == "minimum" ? "min" : key == "maximum" ? "max" : "majorUnit", number);
+      }
+    }
+    if (const auto* format = req.FindDict("seriesFormat")) {
+      const auto* series_id = format->FindString("id");
+      const auto* fill = format->Find("fill");
+      uint32_t index;
+      const auto rgb = fill ? ParseRgbColor(*fill) : std::nullopt;
+      if (!series_id || !base::StringToUint(*series_id, &index) || !rgb) return Fail("Invalid chart series or fill color.");
+      edit.series_fill = DocumentEdits::SheetChartEdit::SeriesFill{index, *rgb};
+    }
+    if (const auto* legend = req.FindDict("legend")) {
+      edit.legend_visible = legend->FindBool("visible");
+      if (const auto* pos = legend->FindString("position")) {
+        if (*pos == "left") edit.legend_position = "l";
+        else if (*pos == "right") edit.legend_position = "r";
+        else if (*pos == "top") edit.legend_position = "t";
+        else if (*pos == "bottom") edit.legend_position = "b";
+        else if (*pos == "topRight") edit.legend_position = "tr";
+        else return Fail("Unknown legend position.");
+      }
+      if ((!edit.legend_position && !edit.legend_visible) || (edit.legend_position && edit.legend_visible == false))
+        return Fail("Invalid legend options.");
+    }
+    if (const auto* labels = req.FindDict("dataLabels")) {
+      edit.label_values = labels->FindBool("showValue");
+      if (!edit.label_values) return Fail("Expected dataLabels.showValue.");
+    }
+    if (const auto* source = req.FindString("sourceAddress")) {
+      const auto index = req.FindInt("sourceSheet");
+      const auto range = CellRange::Parse(*source);
+      if (!index || *index < 0 || !std::ranges::binary_search(model_->visible_sheets, size_t(*index)) ||
+          !range || range->Width() < 2 || range->Width() > 256 || range->Height() < 2 ||
+          range->Height() > 32769 || range->CellCount() > 65536)
+        return Fail("Use a header row, a category column and 1–255 value columns within 65536 cells.");
+      edit.source = SheetCommand::RangeArgument{size_t(*index), *range};
+    }
+    if (const auto* where = req.FindDict("placement")) {
+      const auto* from = where->FindString("from");
+      const auto* to = where->FindString("to");
+      auto first = from ? CellAddress::Parse(*from) : std::nullopt;
+      auto last = to ? CellAddress::Parse(*to) : std::nullopt;
+      if (!first || !last || first->row >= last->row || first->column >= last->column)
+        return Fail("Chart placement requires a top-left and a lower-right cell.");
+      edit.placement = CellRange{*first, *last};
+    }
+    std::set<std::string> previous;
+    for (const auto& drawing : drawings)
+      if (drawing.picture.chart) previous.insert(drawing.chart_id);
+    if (create) {
+      if (!edit.type || !edit.source) return Fail("Supply a chart type and a source range.");
+      if (!edit.placement) {
+        const auto& area = edit.source->cells;
+        const bool local = edit.source->sheet == edit.sheet;
+        constexpr int width = 8, height = 15;
+        int row = std::min(local ? area.first.row : 2, 1048576 - height);
+        int col = local ? area.last.column + 2 : 1;
+        const CellRange band{{row, 0}, {row + height - 1, 16383}};
+        model_->VisitSheetCells(*sheet, band, [&](const Block& cell) {
+          if (HasExcelRowData(cell)) col = std::max(col, cell.column + 2);
+          return true;
+        });
+        if (col + width > 16383) {
+          col = local ? std::min(area.first.column, 16383 - width) : 1;
+          row = std::min(1048576 - height, local ? area.last.row + 2 : row + height + 1);
+        }
+        std::vector<std::pair<int, int>> occupied;
+        for (const auto& drawing : drawings)
+          if (drawing.two_cell && drawing.from.cell.column < col + width && drawing.to.cell.column > col)
+            occupied.emplace_back(drawing.from.cell.row, drawing.to.cell.row);
+        std::ranges::sort(occupied);
+        for (const auto& [top, bottom] : occupied) {
+          if (row + height <= top) break;
+          if (bottom > row) row = std::min(1048576 - height, bottom + 1);
+        }
+        edit.placement = CellRange{{row, col}, {row + height, col + width}};
+      }
+    } else {
+      const auto found = std::ranges::find(drawings, *id, &SheetDrawing::chart_id);
+      if (found == drawings.end() || !found->picture.chart || (!edit.ChangesChartPart() && !edit.placement))
+        return Fail("Supply a current chart and at least one chart property.");
+      if (edit.placement && found->group_member) return Fail("A grouped chart has no independent worksheet anchors.");
+      auto state = DescribeSheetChart(*found);
+      const auto& info = state.GetDict();
+      if (edit.title && info.FindString("title") && *info.FindString("title") == *edit.title) edit.title.reset();
+      if (edit.type && info.FindString("type") && *info.FindString("type") == *edit.type) edit.type.reset();
+      if (edit.source) {
+        const auto current = RectangularChartSource(*found->picture.chart);
+        if (current && current->sheet == edit.source->sheet && current->cells == edit.source->cells) edit.source.reset();
+      }
+      if (edit.placement && found->two_cell && found->from.offset.IsZero() && found->to.offset.IsZero() &&
+          found->from.cell == edit.placement->first && found->to.cell == edit.placement->last) edit.placement.reset();
+      if (!edit.ChangesChartPart() && !edit.placement) return state;
+    }
+    if (!FlushWorkbookTabs(false, std::move(action))) return {};
+    for (const auto& drawing : model_->worksheet_styles[*sheet].drawings) {
+      if (drawing.picture.chart && !drawing.chart_id.empty() &&
+          (create ? !previous.contains(drawing.chart_id) : drawing.chart_id == *id))
+        return DescribeSheetChart(drawing);
+    }
+    return Fail("The edited worksheet chart could not be read back.");
   }
 
   std::optional<base::Value> WorksheetView(const base::DictValue& req, bool write) {
@@ -2294,6 +2690,14 @@ class Session {
   std::optional<base::Value> Dispatch(base::DictValue& req) {
     const auto* op = req.FindString("op");
     if (!op) return Fail("Missing operation name.");
+    if (*op == "report") {
+      const auto* value = req.FindString("text");
+      if (!value || value->empty() || value->size() > 262144) return Fail("Expected nonempty report text.");
+      auto text = base::UTF8ToUTF16(*value);
+      if (text.size() > 65536) return Fail("A report may contain up to 65536 UTF-16 code units.");
+      result_.report = std::move(text);
+      return base::Value(true);
+    }
     if (!pending_outlines_.empty() && *op != "setOutline" && *op != "outlineGroups" && !FlushWorkbookTabs()) return {};
     if (model_->format == "xlsx" && *op != "tabEdit") {
       if (!result_.tab_actions.empty() && !FlushWorkbookTabs()) return {};
@@ -2318,6 +2722,7 @@ class Session {
     }
     if (*op == "tabEdit") return EditTab(req);
     if (model_->format == "xlsx") {
+      if (*op == "sheetChartSeries" || *op == "sheetChartData" || *op == "sheetSelectedChart" || *op == "sheetCharts" || *op == "sheetAddChart" || *op == "sheetEditChart") return SheetCharts(req, *op);
       if (*op == "sheetView" || *op == "setSheetView") return WorksheetView(req, *op == "setSheetView");
       if (*op == "pivots" || *op == "pivotFields" || *op == "setPivotFilter" || *op == "refreshPivot") {
         const auto sheet = req.FindInt("sheet");
@@ -2394,7 +2799,8 @@ class Session {
         return base::Value(true);
       }
       if (*op == "tableUpdateByKey" || *op == "tableUpsertByKey" || *op == "tableFilters" || *op == "tableSortState" || *op == "tableAppend" || *op == "tableFilter" || *op == "tableClearFilter" ||
-          *op == "tableReapplyFilters" || *op == "tableColorFilter" || *op == "tableSort" || *op == "tableReapplySort") return EditTable(req, *op);
+          *op == "tableCustomFilter" || *op == "tableTopBottomFilter" || *op == "tableReapplyFilters" ||
+          *op == "tableColorFilter" || *op == "tableSort" || *op == "tableReapplySort") return EditTable(req, *op);
       if (*op == "outlineGroups" || *op == "setOutline") {
         // Materialize any earlier data edits before modifying the outline XML.
         if (*op == "setOutline" && pending_outlines_.empty() && !FlushWorkbookTabs()) return {};
@@ -2568,7 +2974,7 @@ class Session {
     if (*op == "readParagraphs") return ReadParagraphs(req);
     if (*op == "getPageSetup" || *op == "setPageSetup") return SectionPage(req, *op == "setPageSetup");
     if (*op == "tables" || *op == "currentTable") return Tables(*op == "currentTable");
-    if (*op == "appendWordRow" || *op == "appendWordColumn" || *op == "repeatWordHeaders")
+    if (*op == "insertWordRow" || *op == "appendWordRow" || *op == "appendWordColumn" || *op == "repeatWordHeaders")
       return ResizeWordTable(req, *op);
     if (*op == "tableCells") return EditTableCells(req);
     if (*op == "readWordMatrix") return ReadWordMatrix(req);
@@ -2722,6 +3128,42 @@ class Session {
       return base::Value(true);
     }
     if (*op == "insertTable") return InsertTable(*id, req);
+    if (*op == "wordSetHyperlink") {
+      const auto* name = req.FindString("bookmark");
+      if (!name || !model_->bookmarks.contains(*name)) return Fail("Unknown Word bookmark.");
+      if (range.is_empty()) return Fail("Select text for the bookmark link.");
+      if (model_->track_revisions || block.permission_text_only)
+        return Fail("Bookmark links require ordinary editable text with change tracking off.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+      bool changed = false;
+      size_t offset = 0;
+      for (const auto& run : block.runs) {
+        const size_t begin = offset;
+        offset += run.text.size();
+        if (begin >= range.end()) break;
+        if (run.text.empty() || offset <= range.start()) continue;
+        if (run.IsProtectedField() || run.field_content || !run.field_code.empty())
+          return Fail("Cannot change a hyperlink inside a field or protected range.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+        changed |= size_t(run.bookmark_link) >= block.link_targets.size() || block.link_targets[run.bookmark_link] != *name;
+      }
+      if (!changed) return base::Value(true);
+      CharacterFormat patch;
+      patch.bookmark = std::make_shared<const std::string>(*name);
+      for (int i = 0; i < static_cast<int>(block.link_targets.size()); ++i) {
+        if (block.link_targets[i] == *name && !block.link_tips.contains(i)) {
+          patch.bookmark_index = i;
+          break;
+        }
+      }
+      if (patch.bookmark_index < 0) {
+        patch.bookmark_index = block.link_targets.size();
+        block.link_targets.push_back(*name);
+      }
+      OfficeDocument::RewriteRanges(block, base::span_from_ref(range), {}, &patch);
+      MarkChanged(*id);
+      if (track_ranges_ && static_cast<size_t>(*id) < original_count_)
+        result_.word_feedback_ranges[*id].push_back(range);
+      return base::Value(true);
+    }
     if (*op == "wordHyperlinks") {
       base::ListValue links;
       size_t offset = 0;
@@ -2777,6 +3219,8 @@ class Session {
         ParseFormat(*dict, *typing_);
       } else {
         OfficeDocument::RewriteRanges(block, base::span_from_ref(range), {}, &patch);
+        if (track_ranges_ && static_cast<size_t>(*id) < original_count_)
+          result_.word_feedback_ranges[*id].push_back(range);
         MarkChanged(*id);
       }
     } else if (*op == "replace") {
@@ -2820,6 +3264,7 @@ class Session {
   bool has_writes_ = false;
   bool page_stale_ = false;
   size_t remaining_growth_ = 16u << 20;
+  const bool track_ranges_;
   size_t next_id_;
   const size_t original_count_ = next_id_;
   std::map<size_t, std::vector<size_t>> inserted_;
@@ -2849,7 +3294,7 @@ DocumentScriptResult Execute(AiCommandTiming timing, DocumentScriptSource input,
                          std::optional<CharacterFormat> typing, std::unique_ptr<gfx::FontList> default_font) {
   const auto setup_start = timing.Mark("script_worker_started");
   absl::Cleanup setup_failed = [&] { timing.Mark("js_setup", setup_start, "failed"); };
-  Session session(std::move(blocks), std::move(model), std::move(page), cursor, std::move(typing), std::move(default_font));
+  Session session(std::move(blocks), std::move(model), std::move(page), cursor, std::move(typing), std::move(default_font), timing.id != 0);
   std::string source;
   std::string label = "Codex";
   if (auto* path = std::get_if<base::FilePath>(&input)) {
@@ -3036,6 +3481,7 @@ void RunDocumentScript(DocumentScriptSource input, const OfficeDocument& documen
       copy.shape = source.shape;
       copy.endnote_paragraph = source.endnote_paragraph;
       copy.editable = source.editable;
+      copy.permission_text_only = source.permission_text_only;
       copy.section = source.section;
       copy.ends_section = source.ends_section;
       copy.source_index = source.source_index;

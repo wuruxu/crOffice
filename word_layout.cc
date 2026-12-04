@@ -9,6 +9,7 @@
 #include "ui/gfx/canvas.h"
 
 #include <algorithm>
+#include <utility>
 #include <array>
 #include <cmath>
 
@@ -198,9 +199,18 @@ int FirstIndent(const Block& block) {
   const auto marker = WordMarkerBounds(block);
   if (block.list_suffix == "nothing" || block.list_suffix == "space")
     return marker.right() - WordSideIndent(block, false);
-  const int stop = block.list_tab ? block.list_tab : WordSideIndent(block, false);
-  if (marker.right() <= stop) return stop - WordSideIndent(block, false);
-  return (marker.right() / 48 + 1) * 48 - WordSideIndent(block, false);
+  const int indent = WordSideIndent(block, false);
+  std::optional<int> stop;
+  if (!block.ignore_numbering_indent && RawFirstIndent(block) < 0 && indent >= marker.right())
+    stop = indent;
+  auto next = block.tabs.lower_bound(marker.right() * 15);
+  if (next != block.tabs.end()) {
+    const int pos = std::lround(next->first / 15.);
+    if (!stop || pos < *stop) stop = pos;
+  }
+  if (stop) return *stop - indent;
+  const int interval = block.default_tab > 0 ? block.default_tab : 48;
+  return (static_cast<int>(std::floor(marker.right() / double(interval))) + 1) * interval - indent;
 }
 
 int ParagraphTextLeft(const Block& block) {
@@ -432,8 +442,12 @@ gfx::RenderText::CellSpacing WordCellSpacing(const Block& block, const Run& run,
          (block.auto_space_latin && u_getIntPropertyValue(western, UCHAR_SCRIPT) == USCRIPT_LATIN)))
       tracking += font_size * .25f;
   }
+  const bool character_grid = run.snap_to_grid && grid.characters != WordGrid::Characters::kNone;
+  const bool matching_punctuation = character_grid && next >= 0 && u_ispunct(cp) && u_ispunct(next) &&
+      u_getIntPropertyValue(cp, UCHAR_LINE_BREAK) == u_getIntPropertyValue(next, UCHAR_LINE_BREAK);
   if (block.compression != ParagraphFormat::Compression::kNone &&
-      (!run.snap_to_grid || grid.characters == WordGrid::Characters::kNone || grid.characters == WordGrid::Characters::kSpacing)) {
+      (!character_grid || (!grid.preserve_punctuation &&
+       (grid.characters == WordGrid::Characters::kSpacing || matching_punctuation)))) {
     const int width = u_getIntPropertyValue(cp, UCHAR_EAST_ASIAN_WIDTH);
     const int script = u_getIntPropertyValue(cp, UCHAR_SCRIPT);
     const bool kana = block.compression == ParagraphFormat::Compression::kPunctuationAndKana &&
@@ -443,6 +457,10 @@ gfx::RenderText::CellSpacing WordCellSpacing(const Block& block, const Run& run,
   }
   if (grid.characters == WordGrid::Characters::kNone || !run.snap_to_grid)
     return tracking ? Fit{Fit::kTracking, tracking} : Fit{};
+  if (grid.characters == WordGrid::Characters::kSpacing && grid.preserve_punctuation && u_ispunct(cp)) {
+    const int width = u_getIntPropertyValue(cp, UCHAR_EAST_ASIAN_WIDTH);
+    if (width == U_EA_WIDE || width == U_EA_FULLWIDTH) return {Fit::kCell, grid.character_pitch, tracking};
+  }
   if (grid.characters == WordGrid::Characters::kSpacing)
     return grid.spacing + tracking ? Fit{Fit::kTracking, grid.spacing + tracking} : Fit{};
   const auto width = u_getIntPropertyValue(cp, UCHAR_EAST_ASIAN_WIDTH);
@@ -552,7 +570,7 @@ libcr::DocumentBreakOptions ParagraphBreakOptions(const Block& block, base::span
     });
     mode = korean ? Words::kKorean : Words::kSpaceDelimited;
   }
-  libcr::DocumentBreakOptions options{mode, block.relax_east_asian_breaks, block.hang_punctuation, block.kinsoku};
+  libcr::DocumentBreakOptions options{mode, block.relax_east_asian_breaks, block.HangsPunctuation(), block.kinsoku};
   size_t run_offset = 0;
   for (const auto& run : runs) {
     if (run.word_kinsoku || run.strict_japanese_breaks) {
@@ -567,7 +585,7 @@ libcr::DocumentBreakOptions ParagraphBreakOptions(const Block& block, base::span
     }
     run_offset += run.text.size();
   }
-  if (block.hang_punctuation && !block.mark.drawing_text) {
+  if (block.HangsPunctuation() && !block.mark.drawing_text) {
     options.hang_punctuation = false;
     size_t offset = 0;
     for (const auto& run : runs) {
@@ -580,6 +598,7 @@ libcr::DocumentBreakOptions ParagraphBreakOptions(const Block& block, base::span
     }
   }
   options.hyphen_zone = block.hyphen_zone;
+  options.consecutive_hyphen_limit = block.consecutive_hyphen_limit;
   if (block.fragment_hyphens) options.hyphens = *block.fragment_hyphens;
   else if (block.auto_hyphenation && !block.suppress_hyphens) {
     std::u16string span;
@@ -609,7 +628,7 @@ bool StyleRuns(gfx::RenderText* render, const Block& block, base::span<const Run
   render->SetTypefaceResolver(block.embedded_fonts ? base::BindRepeating(&WordFonts::Match, block.embedded_fonts) :
                                                        gfx::RenderText::TypefaceResolver());
   auto breaks = ParagraphBreakOptions(block, runs);
-  if (block.mark.drawing_text || block.hang_punctuation)
+  if (block.mark.drawing_text || block.HangsPunctuation())
     render->set_clip_to_display_rect(!breaks.hang_punctuation && breaks.hanging_breaks.empty());
   if (block.shape_horizontal_overflow) {
     render->SetWordWrapBehavior(block.break_latin_words ? gfx::WRAP_LONG_WORDS : gfx::IGNORE_LONG_WORDS);
@@ -705,7 +724,7 @@ bool StyleRuns(gfx::RenderText* render, const Block& block, base::span<const Run
       std::map<std::string_view, bool> fixed_pitch;
       const bool custom_underline = block.trim_underlined_spaces && run.text.contains(u' ');
       const int32_t length = static_cast<int32_t>(run.text.size());
-      const bool compress_leading = block.compress_start_punctuation && !WordHangingPunctuation(run).empty();
+      const bool compress_leading = block.compress_start_punctuation && !(block.word_grid.preserve_punctuation && run.snap_to_grid) && !WordHangingPunctuation(run).empty();
       const bool combine = run.kumimoji && block.slide_direction == Block::TextDirection::kEastAsian;
       int group = 0;
       for (int32_t pos = 0; pos < length;) {
@@ -823,6 +842,11 @@ bool AdjacentWordParagraphs(const Block& left, const Block& right) {
            !left.floating_text && !right.floating_text && SameTextFrame(left, right);
 }
 
+bool JoinedByStyleSeparator(const Block& left, const Block& right) {
+  return left.mark.special_vanish && left.mark.hidden && left.body_paragraph && right.body_paragraph &&
+         !left.frame && !right.frame && AdjacentWordParagraphs(left, right);
+}
+
 bool JoinedBorder(const Block& left, const Block& right) {
   return left.paragraph_borders && right.paragraph_borders && AdjacentWordParagraphs(left, right) &&
          (left.paragraph_borders == right.paragraph_borders || *left.paragraph_borders == *right.paragraph_borders);
@@ -863,6 +887,8 @@ gfx::Insets WordParagraphSpacing(base::span<const Block> blocks, size_t index) {
   }
   if (index + 1 < blocks.size() && AdjacentWordParagraphs(block, blocks[index + 1]) &&
       block.contextual_spacing && block.style == blocks[index + 1].style) after = 0;
+  if (index && JoinedByStyleSeparator(blocks[index - 1], block)) before = 0;
+  if (index + 1 < blocks.size() && JoinedByStyleSeparator(block, blocks[index + 1])) after = 0;
   return gfx::Insets::TLBR(before, 0, after, 0);
 }
 
@@ -884,7 +910,7 @@ gfx::Insets WordInsets(const OfficeDocument& doc, size_t index) {
   }
   if (block.cell_direction == Block::CellDirection::kHorizontal) insets += CellMargins(doc, index);
   else {
-    const bool down = block.cell_direction == Block::CellDirection::kDown;
+    const bool down = block.cell_direction != Block::CellDirection::kUp;
     const auto& m = block.cell_margins;
     auto logical = down ? gfx::Insets::TLBR(m.right(), m.top(), m.left(), m.bottom())
                         : gfx::Insets::TLBR(m.left(), m.bottom(), m.right(), m.top());
@@ -892,6 +918,8 @@ gfx::Insets WordInsets(const OfficeDocument& doc, size_t index) {
       return block.table_id == other.table_id && block.inserted_table == other.inserted_table &&
              block.row == other.row && block.column == other.column;
     };
+    if (block.cell_direction == Block::CellDirection::kDownLeftToRight)
+      logical = gfx::Insets::TLBR(m.left(), m.top(), m.right(), m.bottom());
     if (index && same_cell(doc.blocks[index - 1])) logical.set_top(0);
     if (index + 1 < doc.blocks.size() && same_cell(doc.blocks[index + 1])) logical.set_bottom(0);
     insets += logical;
@@ -928,16 +956,43 @@ gfx::Rect FloatingPicture::Bounds(const WordSection& section, int64_t number, gf
 
 std::u16string PageFieldText(const Run& run, const WordPageNumber& page, size_t count,
                              const std::map<std::string, WordBookmarkReference>& references, const WordListNumber* source) {
-  std::string_view format;
-  switch (run.field_number) {
-    case Run::FieldNumber::kDefault: break;
-    case Run::FieldNumber::kArabic: format = "decimal"; break;
-    case Run::FieldNumber::kUpperRoman: format = "upperRoman"; break;
-    case Run::FieldNumber::kLowerRoman: format = "lowerRoman"; break;
-  }
-  auto format_page = [&](const WordPageNumber& number) {
-    return format.empty() ? number.label : number.chapter_prefix + WordNumber(number.value, format);
+  auto number_format = [](WordFieldNumber kind) -> std::string_view {
+    switch (kind) {
+      case WordFieldNumber::kDefault: return {};
+      case WordFieldNumber::kArabic: return "decimal";
+      case WordFieldNumber::kUpperRoman: return "upperRoman";
+      case WordFieldNumber::kLowerRoman: return "lowerRoman";
+    }
+    return {};
   };
+  const auto format = number_format(run.field_number);
+  auto page_text = [](const WordPageNumber& number, std::string_view picture) {
+    return picture.empty() ? number.label : number.chapter_prefix + WordNumber(number.value, picture);
+  };
+  if (run.property_result && run.property_result->condition && run.property_result->condition->UsesPage()) {
+    const auto& condition = *run.property_result->condition;
+    auto resolve = [&](const WordPropertyField::Condition::Operand& operand) -> std::optional<std::u16string> {
+      using Page = WordPropertyField::Condition::Operand::Page;
+      if (operand.page == Page::kNumber) return page_text(page, number_format(operand.format));
+      if (operand.page == Page::kSection) return WordNumber(page.section_number, number_format(operand.format));
+      if (operand.page == Page::kSectionPages) {
+        if (!page.section_pages) return {};
+        return WordNumber(page.section_pages, number_format(operand.format));
+      }
+      if (operand.page == Page::kCount) return WordNumber(count, number_format(operand.format));
+      if (!operand.quoted) {
+        auto it = references.find(operand.value);
+        if (it != references.end()) return it->second.text;
+        if (operand.bookmark) return {};
+      }
+      return base::UTF8ToUTF16(operand.value);
+    };
+    const auto left = resolve(condition.left), right = resolve(condition.right);
+    if (left && right) {
+      static const base::NoDestructor<WordFieldLocale> locale;
+      return run.property_result->ResultSlice(run, condition.Choose(*left, *right, *locale));
+    }
+  }
   if (run.sequence_result) return *run.sequence_result;
   if (run.field_code == "SECTION") return WordNumber(page.section_number, format);
   if (run.field_code == "SECTIONPAGES") {
@@ -947,7 +1002,7 @@ std::u16string PageFieldText(const Run& run, const WordPageNumber& page, size_t 
     if (result.size() < run.field_min_digits) result.insert(0, run.field_min_digits - result.size(), u'0');
     return result;
   }
-  if (run.field_code == "PAGE") return format_page(page);
+  if (run.field_code == "PAGE") return page_text(page, format);
   if (run.field_code == "NUMPAGES") return WordNumber(count, format);
   if (run.text_reference) {
     const auto& cached = run.word_field_cache ? *run.word_field_cache : run.text;
@@ -1000,10 +1055,10 @@ std::u16string PageFieldText(const Run& run, const WordPageNumber& page, size_t 
     auto it = references.find(run.field_target);
     if (it == references.end()) return run.text;
     const auto& target = it->second;
-    if (!run.relative_page_source) return format_page(target.page);
+    if (!run.relative_page_source) return page_text(target.page, format);
     if (page.physical_page == SIZE_MAX || target.page.physical_page == SIZE_MAX) return run.text;
     if (page.physical_page != target.page.physical_page)
-      return l10n_util::GetStringFUTF16(IDS_CROFFICE_PAGEREF_ON_PAGE, format_page(target.page));
+      return l10n_util::GetStringFUTF16(IDS_CROFFICE_PAGEREF_ON_PAGE, page_text(target.page, format));
     const bool above = page.header ? !*page.header : target.position <= *run.relative_page_source;
     return l10n_util::GetStringUTF16(above ? IDS_CROFFICE_PAGEREF_ABOVE : IDS_CROFFICE_PAGEREF_BELOW);
   }
@@ -1105,6 +1160,7 @@ WordFieldLayout::WordFieldLayout(const Block& block, std::vector<Run> runs) : ta
   left.yen_for_backslash = right.yen_for_backslash = block.yen_for_backslash;
   left.page_rgb = right.page_rgb = block.page_rgb;
   left.hyphen_zone = right.hyphen_zone = block.hyphen_zone;
+  left.consecutive_hyphen_limit = right.consecutive_hyphen_limit = block.consecutive_hyphen_limit;
   left.auto_hyphenation = right.auto_hyphenation = block.auto_hyphenation;
   left.suppress_hyphens = right.suppress_hyphens = block.suppress_hyphens;
   left.hyphenate_caps = right.hyphenate_caps = block.hyphenate_caps;
@@ -1192,6 +1248,7 @@ Block WordFragment(const Block& block, size_t begin, size_t end) {
   fragment.shape_horizontal_overflow = block.shape_horizontal_overflow;
   fragment.wrap_text_in_shape = block.wrap_text_in_shape;
   fragment.cell_fill = block.cell_fill;
+  fragment.rotate_cell_east_asian = block.rotate_cell_east_asian;
   fragment.cell_fit_text = block.cell_fit_text;
   fragment.link_targets = block.link_targets;
   fragment.link_tips = block.link_tips;
@@ -1288,7 +1345,7 @@ const std::vector<WordLine>& MeasureText(const OfficeDocument& doc, const Block&
     render = body_text.get();
     measured = render->GetStringSize().height();
   }
-  if (block.shape_horizontal_overflow.value_or(false) || block.hang_punctuation) {
+  if (block.shape_horizontal_overflow.value_or(false) || block.HangsPunctuation()) {
     auto measure_overhang = [&](gfx::RenderText* part) {
       if (!part || part->text().empty()) return;
       if (!block.shape_horizontal_overflow.value_or(false) && part->GetContentWidth() <= part->display_rect().width() && !part->first_line_indent()) return;
@@ -2109,10 +2166,14 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
       flow = {flow.page + 1, 0};
     }
   };
-  auto flow_columns = [&](size_t index, Flow& flow) {
+  // Keep paragraph identities and source offsets for selection and the TOC.
+  // Only their visual line is shared at a hidden style separator.
+  struct JoinedLine { Flow start; int column; int left, right, bottom, baseline; };
+  std::optional<JoinedLine> previous_line;
+  auto flow_columns = [&](size_t index, Flow& flow, bool join_next = false) {
     const auto& block = doc.blocks[index];
     if (block.page_break && (flow.y || column_)) advance_column(flow, true);
-    if (block.keep_next && flow.y > column_top_ && index + 1 < doc.blocks.size()) {
+    if (!previous_line && !join_next && block.keep_next && flow.y > column_top_ && index + 1 < doc.blocks.size()) {
       const int available = page_at(flow.page).BodyHeight() - pages[flow.page].footnote_height;
       const auto& next = doc.blocks[index + 1];
       if (next.section == block.section && next.row < 0 && !next.page_break && !next.floating_text) {
@@ -2131,6 +2192,10 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
       place_picture(anchor, {index, p, pic.Bounds(*section, anchor.number.value,
           section->ColumnBounds(column_), anchor.body_top + flow.y)});
     }
+    auto prefix = std::exchange(previous_line, std::nullopt);
+    if (prefix && flow.page == prefix->start.page && column_ == prefix->column && flow.y == prefix->bottom)
+      flow.y = prefix->start.y;
+    else prefix.reset();
     const auto text = block.Text();
     const size_t length = text.size();
     const auto paragraph_insets = WordInsets(doc, index);
@@ -2165,7 +2230,17 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
         available -= endnote_divider(block, flow, available - minimum, false);
         height -= notice_reserve(index, flow, column.width(), natural.back().bottom - from, available, minimum);
       }
+      if (prefix && (flow != prefix->start || column_ != prefix->column)) prefix.reset();
       int left = column.x(), right = column.right();
+      if (prefix) {
+        left = std::max(left, prefix->left);
+        right = std::min(right, prefix->right);
+        if (right - left < std::max(1, BlockFont(block).GetFontSize() + paragraph_insets.width())) {
+          flow.y = prefix->bottom;
+          prefix.reset();
+          continue;
+        }
+      }
       int limit = height - page.footnote_height;
       int next_y = flow.y;
       bool contour = false;
@@ -2225,6 +2300,11 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
           right = std::min(right, exclusion.x());
         else left = std::max(left, exclusion.right());
         if (right <= left) next_y = std::max(next_y, exclusion.bottom());
+      }
+      if (prefix && (next_y > flow.y || contour || !exclusions.empty())) {
+        flow.y = prefix->bottom;
+        prefix.reset();
+        continue;
       }
       if (next_y > flow.y) {
         flow.y = next_y;
@@ -2344,6 +2424,7 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
       }
       const auto& lines = measured.lines;
       const int from = line ? lines[line - 1].bottom : 0;
+      const int baseline_offset = prefix ? std::max(0, prefix->baseline - BlockFont(block).GetBaseline() - paragraph_insets.top()) : 0;
       if (!contour && limit < height - page.footnote_height && lines[line].bottom - from > limit - flow.y &&
           lines[line].bottom - from > band_height) {
         band_height = lines[line].bottom - from;
@@ -2363,12 +2444,13 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
           reserve = base::ClampAdd(reserve, next_note->height);
           ++next_note;
         }
-        if (lines[end].bottom - from > limit - flow.y - reserve - divider) break;
+        if (lines[end].bottom - from + baseline_offset > limit - flow.y - reserve - divider) break;
+        if (prefix) { ++end; break; }
         if (lines[end].page_break_after || lines[end].column_break_after ||
             lines[end].clear == Run::Clear::kAll) { ++end; break; }
         ++end;
       }
-      if (end < lines.size() && end > line && lines[end - 1].clear != Run::Clear::kAll &&
+      if (!prefix && end < lines.size() && end > line && lines[end - 1].clear != Run::Clear::kAll &&
           !lines[end - 1].column_break_after && !lines[end - 1].page_break_after && limit == height - page.footnote_height) {
         const int room = limit - column_top_;
         if (block.keep_lines && !first && flow.y > column_top_ && lines.back().bottom <= room) {
@@ -2384,6 +2466,7 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
         }
       }
       if (end == line) {
+        if (prefix) { flow.y = prefix->bottom; prefix.reset(); continue; }
         if (limit < height - page.footnote_height && limit > flow.y) { flow.y = limit; continue; }
         if (flow.y > column_top_ || page.footnote_height || column_top_) { advance_column(flow, false); continue; }
         ++end;
@@ -2392,13 +2475,43 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
       const bool column_break = lines[end - 1].column_break_after;
       const int extent = std::max(1, lines[end - 1].bottom - from);
       flow.y += endnote_divider(block, flow, divider_limit, true);
-      place(flow.page, index, {left, page.body_top + flow.y, w, extent}, 0, extent, first);
+      place(flow.page, index, {left, page.body_top + flow.y + baseline_offset, w, extent}, 0, extent, first);
       auto& piece = pages[flow.page].pieces.back();
-      number_lines(flow.page, lines, line, end, measured.insets.top());
+      if (!prefix) number_lines(flow.page, lines, line, end, measured.insets.top());
       piece.text_start = first;
       piece.text_end = end == lines.size() ? length : measured_from + lines[end].start;
       first = piece.text_end;
-      flow.y = base::ClampAdd(flow.y, extent);
+      const int row_bottom = prefix ? prefix->bottom : 0;
+      flow.y = std::max(row_bottom, static_cast<int>(base::ClampAdd(flow.y, extent, baseline_offset)));
+      if (join_next && first == length && !page_break && !column_break &&
+          (text.empty() || text.back() != u'\n')) {
+        const size_t last_start = measured_from + lines[end - 1].start;
+        auto tail = WordFragment(block, last_start, length);
+        for (auto& run : tail.runs) {
+          auto value = cache[index].field_values.find(run.origin);
+          if (value != cache[index].field_values.end()) run.text = value->second;
+        }
+        auto insets = paragraph_insets;
+        if (last_start) insets.set_top(0);
+        const int available = std::max(1, w - insets.width());
+        int used;
+        if (tail.UsesInlineLayout()) {
+          WordMetrics last;
+          MeasureText(doc, tail, insets, w, last);
+          used = last.text_width;
+        } else used = WordFieldLayout(tail, tail.runs).MeasureSpan(available, true).width();
+        used = std::clamp(used + std::max(0, FirstIndent(tail)), 0, available);
+        const int slack = available - used;
+        const bool centered = block.alignment == "center";
+        const int offset = centered ? slack / 2 : (block.alignment == "right" || block.bidi) ? slack : 0;
+        const int x = left + insets.left() + offset;
+        const int last_height = lines[end - 1].bottom - (end > 1 ? lines[end - 2].bottom : 0);
+        const int last_top = piece.bounds.bottom() - page.body_top - last_height + insets.top();
+        previous_line.emplace(JoinedLine{{flow.page, last_top}, column_, block.bidi ? left : x + used,
+                                         block.bidi ? x : right, flow.y, BlockFont(block).GetBaseline()});
+      }
+      const bool shared_first = prefix.has_value();
+      prefix.reset();
       for (auto n = first_note; n != notes.end() && n->line < end; ++n) place_note(*n, flow.page, flow.y);
       line = end;
       needs_full_line = lines[end - 1].clear == Run::Clear::kAll;
@@ -2407,6 +2520,7 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
         continue;
       }
       if (page_break || column_break) advance_column(flow, page_break);
+      else if (shared_first && end < lines.size()) { measured_width = -1; continue; }
       else if (end < lines.size()) {
         if (limit < height - page_at(flow.page).footnote_height && limit > flow.y) flow.y = limit;
         else if (limit == height - page_at(flow.page).footnote_height) advance_column(flow, false);
@@ -2640,6 +2754,14 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
     }
     const int height = page_at(flow.page).BodyHeight();
     if (b.row < 0) {
+      if (i + 1 < doc.blocks.size() && JoinedByStyleSeparator(b, doc.blocks[i + 1])) {
+        bool more;
+        do {
+          more = i + 1 < doc.blocks.size() && JoinedByStyleSeparator(doc.blocks[i], doc.blocks[i + 1]);
+          flow_columns(i++, flow, more);
+        } while (more);
+        continue;
+      }
       if (section->ColumnCount() > 1 || !b.floating_pictures.empty() ||
           (flow.page < pages.size() && (!pages[flow.page].pictures.empty() || !pages[flow.page].frame_exclusions.empty())) ||
           std::ranges::any_of(b.runs, [](const Run& run) { return run.column_break; })) {
@@ -3079,7 +3201,27 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
                     alignment == Block::CellAlignment::kBottom ? spare : 0;
         for (size_t j = box.block; j < box.end; ++j) {
           if (doc.blocks[j].floating_text) continue;
-          int thickness = std::min(box.width - cross, Measure(doc, j, length, cache).back().bottom);
+          const auto& lines = Measure(doc, j, length, cache);
+          if (cell.cell_direction == Block::CellDirection::kDownLeftToRight) {
+            // A clockwise view normally stacks wrapped lines right to left.
+            // Place individual lines in logical order to advance to the right.
+            const size_t characters = doc.blocks[j].Text().size();
+            for (size_t n = 0; n < lines.size() && cross < box.width; ++n) {
+              const int thickness = std::min(box.width - cross, lines[n].bottom - (n ? lines[n-1].bottom : 0));
+              int source = 0;
+              for (size_t p = box.start.page; p <= furthest.page; ++p) {
+                const int part = std::max(0, bottom(p) - top(p));
+                place(p, j, {box.x + cross, pages[p].body_top + top(p), thickness, part}, source, length, lines[n].start);
+                auto& piece = pages[p].pieces.back();
+                piece.text_start = lines[n].start;
+                piece.text_end = n + 1 < lines.size() ? lines[n+1].start : characters;
+                source += part;
+              }
+              cross += thickness;
+            }
+            continue;
+          }
+          int thickness = std::min(box.width - cross, lines.back().bottom);
           int left = box.x + (down ? box.width - cross - thickness : cross);
           int source = 0;
           for (size_t p = box.start.page; p <= furthest.page; ++p) {
@@ -3142,6 +3284,14 @@ bool WordPagination::Advance(const OfficeDocument& doc, std::vector<WordMetrics>
         auto& pieces = pages[furthest.page].pieces;
         for (size_t n = 0; n < box.piece_count; ++n)
           pieces[box.first_piece + n].bounds.Offset(0, dy);
+      }
+      // An empty paragraph can be shorter than its cell when a neighbour wraps.
+      if (box.start.page == furthest.page && box.piece_count == 1 && box.end == box.block + 1 &&
+          cell.editable && std::ranges::all_of(cell.runs, [](const Run& run) { return run.text.empty(); })) {
+        auto& page = pages[box.start.page];
+        auto& piece = page.pieces[box.first_piece];
+        piece.cell_bounds.emplace(box.x + section->LeftMargin(page.number.value) - section->margin_left,
+                                  page.body_top + box.start.y, box.width, furthest.y - box.start.y);
       }
       // Position drawings after the row (including any vertical merge) has
       // acquired its final height. A split cell uses the anchor paragraph's page.

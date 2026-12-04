@@ -324,6 +324,11 @@ bool Run::UsesComplexStyle(int32_t character) const {
 
 bool CharacterFormat::Apply(Run& run, std::u16string_view text, bool all_scripts) const {
   bool changed = false;
+  if (bookmark && run.bookmark_link != bookmark_index) {
+    run.bookmark_link = bookmark_index;
+    run.edited_bookmark = bookmark;
+    changed = true;
+  }
   if (underline && (run.underline != *underline || run.slide_underline != Run::LinePattern::kSolid)) {
     run.underline = *underline;
     run.slide_underline = Run::LinePattern::kSolid;
@@ -824,6 +829,17 @@ bool WordFieldWildcard(std::u16string_view value, std::u16string_view pattern) {
 }
 }  // namespace
 
+const std::u16string& WordPropertyField::Condition::Choose(const std::u16string& lhs, const std::u16string& rhs,
+                                                          const WordFieldLocale& locale) const {
+  const auto a = locale.Parse(base::UTF16ToUTF8(lhs)), b = locale.Parse(base::UTF16ToUTF8(rhs));
+  int cmp = a && b ? (*a > *b) - (*a < *b) : base::i18n::FoldCase(lhs).compare(base::i18n::FoldCase(rhs));
+  if ((comparison == "=" || comparison == "<>") && right.quoted && rhs.find_first_of(u"*?") != rhs.npos)
+    cmp = WordFieldWildcard(lhs, rhs) ? 0 : 1;
+  const bool matches = comparison == "=" ? cmp == 0 : comparison == "<>" ? cmp != 0 : comparison == "<" ? cmp < 0 :
+                       comparison == "<=" ? cmp <= 0 : comparison == ">" ? cmp > 0 : cmp >= 0;
+  return matches ? yes : no;
+}
+
 std::u16string WordPropertyField::ResultSlice(const Run& run, const std::u16string& result_text) const {
   auto boundary = [&](size_t offset) {
     offset = std::min(offset, result_text.size());
@@ -837,7 +853,11 @@ std::u16string WordPropertyField::ResultSlice(const Run& run, const std::u16stri
   return result_text.substr(first, last ? result_text.npos : boundary(next) - first);
 }
 
-WordFieldValues OfficeDocument::SavedDateValues(const std::vector<Block>& story, base::Time instant) {
+std::u16string WordPropertyField::FileNameText(const base::FilePath& path) const {
+  return (file_name == FileName::kPath ? path : path.BaseName()).LossyDisplayName();
+}
+
+WordFieldValues OfficeDocument::SavedPropertyValues(const std::vector<Block>& story, base::Time instant, const base::FilePath& path) {
   WordFieldValues values;
   if (instant.is_null()) return values;
   std::map<const WordPropertyField*, std::optional<std::u16string>> formatted;
@@ -845,9 +865,11 @@ WordFieldValues OfficeDocument::SavedDateValues(const std::vector<Block>& story,
     const auto& runs = story[i].runs;
     for (size_t j = 0; j < runs.size(); ++j) {
       const auto& field = runs[j].property_result;
-      if (!field || field->clock != WordPropertyField::Clock::kSaved) continue;
+      if (!field) continue;
+      const bool filename = field->file_name != WordPropertyField::FileName::kNone && !path.empty();
+      if (!filename && field->clock != WordPropertyField::Clock::kSaved) continue;
       auto [it, inserted] = formatted.try_emplace(field.get());
-      if (inserted) it->second = field->FormatClock(instant);
+      if (inserted) it->second = filename ? std::optional(field->FileNameText(path)) : field->FormatClock(instant);
       if (it->second) values.emplace(std::pair{i, j}, field->ResultSlice(runs[j], *it->second));
     }
   }
@@ -860,7 +882,7 @@ bool OfficeDocument::AcceptWordSaveTime(base::Time instant) {
   if (!has_property_fields || filling_forms) return false;
   bool changed = false;
   auto apply = [&](std::vector<Block>& story) {
-    for (auto& [position, value] : SavedDateValues(story, instant)) {
+    for (auto& [position, value] : SavedPropertyValues(story, instant, path)) {
       auto& block = story[position.first];
       auto& run = block.runs[position.second];
       changed |= run.sequence_result.value_or(run.text) != value;
@@ -885,14 +907,7 @@ void OfficeDocument::UpdateWordFields(bool layout_results_changed, bool clocks_o
     auto left = resolve(condition.left), right = resolve(condition.right);
     if (!left || !right) return {};
     if (!field_locale) field_locale.emplace();
-    auto a = field_locale->Parse(base::UTF16ToUTF8(*left)), b = field_locale->Parse(base::UTF16ToUTF8(*right));
-    const auto& op = condition.comparison;
-    int cmp = a && b ? (*a > *b) - (*a < *b) : base::i18n::FoldCase(*left).compare(base::i18n::FoldCase(*right));
-    if ((op == "=" || op == "<>") && condition.right.quoted && right->find_first_of(u"*?") != right->npos)
-      cmp = WordFieldWildcard(*left, *right) ? 0 : 1;
-    bool yes = op == "=" ? cmp == 0 : op == "<>" ? cmp != 0 : op == "<" ? cmp < 0 :
-               op == "<=" ? cmp <= 0 : op == ">" ? cmp > 0 : cmp >= 0;
-    return yes ? condition.yes : condition.no;
+    return condition.Choose(*left, *right, *field_locale);
   };
   std::optional<std::u16string> word_count;
   auto count_words = [&] {
@@ -929,12 +944,17 @@ void OfficeDocument::UpdateWordFields(bool layout_results_changed, bool clocks_o
       const auto& field = *run.property_result;
       if (filling_forms && !field.form_clock) continue;
       const auto* text = field.value.get();
-      if (field.word_count) {
+      if (field.file_name != WordPropertyField::FileName::kNone) {
+        if (path.empty()) continue;
+        auto [it, inserted] = results.try_emplace(&field);
+        if (inserted) it->second = field.FileNameText(path);
+        text = &*it->second;
+      } else if (field.word_count) {
         if (clocks_only) continue;
         if (!word_count) word_count = count_words();
         text = &*word_count;
       } else if (field.clock != WordPropertyField::Clock::kNone || field.condition) {
-        if (clocks_only && field.condition) continue;
+        if (field.condition && (clocks_only || field.condition->UsesPage())) continue;
         if (field.metadata_time.is_null() && (field.clock == WordPropertyField::Clock::kCreated ||
             (field.clock == WordPropertyField::Clock::kSaved && last_word_save.is_null()))) continue;
         auto [it, inserted] = results.try_emplace(&field);
@@ -991,14 +1011,14 @@ void OfficeDocument::RefreshWordTableAggregates(const std::set<size_t>& tables) 
       product = product == 0 || other.product == 0 ? 0 : product * other.product;
       count += other.count;
     }
-    double Result(WordTableAggregate::Kind kind) const {
+    double Result(WordTableInputs::Kind kind) const {
       switch (kind) {
-        case WordTableAggregate::kSum: return sum;
-        case WordTableAggregate::kProduct: return product;
-        case WordTableAggregate::kCount: return count;
-        case WordTableAggregate::kMin: return minimum;
-        case WordTableAggregate::kMax: return maximum;
-        case WordTableAggregate::kAverage: return count ? sum / count : 0;
+        case WordTableInputs::kSum: return sum;
+        case WordTableInputs::kProduct: return product;
+        case WordTableInputs::kCount: return count;
+        case WordTableInputs::kMin: return minimum;
+        case WordTableInputs::kMax: return maximum;
+        case WordTableInputs::kAverage: return count ? sum / count : 0;
       }
     }
   };
@@ -1026,10 +1046,14 @@ void OfficeDocument::RefreshWordTableAggregates(const std::set<size_t>& tables) 
     cell.paragraphs.push_back(i);
     for (const auto& run : block.runs) {
       if (!run.table_aggregate) continue;
-      has_ranges |= !run.table_aggregate->ranges.empty() || !run.table_aggregate->expression.empty();
-      for (size_t d : run.table_aggregate->directions) {
-        if (!cell.uses[d]) ++lines[d][{block.formula_table, d < 2 ? block.formula_row : block.column}].remaining;
-        cell.uses[d] = true;
+      for (const auto& expression : run.table_aggregate->expressions) for (const auto& token : expression)
+        has_ranges |= std::holds_alternative<WordTableAggregate::Operand>(token);
+      for (const auto& group : run.table_aggregate->groups) {
+        has_ranges |= !group.ranges.empty();
+        for (size_t d : group.directions) {
+          if (!cell.uses[d]) ++lines[d][{block.formula_table, d < 2 ? block.formula_row : block.column}].remaining;
+          cell.uses[d] = true;
+        }
       }
     }
   }
@@ -1038,7 +1062,7 @@ void OfficeDocument::RefreshWordTableAggregates(const std::set<size_t>& tables) 
     ++nodes[user].waiting;
     nodes[input].users.push_back(user);
   };
-  std::map<const Run*, std::vector<size_t>> range_inputs;
+  std::map<const WordTableInputs*, std::vector<size_t>> range_inputs;
   std::map<const WordTableAggregate::Operand*, size_t> references;
   std::map<std::string, std::string> bookmark_names;
   OfficeDocument calculator;
@@ -1065,7 +1089,7 @@ void OfficeDocument::RefreshWordTableAggregates(const std::set<size_t>& tables) 
       const auto table = std::get<0>(key);
       for (size_t i : cell.paragraphs) for (const auto& run : blocks[i].runs) {
         if (!run.table_aggregate) continue;
-        for (const auto& token : run.table_aggregate->expression) {
+        for (const auto& expression : run.table_aggregate->expressions) for (const auto& token : expression) {
           auto* operand = std::get_if<WordTableAggregate::Operand>(&token);
           if (!operand) continue;
           const Cell* input = nullptr;
@@ -1087,7 +1111,7 @@ void OfficeDocument::RefreshWordTableAggregates(const std::set<size_t>& tables) 
           }
           if (input) { references[operand] = input->node; depend(cell.node, input->node); }
         }
-        for (const auto& range : run.table_aggregate->ranges) {
+        for (const auto& group : run.table_aggregate->groups) for (const auto& range : group.ranges) {
           std::set<size_t> counted;
           auto it = grid.lower_bound({table, range.first.row, 0});
           while (it != grid.end()) {
@@ -1101,7 +1125,7 @@ void OfficeDocument::RefreshWordTableAggregates(const std::set<size_t>& tables) 
             const auto& input = *it->second;
             const auto& block = blocks[input.paragraphs.front()];
             if (column + block.grid_span > range.first.column && counted.insert(input.node).second) {
-              range_inputs[&run].push_back(input.node);
+              range_inputs[&group].push_back(input.node);
               depend(cell.node, input.node);
             }
             ++it;
@@ -1161,16 +1185,31 @@ void OfficeDocument::RefreshWordTableAggregates(const std::set<size_t>& tables) 
             std::u16string raw;
             if (run.table_aggregate) {
               keep_cached_field = false;
-              Values inputs;
-              for (double n : run.table_aggregate->literals) inputs.Include({n, n, n, n, 1});
-              for (size_t d : run.table_aggregate->directions) inputs.Include(nodes[cell->inputs[d]].values);
-              if (auto it = range_inputs.find(&run); it != range_inputs.end())
-                for (size_t input : it->second) inputs.Include(nodes[input].values);
-              double value = inputs.Result(run.table_aggregate->kind);
-              if (!run.table_aggregate->expression.empty()) {
+              std::vector<double> computed;
+              auto evaluate_group = [&](const WordTableInputs& group) {
+                Values inputs;
+                for (double n : group.literals) inputs.Include({n, n, n, n, 1});
+                for (size_t argument : group.computed) {
+                  double n = computed[argument];
+                  inputs.Include({n, n, n, n, 1});
+                }
+                for (size_t d : group.directions) inputs.Include(nodes[cell->inputs[d]].values);
+                if (auto it = range_inputs.find(&group); it != range_inputs.end())
+                  for (size_t input : it->second) inputs.Include(nodes[input].values);
+                return inputs.Result(group.kind);
+              };
+              for (const auto& tokens : run.table_aggregate->expressions) {
+                if (tokens.size() == 1 && std::holds_alternative<size_t>(tokens.front())) {
+                  computed.push_back(evaluate_group(run.table_aggregate->groups[std::get<size_t>(tokens.front())]));
+                  continue;
+                }
                 std::string expression;
-                for (const auto& token : run.table_aggregate->expression) {
+                for (const auto& token : tokens) {
                   if (auto* literal = std::get_if<std::string>(&token)) { expression += *literal; continue; }
+                  if (auto* index = std::get_if<size_t>(&token)) {
+                    expression += "(" + base::NumberToString(evaluate_group(run.table_aggregate->groups[*index])) + ")";
+                    continue;
+                  }
                   const auto& operand = std::get<WordTableAggregate::Operand>(token);
                   std::optional<double> number;
                   if (operand.cell) {
@@ -1183,15 +1222,17 @@ void OfficeDocument::RefreshWordTableAggregates(const std::set<size_t>& tables) 
                   if (!number) { expression.clear(); break; }
                   expression += "(" + base::NumberToString(*number) + ")";
                 }
-                auto command = ParseCellArithmetic(expression, calculator, 0);
+                auto command = ParseCellArithmetic(expression, calculator, 0, true);
                 auto calculated = command ? calculator.Summarize(0, *command) : std::nullopt;
-                if (!calculated) {
-                  keep_cached_field = true;
-                  if (!run.hidden) text += run.sequence_result.value_or(run.text);
-                  continue;
-                }
-                value = *calculated;
+                if (!calculated) break;
+                computed.push_back(*calculated);
               }
+              if (computed.size() != run.table_aggregate->expressions.size()) {
+                keep_cached_field = true;
+                if (!run.hidden) text += run.sequence_result.value_or(run.text);
+                continue;
+              }
+              const double value = computed.back();
               raw = base::NumberToString16(value);
               if (auto dot = raw.find(u'.'); dot != raw.npos)
                 raw.replace(dot, 1, base::UTF8ToUTF16(locale.decimal));
@@ -1981,6 +2022,7 @@ void OfficeDocument::ScriptParagraph::Swap(Block& block) {
   tabs.swap(block.position_tabs);
   cell_fill.swap(block.cell_fill);
   edited_cell_fill.swap(block.edited_cell_fill);
+  if (link_targets) link_targets->swap(block.link_targets);
 }
 
 bool OfficeDocument::CommitSlideText(const std::map<size_t, Block>& paragraphs) {
@@ -2025,7 +2067,8 @@ std::optional<DocumentEdits> OfficeDocument::WordScriptChanges(Cursor cursor, st
   return changes;
 }
 
-bool OfficeDocument::CommitScriptEdits(Cursor before, Cursor after, std::map<size_t, Block> paragraphs, ScriptWordEdits edits) {
+bool OfficeDocument::CommitScriptEdits(Cursor before, Cursor after, std::map<size_t, Block> paragraphs, ScriptWordEdits edits,
+                                       std::map<size_t, std::vector<gfx::Range>>* feedback_ranges) {
   if (format != "docx" || before.block >= blocks.size() || after.block != before.block) return false;
   Change change{before, after, {}, {}};
   auto same = [](const Block& old, const Block& updated) {
@@ -2047,7 +2090,8 @@ bool OfficeDocument::CommitScriptEdits(Cursor before, Cursor after, std::map<siz
     if (!same(blocks[index], updated))
       change.script.emplace(index, ScriptParagraph{std::move(updated.runs), std::move(static_cast<ParagraphFormat&>(updated)),
                                                   std::move(updated.paragraph_patch),
-                                                  std::move(updated.position_tabs), updated.cell_fill, updated.edited_cell_fill});
+                                                  std::move(updated.position_tabs), updated.cell_fill, updated.edited_cell_fill,
+                                                  updated.link_targets != source.link_targets ? std::optional(std::move(updated.link_targets)) : std::nullopt});
   }
   for (const auto& [section, page] : edits.pages) {
     if (section >= word_sections.size() || !word_sections[section].setup_editable) return false;
@@ -2067,6 +2111,26 @@ bool OfficeDocument::CommitScriptEdits(Cursor before, Cursor after, std::map<siz
     if (anchor < before.block) change.after.block += cells.size();
   }
   if (change.IsScript() || !change.pages.empty()) {
+    if (feedback_ranges) {
+      // Publish only committed paragraphs, in their final document order.
+      auto snapshot_ranges = std::exchange(*feedback_ranges, {});
+      auto inserted = change.inserted.begin();
+      size_t shift = 0;
+      auto add_inserted = [&] {
+        for (size_t i = 0; i < inserted->second.size(); ++i) {
+          ++shift;
+          (*feedback_ranges)[inserted->first + shift].push_back(gfx::Range::InvalidRange());
+        }
+        ++inserted;
+      };
+      for (const auto& [block, paragraph] : change.script) {
+        while (inserted != change.inserted.end() && inserted->first < block) add_inserted();
+        auto& ranges = (*feedback_ranges)[block + shift];
+        ranges = std::move(snapshot_ranges[block]);
+        if (ranges.empty()) ranges.push_back(gfx::Range::InvalidRange());
+      }
+      while (inserted != change.inserted.end()) add_inserted();
+    }
     SwapScript(change, true);
     Record(std::move(change));
   }
@@ -2294,9 +2358,9 @@ void OfficeDocument::ApplyFormulaNumberFormat(Block& cell, const SheetCommand& f
     auto* nested = std::get_if<SheetCommand::Subexpression>(&formula.arguments.front());
     if (nested) function = nested->get();
   }
-  if (function->operation != Aggregate::kNow) return;
+  if (function->operation != Aggregate::kNow && function->operation != Aggregate::kTime) return;
   auto style = cell_styles[cell.cell_style];
-  style.number_format = 22;  // Built-in short date and time.
+  style.number_format = function->operation == Aggregate::kTime ? 19 : 22;
   style.explicit_number_format = true;
   const size_t original = cell.original_cell_style.value_or(cell.cell_style);
   auto edit = EditedCellStyle(original, cell_styles[original], style);
@@ -3040,6 +3104,7 @@ DocumentEdits DocumentEdits::ReviewRevision(const WordRevisionDecision& decision
 
 DocumentEdits OfficeDocument::Changes(const std::map<size_t, Block>* slide_text) const {
   DocumentEdits changes;
+  changes.range_grants = range_grants;
   for (const auto& [shape, offset] : shape_offsets)
     if (!offset.IsZero()) changes.shape_offsets.emplace(shape, offset);
   for (const auto& [shape, size] : picture_sizes)

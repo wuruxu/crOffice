@@ -289,4 +289,15 @@
   <translation id="5481539921575269612">有効なシート名を指定してください。</translation>
   <translation id="5064534365079767140">同じ名前のシートがすでにあります。</translation>
   <translation id="854609631827110050">表を挿入する前に、編集可能な本文の段落にカーソルを置いてください。</translation>
+  <translation id="7613313948474091755">✦ AI</translation>
+  <translation id="4478756138087737256">AI · 追加した行: <ph name="ROWS"/> · 編集したセル: <ph name="CELLS"/> · 段落: <ph name="PARAGRAPHS"/></translation>
+  <translation id="1483493594462132177">送信</translation>
+  <translation id="3509422916887294698">編集を適用中…</translation>
+  <translation id="4821701167830068608">編集をキャンセルしました。</translation>
+  <translation id="2738689051722586841">新しいドキュメントを作成しました。</translation>
+  <translation id="970802306117091916">最後の変更箇所を表示</translation>
+  <translation id="1993115895145959218">変更箇所：<ph name="TOTAL"/> 件 · 表示中：<ph name="VISIBLE"/> 件</translation>
+  <translation id="3642079249143887569">この範囲を編集するためのパスワード</translation>
+  <translation id="6815044817642927100">範囲のパスワードが正しくありません</translation>
+  <translation id="6736494162504728073">注を更新できませんでした。</translation>
 </translationbundle>

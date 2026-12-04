@@ -289,4 +289,15 @@
   <translation id="5481539921575269612">유효한 워크시트 이름을 입력하세요.</translation>
   <translation id="5064534365079767140">같은 이름의 시트가 이미 있습니다.</translation>
   <translation id="854609631827110050">표를 삽입하려면 먼저 편집 가능한 본문 단락에 커서를 놓으세요.</translation>
+  <translation id="7613313948474091755">✦ AI</translation>
+  <translation id="4478756138087737256">AI · 추가된 행: <ph name="ROWS"/> · 편집된 셀: <ph name="CELLS"/> · 단락: <ph name="PARAGRAPHS"/></translation>
+  <translation id="1483493594462132177">보내기</translation>
+  <translation id="3509422916887294698">편집 적용 중…</translation>
+  <translation id="4821701167830068608">편집이 취소되었습니다.</translation>
+  <translation id="2738689051722586841">새 문서를 만들었습니다.</translation>
+  <translation id="970802306117091916">마지막 변경 위치 보기</translation>
+  <translation id="1993115895145959218">변경 <ph name="TOTAL"/>곳 · 화면에 표시된 위치 <ph name="VISIBLE"/>곳</translation>
+  <translation id="3642079249143887569">이 범위를 편집하기 위한 암호</translation>
+  <translation id="6815044817642927100">범위 암호가 올바르지 않습니다</translation>
+  <translation id="6736494162504728073">노트를 업데이트할 수 없습니다.</translation>
 </translationbundle>

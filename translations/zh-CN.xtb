@@ -289,4 +289,15 @@
   <translation id="5481539921575269612">请输入有效的工作表名称。</translation>
   <translation id="5064534365079767140">已存在同名工作表。</translation>
   <translation id="854609631827110050">请先将光标放在可编辑的正文段落中，再插入表格。</translation>
+  <translation id="7613313948474091755">✦ AI</translation>
+  <translation id="4478756138087737256">AI · 新增行: <ph name="ROWS"/> · 修改的单元格: <ph name="CELLS"/> · 段落: <ph name="PARAGRAPHS"/></translation>
+  <translation id="1483493594462132177">发送</translation>
+  <translation id="3509422916887294698">正在应用修改…</translation>
+  <translation id="4821701167830068608">已取消修改。</translation>
+  <translation id="2738689051722586841">已创建新文档。</translation>
+  <translation id="970802306117091916">查看最后一处</translation>
+  <translation id="1993115895145959218">已修改 <ph name="TOTAL"/> 处 · 本屏 <ph name="VISIBLE"/> 处</translation>
+  <translation id="3642079249143887569">编辑此区域的密码</translation>
+  <translation id="6815044817642927100">区域密码不正确</translation>
+  <translation id="6736494162504728073">无法更新注释。</translation>
 </translationbundle>

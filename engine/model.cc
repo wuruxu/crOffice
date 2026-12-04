@@ -3,6 +3,7 @@
 #include "url/gurl.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 
@@ -88,7 +89,7 @@ bool Understands(Node* choice, std::string_view prefix, Package* package, const 
 Node* SupportedSlideTransition(Node* transition) {
   if (!transition) return nullptr;
   for (const auto& child : transition->children) {
-    for (auto name : {"fade", "push", "wipe", "split", "cover", "pull", "wheel", "blinds", "checker", "dissolve", "cut"})
+    for (auto name : {"fade", "push", "wipe", "split", "cover", "pull", "wheel", "blinds", "checker", "dissolve", "cut", "randomBar", "strips", "plus"})
       if (child->Is(P, name)) return child.get();
   }
   return nullptr;
@@ -308,17 +309,47 @@ void ApplyPresetAdjustments(Node* preset, SlideGeometry& shape) {
   }
 }
 
-gfx::Vector2d DrawingLightDirection(Node* properties) {
-  const auto dir = Attr(First(First(properties, A, "scene3d"), A, "lightRig"), "dir");
-  if (dir.empty()) return {0, -1};
-  return {dir.contains('l') ? -1 : dir.contains('r') ? 1 : 0,
-          dir.contains('t') ? -1 : dir.contains('b') ? 1 : 0};
+gfx::Vector2dF DrawingLightDirection(Node* properties) {
+  auto* rig = First(First(properties, A, "scene3d"), A, "lightRig");
+  const auto dir = Attr(rig, "dir");
+  const double x = dir.contains('l') ? -1 : dir.contains('r') ? 1 : 0;
+  const double y = dir.empty() || dir.contains('t') ? -1 : dir.contains('b') ? 1 : 0;
+  auto* rotation = First(rig, A, "rot");
+  if (!rotation) return {static_cast<float>(x), static_cast<float>(y)};
+  auto radians = [&](const char* key) {
+    int angle = 0;
+    base::StringToInt(rotation->Attr(key), &angle);
+    return angle * (std::numbers::pi / 10800000.);
+  };
+  const double lat = radians("lat"), lon = radians("lon"), rev = radians("rev");
+  // MS-OI29500 2.1.1274: rot overrides dir. Our bevel renderer uses
+  // the primary light of each rig, projected into screen coordinates.
+  const auto preset = rig->Attr("rig");
+  std::array<double, 3> key = {0, -1, 0};
+  if (preset == "threePt") key = {-.6515, -.2693, -.7093};
+  else if (preset == "balanced") key = {.5263, -.4092, -.7453};
+  else if (preset == "twoPt") key = {.5266, -.4089, -.7454};
+  else if (preset == "soft") key = {-.6897, .2484, -.6802};
+  else if (preset == "harsh") key = {.6689, -.6755, -.3104};
+  else if (preset == "flood") key = {.5685, -.7651, -.3022};
+  else if (preset == "flat") key = {-.9546, -.1619, -.2502};
+  else if (preset == "morning" || preset == "sunrise" || preset == "sunset" ||
+           preset == "chilly" || preset == "freezing") key = {.6574, -.7316, -.1806};
+  const double rx = key[1] * std::cos(rev) + key[0] * std::sin(rev);
+  const double ry = key[1] * std::sin(rev) - key[0] * std::cos(rev);
+  const double rz = ry * std::sin(lat) - key[2] * std::cos(lat);
+  return {static_cast<float>(rx * std::cos(lon) + rz * std::sin(lon)),
+          static_cast<float>(ry * std::cos(lat) + key[2] * std::sin(lat))};
 }
 
 float ReadSoftEdge(Node* effects) {
   int64_t radius;
   if (!base::StringToInt64(Attr(First(effects, A, "softEdge"), "rad"), &radius)) return 0;
   return std::clamp(radius / 9525., 0., 32000.);
+}
+
+static double EncodedSRGB(double linear) {
+  return linear <= .0031308 ? 12.92 * linear : 1.055 * std::pow(linear, 1. / 2.4) - .055;
 }
 
 std::optional<uint32_t> DrawingComponentColor(Node* source) {
@@ -332,7 +363,7 @@ std::optional<uint32_t> DrawingComponentColor(Node* source) {
   if (source->Is(A, "scrgbClr")) {
     auto channel = [&](const char* key) {
       double linear = DrawingPercent(source->Attr(key), 0, 0, 1);
-      return static_cast<float>(linear <= .0031308 ? 12.92 * linear : 1.055 * std::pow(linear, 1. / 2.4) - .055);
+      return static_cast<float>(EncodedSRGB(linear));
     };
     return SkColor4f{channel("r"), channel("g"), channel("b"), 1}.toSkColor();
   }
@@ -365,7 +396,31 @@ uint32_t ApplyDrawingColorTransforms(Node* source, uint32_t color) {
   double alpha = SkColorGetA(color) / 255.;
   color_utils::HSL hsl;
   color_utils::SkColorToHSL(color | SK_ColorBLACK, &hsl);
+  std::optional<std::array<double, 3>> linear;
+  auto flush_channels = [&] {
+    if (!linear) return;
+    const auto& rgb = *linear;
+    color_utils::SkColorToHSL(SkColor4f{static_cast<float>(EncodedSRGB(rgb[0])),
+        static_cast<float>(EncodedSRGB(rgb[1])), static_cast<float>(EncodedSRGB(rgb[2])), 1}.toSkColor(), &hsl);
+    linear.reset();
+  };
   for (const auto& child : source->children) {
+    if (Namespace(child->uri) != A) continue;
+    auto tag = child->Local();
+    const bool mod = tag.ends_with("Mod"), off = tag.ends_with("Off");
+    if (mod || off) tag.remove_suffix(3);
+    if (tag == "red" || tag == "green" || tag == "blue") {
+      if (!linear) {
+        const auto rgb = SkColor4f::FromColor(color_utils::HSLToSkColor(hsl, 255));
+        auto decode = [](double v) { return v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4); };
+        linear.emplace(std::array{decode(rgb.fR), decode(rgb.fG), decode(rgb.fB)});
+      }
+      double& v = (*linear)[tag == "red" ? 0 : tag == "green" ? 1 : 2];
+      const double pct = DrawingPercent(child->Attr("val"), mod ? 1 : off ? 0 : v, off ? -1 : 0, mod ? 1000 : 1);
+      v = std::clamp(mod ? v * pct : off ? v + pct : pct, 0., 1.);
+      continue;
+    }
+    if (tag != "alpha") flush_channels();
     if (child->Is(A, "hue")) {
       int angle;
       if (base::StringToInt(child->Attr("val"), &angle) && angle >= 0 && angle < 21600000)
@@ -395,6 +450,7 @@ uint32_t ApplyDrawingColorTransforms(Node* source, uint32_t color) {
     hsl.s = std::clamp(hsl.s, 0., 1.);
     hsl.l = std::clamp(hsl.l, 0., 1.);
   }
+  flush_channels();
   return color_utils::HSLToSkColor(hsl, static_cast<int>(255 * alpha + .5));
 }
 
@@ -534,6 +590,195 @@ bool Model::Add(Block block, Binding binding) {
   return true;
 }
 
+namespace {
+
+bool ReadNoteParagraph(Node* paragraph, Ns ns, std::vector<Node*>& text, std::u16string& value) {
+  if (!paragraph || !paragraph->Is(ns, "p")) return false;
+  for (const auto& run : paragraph->children) {
+    if (run->name.empty() || run->Is(ns, "pPr") || run->Is(A, "endParaRPr") ||
+        run->Is(W, "bookmarkStart") || run->Is(W, "bookmarkEnd") || run->Is(W, "proofErr")) continue;
+    if (!run->Is(ns, "r")) return false;
+    for (const auto& leaf : run->children) {
+      if (leaf->name.empty() || leaf->Is(ns, "rPr") || leaf->Is(W, "footnoteRef") || leaf->Is(W, "endnoteRef")) continue;
+      if (!leaf->Is(ns, "t")) return false;
+      text.push_back(leaf.get());
+      value += base::UTF8ToUTF16(leaf->Value());
+    }
+  }
+  return true;
+}
+
+// Preserve the run properties on either side of a replacement and leave note
+// reference marks, bookmarks and paragraph properties in their original nodes.
+bool ReplaceNoteParagraph(Node* paragraph, Ns ns, const std::u16string& value) {
+  std::vector<Node*> leaves;
+  std::u16string old;
+  if (!ReadNoteParagraph(paragraph, ns, leaves, old)) return false;
+  if (old == value) return true;
+  if (leaves.empty())
+    leaves.push_back(paragraph->Add("r", paragraph->First(A, "endParaRPr"))->Add("t"));
+  size_t first = std::mismatch(old.begin(), old.end(), value.begin(), value.end()).first - old.begin();
+  if (first < old.size() && first && old[first] >= 0xdc00 && old[first] <= 0xdfff) --first;
+  size_t tail = 0;
+  while (tail < old.size() - first && tail < value.size() - first &&
+         old[old.size()-tail-1] == value[value.size()-tail-1]) ++tail;
+  if (tail && old[old.size()-tail] >= 0xdc00 && old[old.size()-tail] <= 0xdfff) --tail;
+  const size_t last = old.size() - tail;
+  bool inserted = false;
+  size_t start = 0;
+  for (auto* leaf : leaves) {
+    auto original = base::UTF8ToUTF16(leaf->Value());
+    const size_t end = start + original.size();
+    if (end >= first && start <= last) {
+      auto replacement = original.substr(0, std::clamp(first, start, end) - start);
+      if (!inserted) { replacement.append(value, first, value.size() - tail - first); inserted = true; }
+      replacement.append(original, std::clamp(last, start, end) - start);
+      if (replacement != original) leaf->SetText(base::UTF16ToUTF8(replacement), ns == W);
+    }
+    start = end;
+  }
+  return true;
+}
+}  // namespace
+
+void Model::RegisterNote(NoteKey key, const std::string& part, Node* content) {
+  if (package->signed_package || doc->opening_viewport) return;
+  if (note_targets.contains(key)) { doc->editable_note_text.erase(key); return; }
+  const bool speaker = key.kind == NoteKind::kSpeaker;
+  std::vector<Node*> paragraphs;
+  if (!speaker) paragraphs.push_back(content);
+  else if (content && content->Is(P, "txBody")) paragraphs = content->All(A, "p");
+  note_targets.emplace(key, std::pair{part, content});
+  std::u16string value;
+  for (auto* p : paragraphs) {
+    if (p != paragraphs.front()) value += u'\n';
+    std::vector<Node*> leaves;
+    if (!ReadNoteParagraph(p, speaker ? A : W, leaves, value)) return;
+  }
+  doc->editable_note_text.emplace(key, std::move(value));
+}
+
+Node* Model::CreateSpeakerNote(size_t section, std::string& part) {
+  auto source = std::ranges::find_if(doc->slide_by_part, [&](const auto& entry) { return entry.second == section; });
+  if (source == doc->slide_by_part.end()) return nullptr;
+  const auto& slide = source->first;
+  auto* slide_root = package->Part(slide);
+  if (!slide_root) return nullptr;
+  const auto& p = slide_root->uri;
+  const bool strict = p.starts_with("http://purl.oclc.org/");
+  const std::string a = strict ? "http://purl.oclc.org/ooxml/drawingml/main" : "http://schemas.openxmlformats.org/drawingml/2006/main";
+  const std::string rel_ns = strict ? "http://purl.oclc.org/ooxml/officeDocument/relationships/" :
+                                      "http://schemas.openxmlformats.org/officeDocument/2006/relationships/";
+  auto relate = [&](const std::string& from, const std::string& role, const std::string& to) {
+    std::string path = package->RelationshipPart(from);
+    if (path.empty()) {
+      size_t dir = from.rfind('/') + 1;
+      path = from.substr(0, dir) + "_rels/" + from.substr(dir) + ".rels";
+      if (!package->AddPart(path, "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"/>",
+                            "application/vnd.openxmlformats-package.relationships+xml")) return false;
+    }
+    Relationships existing;
+    if (!package->ReadLinks(from, existing)) return false;
+    std::string id;
+    size_t n = 1;
+    do { id = "rId" + base::NumberToString(n++); } while (existing.contains(id));
+    auto* link = package->Part(path)->Add("Relationship");
+    link->SetAttr("Id", id);
+    link->SetAttr("Type", rel_ns + role);
+    link->SetAttr("Target", "/" + to);
+    modified.insert(path);
+    return true;
+  };
+  if (part == slide) {
+    const auto dir = package->main.substr(0, package->main.rfind('/') + 1);
+    size_t n = section + 1;
+    do { part = dir + "notesSlides/notesSlide" + base::NumberToString(n++) + ".xml"; } while (!package->FindPart(part).empty());
+    const std::string xml = "<p:notes xmlns:p=\"" + p + "\" xmlns:a=\"" + a +
+        "\"><p:cSld><p:spTree><p:nvGrpSpPr><p:cNvPr id=\"1\" name=\"\"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>"
+        "<p:grpSpPr/></p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:notes>";
+    if (!package->AddPart(part, xml, "application/vnd.openxmlformats-officedocument.presentationml.notesSlide+xml") ||
+        !relate(slide, "notesSlide", part) || !relate(part, "slide", slide)) return nullptr;
+    if (const auto* master = Related(links, "notesMaster"); master && !master->target.empty() &&
+        !relate(part, "notesMaster", master->target)) return nullptr;
+    modified.insert("[Content_Types].xml");
+  }
+  auto* tree = First(First(package->Part(part), P, "cSld"), P, "spTree");
+  if (!tree) return nullptr;
+  Node* shape = nullptr;
+  for (auto* existing : tree->All(P, "sp")) {
+    auto* nv = First(existing->First(P, "nvSpPr"), P, "nvPr");
+    if (Attr(First(nv, P, "ph"), "type") == "body") { shape = existing; break; }
+  }
+  if (!shape) {
+    std::set<unsigned> ids;
+    std::vector<Node*> nodes{tree};
+    for (size_t i = 0; i < nodes.size(); ++i) for (const auto& child : nodes[i]->children) {
+      unsigned id;
+      if (child->Is(P, "cNvPr") && base::StringToUint(child->Attr("id"), &id)) ids.insert(id);
+      if (!child->children.empty()) nodes.push_back(child.get());
+    }
+    unsigned id = 2;
+    while (ids.contains(id)) ++id;
+    shape = tree->Add("sp", tree->First(P, "extLst"));
+    auto* nonvisual = shape->Add("nvSpPr");
+    auto* props = nonvisual->Add("cNvPr");
+    props->SetAttr("id", base::NumberToString(id));
+    props->SetAttr("name", "Notes");
+    nonvisual->Add("cNvSpPr");
+    auto* placeholder = nonvisual->Add("nvPr")->Add("ph");
+    placeholder->SetAttr("type", "body");
+    placeholder->SetAttr("idx", "1");
+    shape->Add("spPr");
+  }
+  auto* body = shape->Add("txBody", shape->First(P, "extLst"));
+  body->SetAttr("xmlns:a", a, "http://www.w3.org/2000/xmlns/");
+  for (auto tag : {"bodyPr", "lstStyle", "p"}) {
+    auto child = std::make_unique<Node>();
+    child->uri = a;
+    child->name = std::string("a:") + tag;
+    body->Insert(std::move(child));
+  }
+  return body;
+}
+
+bool Model::WriteNote(NoteKey key, const std::u16string& value) {
+  if (!doc->editable_note_text.contains(key) || value.size() > (1u << 20)) return false;
+  if (doc->editable_note_text.at(key) == value) return true;
+  if (std::ranges::any_of(value, [](char16_t c) { return (c < 32 && c != u'\n' && c != u'\t') || c == 0xfffe || c == 0xffff; })) return false;
+  auto [part, node] = note_targets.at(key);
+  if (key.kind != NoteKind::kSpeaker) {
+    if (value.find_first_of(u"\n\t") != value.npos || !ReplaceNoteParagraph(node, W, value)) return false;
+  } else {
+    if ((!node || !node->Is(P, "txBody")) && !(node = CreateSpeakerNote(key.id, part))) return false;
+    auto paragraphs = node->All(A, "p");
+    if (paragraphs.empty()) return false;
+    // Match the common suffix before adding/removing paragraphs, so an insertion
+    // near the beginning preserves the formatting of the paragraphs after it.
+    auto lines = base::SplitString(value, u"\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
+    if (lines.empty()) lines.emplace_back();
+    if (lines.size() > kMaxDocumentBlocks) return false;
+    size_t old_end = paragraphs.size(), new_end = lines.size();
+    while (old_end && new_end) {
+      std::vector<Node*> leaves;
+      std::u16string old;
+      if (!ReadNoteParagraph(paragraphs[old_end-1], A, leaves, old)) return false;
+      if (old != lines[new_end-1]) break;
+      --old_end; --new_end;
+    }
+    for (size_t i = 0; i < std::min(new_end, old_end); ++i)
+      if (!ReplaceNoteParagraph(paragraphs[i], A, lines[i])) return false;
+    for (size_t i = old_end; i < new_end; ++i) {
+      auto p = paragraphs.front()->Clone(false);
+      if (auto* style = paragraphs[i && old_end ? old_end-1 : 0]->First(A, "pPr")) p->Insert(style->Clone());
+      auto* inserted = node->Insert(std::move(p), old_end < paragraphs.size() ? paragraphs[old_end] : nullptr);
+      if (!ReplaceNoteParagraph(inserted, A, lines[i])) return false;
+    }
+    for (size_t i = new_end; i < old_end; ++i) node->Take(paragraphs[i]);
+  }
+  modified.insert(part);
+  return true;
+}
+
 bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
                std::map<std::string, std::string>& replacements, const WordFieldValues& fields) {
   Model model(package, doc);
@@ -545,6 +790,7 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
     if (!model.Word(root, edits)) return false;
   } else if (root->Is(S, "workbook") && ContentType(package, package.main, "spreadsheetml.sheet.main")) {
     doc.format = "xlsx";
+    doc.range_grants = std::move(edits.range_grants);
     for (const auto& [index, edit] : edits.blocks)
       if (edit.new_cell) model.addressed_edits.try_emplace(*edit.new_cell);
     if (!model.Workbook(root) || !model.AppendWorksheets(root, edits.added_worksheets)) return false;
@@ -556,9 +802,10 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
     return false;
   }
 
+  if (edits.note_text && !model.WriteNote(edits.note_text->first, edits.note_text->second)) return false;
   WordFieldValues saved_dates;
   if (!doc.last_word_save.is_null() && doc.has_property_fields && !doc.filling_forms)
-    saved_dates = OfficeDocument::SavedDateValues(doc.blocks, doc.last_word_save);
+    saved_dates = OfficeDocument::SavedPropertyValues(doc.blocks, doc.last_word_save, doc.path);
   auto write_field = [&](const auto& position, const auto& value) {
     const auto [block, run] = position;
     if (doc.format != "docx" || doc.track_revisions || block >= doc.blocks.size() ||
@@ -723,8 +970,9 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
       !edits.lookup_arrays.empty() || package_recalculation) &&
       !model.FinishWorkbook(edits.save_completed_calculation && !package_recalculation)) return false;
   if (doc.format == "xlsx" && !model.WriteChartCaches(edits)) return false;
+  if (edits.sheet_chart && (doc.format != "xlsx" || !model.WriteSheetChart(*edits.sheet_chart))) return false;
   for (const auto& workbook : edits.chart_workbooks)
-    if (doc.format != "pptx" || !WriteChartWorkbook(package, workbook, replacements)) return false;
+    if ((doc.format != "pptx" && !doc.can_edit_word_charts) || !WriteChartWorkbook(package, workbook, replacements)) return false;
   for (const auto& path : model.modified)
     replacements.emplace(path, package.xml.at(path)->Serialize());
   return true;

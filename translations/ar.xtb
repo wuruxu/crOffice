@@ -289,4 +289,15 @@
   <translation id="5481539921575269612">اختر اسمًا صالحًا لورقة العمل.</translation>
   <translation id="5064534365079767140">توجد ورقة بهذا الاسم بالفعل.</translation>
   <translation id="854609631827110050">ضع المؤشر في فقرة قابلة للتحرير في متن المستند قبل إدراج الجدول.</translation>
+  <translation id="7613313948474091755">✦ الذكاء الاصطناعي</translation>
+  <translation id="4478756138087737256">الذكاء الاصطناعي · الصفوف المضافة: <ph name="ROWS"/> · الخلايا المعدّلة: <ph name="CELLS"/> · الفقرات: <ph name="PARAGRAPHS"/></translation>
+  <translation id="1483493594462132177">إرسال</translation>
+  <translation id="3509422916887294698">جارٍ تطبيق التعديل…</translation>
+  <translation id="4821701167830068608">أُلغي التعديل.</translation>
+  <translation id="2738689051722586841">تم إنشاء مستند جديد.</translation>
+  <translation id="970802306117091916">عرض آخر تعديل</translation>
+  <translation id="1993115895145959218">التغييرات: <ph name="TOTAL"/> · الظاهر منها: <ph name="VISIBLE"/></translation>
+  <translation id="3642079249143887569">كلمة مرور تحرير هذا النطاق</translation>
+  <translation id="6815044817642927100">كلمة مرور النطاق غير صحيحة</translation>
+  <translation id="6736494162504728073">تعذّر تحديث الملاحظة.</translation>
 </translationbundle>

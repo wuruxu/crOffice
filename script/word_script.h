@@ -16,6 +16,8 @@ struct DocumentScriptResult {
   int error_message = 0;
   bool replaces_rich_story = false;
   std::optional<size_t> page_replacements;
+  // UTF-16 ranges in the final paragraph, keyed by its script snapshot ID.
+  std::map<size_t, std::vector<gfx::Range>> word_feedback_ranges;
   std::map<size_t, Block> paragraphs;
   ScriptWordEdits word_edits;
   std::vector<WordRevisionDecision> revision_decisions;
@@ -36,6 +38,8 @@ struct DocumentScriptResult {
   std::vector<DocumentEdits::ChartWorkbook> chart_workbooks;
   std::vector<std::u16string> added_sheets;
   std::map<int, std::string> number_formats;
+  std::u16string report;
+  bool report_only = false;
   std::u16string sheet_summary;
   std::map<size_t, CellStyle> cell_styles;
   std::optional<WordDraft> draft;
@@ -53,6 +57,7 @@ struct WordScriptPage {
   bool can_undo = false;
   bool can_redo = false;
   std::optional<CellRange> sheet_selection;
+  std::string selected_chart_id;
   std::optional<int> selected_shape;
   bool shape_fillable = false;
   bool shape_alignable = false;

@@ -637,8 +637,8 @@ std::optional<std::u16string> WordFormChoices::FormatInput(std::u16string_view v
   } else {
     const bool japanese = calendar == Calendar::kJapanese;
     const bool taiwan = calendar == Calendar::kTaiwan;
-    icu::Locale date_locale(locale ? locale : japanese ? "ja_JP" : taiwan ? "zh_TW" : nullptr);
-    if (date_picker) date_locale.setKeywordValue("calendar", japanese ? "japanese" : taiwan ? "roc" : "gregorian", status);
+    icu::Locale date_locale(locale ? locale : japanese ? "ja_JP" : taiwan ? "zh_TW" : calendar == Calendar::kHijri ? "ar" : nullptr);
+    if (date_picker) date_locale.setKeywordValue("calendar", japanese ? "japanese" : taiwan ? "roc" : calendar == Calendar::kHijri ? "islamic-civil" : "gregorian", status);
     const auto picture = WordDatePattern(format, japanese || taiwan);
     if (!format.empty() && picture.empty()) return {};
     auto make = [&](std::u16string_view pattern) {

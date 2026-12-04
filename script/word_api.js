@@ -47,8 +47,8 @@
   /** @returns {WordSearch} */
   function search(scope) {
     return {
-      findAll(needle) {
-        return call({op: "findAll", scope, needle}).map(range);
+      findAll(needle, options = {}) {
+        return call({op: "findAll", scope, needle, options}).map(range);
       },
       replaceAll(needle, replacement, options) {
         return replace(scope, needle, replacement, options);
@@ -61,13 +61,14 @@
   }
 
   const tableHandles = new Map();
+  let capturedTableRow;
 
   /** @param {WordTableOptions=} options */
   function queueTable(op, target, rows, columns, options = {}) {
     if (!options || typeof options !== "object" || Array.isArray(options) ||
         Object.keys(options).some(key => key !== "headerFill"))
       throw new TypeError("Expected table options with an optional headerFill.");
-    if (!Number.isSafeInteger(rows) || !Number.isSafeInteger(columns) || rows < 1 || columns < 1 || columns > 63)
+    if (!Number.isSafeInteger(rows) || !Number.isSafeInteger(columns) || rows < 1 || columns < 1 || columns > 63 || rows * columns > 200000)
       throw new RangeError("Invalid table dimensions.");
     let first;
     queue({op, ...target, rows, columns, headerFill: options.headerFill}, id => {
@@ -102,6 +103,7 @@
       get text() { return read().text; },
       set text(value) { queue({op: "replace", ...target, text: value}); },
       getHyperlinks: () => call({op: "wordHyperlinks", ...target}),
+      setHyperlink: ({bookmark}) => queue({op: "wordSetHyperlink", ...target, bookmark}),
       font: Object.freeze(font),
       setFormat,
       insertParagraphs(paragraphs) {
@@ -174,31 +176,59 @@
         }
       }
       const covered = cell && (cell.start !== column || cell.anchor !== undefined);
-      if (cell?.anchor !== undefined) cell = bySource.get(cell.anchor);
-      return cell ? {key: cell.ids[0], covered, ids: () => cell.ids} : null;
+      const vertical = cell?.anchor !== undefined;
+      if (vertical) cell = bySource.get(cell.anchor);
+      return cell ? {key: cell.ids[0], covered, vertical, ids: () => cell.ids} : null;
     });
     tableHandles.set(first, handle);
+    const caretCell = metadata.hasSelection && entries.find(entry => entry.id === selection);
+    if (caretCell) capturedTableRow = handle.getRow(rows.indexOf(caretCell.row));
     return handle;
+  }
+
+  function currentTable() {
+    if (!metadata.hasSelection) return null;
+    const entries = call({op: "currentTable"});
+    return entries ? table(entries) : null;
   }
 
   /** @returns {WordTable} */
   function tableHandle(rowCount, columnCount, anchor, original) {
+    // A handle keeps its row key while queued insertions change physical positions.
+    const order = Array.from({length: rowCount}, (_, row) => row);
     const addedRows = new Map(), addedColumns = new Map();
     function resolve(row, col) {
-      const id = addedRows.get(row)?.[col] ?? addedColumns.get(col)?.[row];
-      return id === undefined ? original(row, col) : {key: id, ids: () => [id]};
+      const key = order[row];
+      const added = addedRows.get(key)?.[col];
+      if (added) return added;
+      const id = addedColumns.get(col)?.get(key);
+      return id === undefined ? original(key, col) : {key: id, ids: () => [id]};
     }
-    function append(column, values) {
-      queue({op: column ? "appendWordColumn" : "appendWordRow", get id() { return anchor(); },
-        get rows() { return rowCount; }, get columns() { return columnCount; }, values,
+    function append(column, values, relative = undefined, after = false) {
+      const donor = () => relative === undefined ? rowCount - 1 : order.indexOf(relative);
+      const position = () => relative === undefined ? rowCount : donor() + Number(after);
+      queue({op: column ? "appendWordColumn" : relative === undefined ? "appendWordRow" : "insertWordRow",
+        get id() { return anchor(); }, get rows() { return rowCount; }, get columns() { return columnCount; }, values,
+        get position() { return column ? undefined : position(); }, get donor() { return column ? undefined : donor(); },
         get templates() {
-          const count = column ? rowCount : columnCount;
-          return Array.from({length: count}, (_, i) =>
-            resolve(column ? i : rowCount - 1, column ? columnCount - 1 : i)?.ids()[0] ?? null);
+          const at = position();
+          if (!column && at < rowCount && values.some((text, c) => text && resolve(at, c)?.vertical))
+            throw new RangeError("Cannot place text inside a continuing vertical merge.");
+          return Array.from({length: column ? rowCount : columnCount}, (_, i) =>
+            resolve(column ? i : donor(), column ? columnCount - 1 : i)?.ids()[0] ?? null);
         },
       }, ids => {
-        if (column) addedColumns.set(columnCount++, ids);
-        else addedRows.set(rowCount++, ids);
+        if (column) {
+          addedColumns.set(columnCount++, new Map(order.map((key, i) => [key, ids[i]])));
+          return;
+        }
+        const at = position();
+        const cells = ids.map((id, col) => {
+          const next = at < rowCount ? resolve(at, col) : null;
+          return next?.vertical ? next : {key: id, ids: () => [id]};
+        });
+        addedRows.set(rowCount, cells);
+        order.splice(at, 0, rowCount++);
       });
     }
     function check(index, size) {
@@ -210,7 +240,43 @@
       queue({op: "tableCells", get cells() { return cells.map(cell => cell.ids()); }, fill: patch.fill,
         font: patch.font === undefined ? undefined : {...patch.font}});
     }
-    return Object.freeze({
+    function namedColumns(names) {
+      if (!Array.isArray(names) || !names.length || names.some(name => typeof name !== "string"))
+        throw new TypeError("Supply a nonempty list of column headers.");
+      const headers = handle.readMatrix(0, 0, 1, columnCount)[0];
+      const indexed = new Map();
+      for (const key of names) {
+        const name = key.trim();
+        const matches = headers.flatMap((text, c) => text !== null && text.trim() === name ? [c] : []);
+        if (!name || matches.length !== 1 || indexed.has(matches[0]))
+          throw new RangeError("Unknown or ambiguous column header: " + key);
+        indexed.set(matches[0], key);
+      }
+      return indexed;
+    }
+    function namedValues(record) {
+      if (!record || typeof record !== "object" || Array.isArray(record))
+        throw new TypeError("Supply a nonempty record keyed by column headers.");
+      const fields = namedColumns(Object.keys(record));
+      for (const [col, key] of fields) {
+        if (typeof record[key] !== "string") throw new TypeError("Expected Word cell text.");
+        fields.set(col, record[key]);
+      }
+      return fields;
+    }
+
+    function insertRelative(key, values, after) {
+      if (!Array.isArray(values)) {
+        const fields = namedValues(values);
+        values = Array.from({length: columnCount}, (_, c) => fields.get(c) ?? "");
+      }
+      if (values.length > columnCount || values.some(v => typeof v !== "string"))
+        throw new TypeError("Supply text values within the table width.");
+      append(false, [...values], key, after);
+    }
+
+    /** @type {WordTable} */
+    const handle = Object.freeze({
       get rowCount() { return rowCount; },
       get columnCount() { return columnCount; },
       appendColumn({header = ""} = {}) {
@@ -263,16 +329,60 @@
         return cell ? Object.freeze({getParagraphs: () => cell.ids().map(paragraph),
           setFormat: patch => format([cell], patch)}) : null;
       },
+      findRows(criteria) {
+        const fields = [...namedValues(criteria)];
+        const matches = [];
+        const batchSize = Math.min(256, Math.floor(65536 / fields.length));
+        for (let start = 1; start < rowCount; start += batchSize) {
+          const matrix = Array.from({length: Math.min(batchSize, rowCount - start)}, (_, n) =>
+            fields.map(([c]) => {
+              const cell = resolve(start + n, c);
+              return cell && !cell.covered ? cell.ids() : null;
+            }));
+          const values = call({op: "readWordMatrix", matrix});
+          values.forEach((line, n) => {
+            if (fields.every(([, text], i) => line[i] === text)) matches.push(handle.getRow(start + n));
+          });
+        }
+        return matches;
+      },
       getRow(row) {
         check(row, rowCount);
-        return Object.freeze({setFormat(patch) {
-          const cells = new Map();
-          for (let col = 0; col < columnCount; ++col) {
-            const cell = resolve(row, col);
-            if (cell) cells.set(cell.key, cell);
-          }
-          format([...cells.values()], patch);
-        }});
+        const key = order[row];
+        return Object.freeze({
+          get index() { return order.indexOf(key); },
+          insertBefore(values) { insertRelative(key, values, false); },
+          insertAfter(values) { insertRelative(key, values, true); },
+          getValues(names) {
+            const fields = namedColumns(names);
+            const position = order.indexOf(key);
+            const cells = Array.from(fields.keys(), col => {
+              const cell = resolve(position, col);
+              return cell && !cell.covered ? cell.ids() : null;
+            });
+            const [values] = call({op: "readWordMatrix", matrix: [cells]});
+            return Object.fromEntries(Array.from(fields.values(), (name, i) => [name, values[i]]));
+          },
+          setValues(record) {
+            const cells = [], texts = [];
+            const position = order.indexOf(key);
+            for (const [col, value] of namedValues(record)) {
+              const cell = resolve(position, col);
+              if (!cell || cell.covered) throw new RangeError("Cannot write an omitted or covered cell.");
+              cells.push(cell); texts.push(value);
+            }
+            queue({op: "tableCells", get cells() { return cells.map(cell => cell.ids()); }, texts});
+          },
+          setFormat(patch) {
+            const position = order.indexOf(key);
+            const cells = new Map();
+            for (let col = 0; col < columnCount; ++col) {
+              const cell = resolve(position, col);
+              if (cell) cells.set(cell.key, cell);
+            }
+            format([...cells.values()], patch);
+          },
+        });
       },
       readMatrix(row = 0, column = 0, rows = rowCount - row, columns = columnCount - column) {
         check(row, rowCount); check(column, columnCount);
@@ -305,6 +415,7 @@
         queue({op: "tableCells", get cells() { return [...cells.values()].map(cell => cell.ids()); }, texts});
       },
     });
+    return handle;
   }
 
   function sync() {
@@ -361,8 +472,8 @@
     const handle = Object.freeze({title: entry.title, level: entry.level,
       getParagraphs: ({includeSubchapters = true} = {}) =>
           call({op: "chapterParagraphs", ...scope(includeSubchapters)}).map(paragraph),
-      findAll: (needle, {includeSubchapters = true} = {}) =>
-          search(scope(includeSubchapters)).findAll(needle),
+      findAll: (needle, {includeSubchapters = true, ...options} = {}) =>
+          search(scope(includeSubchapters)).findAll(needle, options),
       replaceAll: (needle, text, {includeSubchapters = true, ...options} = {}) =>
           replace(scope(includeSubchapters), needle, text, options),
       moveBefore(target) {
@@ -423,10 +534,13 @@
     updateTableOfContents: ({mode = "all"} = {}) => queue({op: "refreshToc", mode}),
     createDraft(paragraphs) { queue({op: "createDraft", paragraphs: draftParagraphs(paragraphs)}); },
     insertTable(rows, columns, options) { return queueTable("insertTableAtSelection", {}, rows, columns, options); },
-    getCurrentTable() {
-      if (!metadata.hasSelection) return null;
-      const entries = call({op: "currentTable"});
-      return entries ? table(entries) : null;
+    getCurrentTable: currentTable,
+    getCurrentTableRow() {
+      if (capturedTableRow === undefined) {
+        currentTable();
+        capturedTableRow ??= null;
+      }
+      return capturedTableRow;
     },
     getCurrentLine() { return metadata.line ? range(metadata.line) : null; },
     getTitleParagraph() { return metadata.title === undefined ? null : paragraph(metadata.title); },
@@ -498,6 +612,16 @@
         get empty() { return current().data === null; }});
     }
     return Object.freeze({
+      /** @param {ExcelCrossTabOptions} options */
+      crossTab({rows, columns, metric = "rowCount", value}) {
+        if ((metric !== "rowCount" && metric !== "sum") || (metric === "sum") !== (value !== undefined))
+          throw new TypeError("Use rowCount, or sum with a named value column.");
+        const target = current();
+        const row = excelColumn(target, rows);
+        return call({op: "excelCrossTab", sheet, address: target.data ?? target.address, empty: target.data === null,
+          conditions, visibleRows, rowName: row.name, rowColumn: row.index, groupColumn: excelColumn(target, columns).index,
+          metric, valueColumn: value === undefined ? undefined : excelColumn(target, value).index});
+      },
       selectColumns(names) {
         if (!Array.isArray(names) || !names.length) throw new TypeError("Select at least one named column.");
         const columns = names.map(name => excelColumn(layout, name).index);
@@ -563,6 +687,97 @@
     });
   }
 
+  function chartPatch(options, adding) {
+    if (!options || typeof options !== "object" || Array.isArray(options) ||
+        Object.keys(options).some(k => !["title", "type", "placement", "legend", "dataLabels", "categoryAxis", "valueAxis"].includes(k) && !(adding && k === "source")))
+      throw new TypeError("Expected worksheet chart options.");
+    const patch = {};
+    if ("title" in options) {
+      if (typeof options.title !== "string") throw new TypeError("Expected a chart title.");
+      patch.title = options.title;
+    }
+    if (adding || "type" in options) {
+      if (!["columnClustered", "columnStacked"].includes(options.type)) throw new TypeError("Unknown column chart type.");
+      patch.type = options.type;
+    }
+    if ("placement" in options) {
+      const where = options.placement;
+      if (!where || typeof where.from !== "string" || typeof where.to !== "string")
+        throw new TypeError("Expected from and to cell addresses for chart placement.");
+      patch.placement = {from: where.from, to: where.to};
+    }
+    if ("categoryAxis" in options) {
+      const axis = options.categoryAxis;
+      if (!axis || !Object.keys(axis).length || Object.keys(axis).some(k => !["labelRotation", "labelInterval"].includes(k)) ||
+          ("labelRotation" in axis && (!Number.isInteger(axis.labelRotation) || Math.abs(axis.labelRotation) > 90)) ||
+          ("labelInterval" in axis && axis.labelInterval !== null &&
+           (!Number.isInteger(axis.labelInterval) || axis.labelInterval < 1 || axis.labelInterval > 2147483647)))
+        throw new TypeError("Expected a rotation from -90 to 90, or a positive whole label interval (null for automatic).");
+      patch.categoryAxis = {...axis};
+    }
+    if ("valueAxis" in options) {
+      const axis = options.valueAxis;
+      if (!axis || !Object.keys(axis).length ||
+          Object.entries(axis).some(([k,v]) => !["minimum", "maximum", "majorUnit"].includes(k) ||
+              (v !== null && (!Number.isFinite(v) || (k === "majorUnit" && v <= 0)))) ||
+          (axis.minimum != null && axis.maximum != null && axis.minimum >= axis.maximum))
+        throw new TypeError("Expected increasing numeric bounds and a positive major unit, or null for automatic.");
+      patch.valueAxis = {...axis};
+    }
+    if ("legend" in options) {
+      const legend = options.legend;
+      if (!legend || typeof legend !== "object" || !Object.keys(legend).length ||
+          Object.keys(legend).some(k => !["position", "visible"].includes(k)) ||
+          ("visible" in legend && typeof legend.visible !== "boolean") ||
+          ("position" in legend && (!["left", "right", "top", "bottom", "topRight"].includes(legend.position) || legend.visible === false)))
+        throw new TypeError("Supply a legend position or visibility.");
+      patch.legend = {...legend};
+    }
+    if ("dataLabels" in options) {
+      const labels = options.dataLabels;
+      if (!labels || typeof labels.showValue !== "boolean" || Object.keys(labels).some(k => k !== "showValue"))
+        throw new TypeError("Expected dataLabels.showValue.");
+      patch.dataLabels = {showValue: labels.showValue};
+    }
+    if (!Object.keys(patch).length) throw new TypeError("Supply at least one chart property.");
+    return patch;
+  }
+
+  function chartSource(range) {
+    const source = excelRanges.get(range);
+    if (!source) throw new TypeError("Use a source range from this workbook.");
+    return {sourceSheet: source.sheet, sourceAddress: source.address};
+  }
+
+  function sheetChart(sheet, initial, add) {
+    let state = initial;
+    const receive = item => { state = item; };
+    if (add) queue(add, receive);
+    const current = () => {
+      if (!state) throw new Error("Sync before reading a new chart.");
+      return state;
+    };
+    const edit = patch => queue({op: "sheetEditChart", sheet, get id() { return current().id; }, ...patch}, receive);
+    return Object.freeze({
+      get id() { return current().id; },
+      get title() { return current().title; },
+      get type() { return current().type; },
+      get source() { const value = current().source; return value && Object.freeze({...value}); },
+      get placement() { const value = current().placement; return value && Object.freeze({...value}); },
+      readData: () => call({op: "sheetChartData", sheet, id: current().id}),
+      getSeries: () => call({op: "sheetChartSeries", sheet, id: current().id}).map(({id, name}) => Object.freeze({
+        id, name,
+        setFormat(format) {
+          if (!format || typeof format.fill !== "string" || !/^#[0-9a-f]{6}$/i.test(format.fill) ||
+              Object.keys(format).some(k => k !== "fill")) throw new TypeError("Expected a series fill in #RRGGBB format.");
+          edit({seriesFormat: {id, fill: format.fill}});
+        },
+      })),
+      setSource: range => edit(chartSource(range)),
+      update: options => edit(chartPatch(options, false)),
+    });
+  }
+
   /** @returns {ExcelWorksheet} */
   function worksheet(entry) {
     const index = entry.index;
@@ -571,6 +786,11 @@
       rename: name => tabEdit("rename", entry, false, name),
       moveTo: position => tabEdit("move", entry, false, position),
       setHidden: hidden => tabEdit("hidden", entry, false, hidden),
+      getCharts: () => call({op: "sheetCharts", sheet: index}).map(item => sheetChart(index, item, null)),
+      addChart(options) {
+        const patch = chartPatch(options, true);
+        return sheetChart(index, null, {op: "sheetAddChart", sheet: index, ...patch, ...chartSource(options.source)});
+      },
       getView: () => call({op: "sheetView", sheet: index}),
       setView(view) {
         if (!view || typeof view !== "object" || !Object.keys(view).length ||
@@ -638,6 +858,7 @@
             getDataRange: () => rangeAt(current().data),
             where: condition => rows().where(condition),
             groupBy: (key, col, metrics) => rows().groupBy(key, col, metrics),
+            crossTab: options => rows().crossTab(options),
             summarize: (col, metrics) => rows().summarize(col, metrics),
             selectColumns: names => rows().selectColumns(names),
             updateRowsByKey(keyColumn, records) {
@@ -666,6 +887,26 @@
                 throw new TypeError("Supply a nonempty array of display strings.");
               queue({op: "tableFilter", ...target, column, values: [...values]});
             },
+            setCustomFilter(column, criterion) {
+              const compound = "conditions" in criterion;
+              const logic = compound ? criterion.logic : "and";
+              const terms = compound ? criterion.conditions : [criterion];
+              if (compound && (!["and", "or"].includes(logic) || !Array.isArray(terms) || terms.length !== 2))
+                throw new TypeError("Supply two comparisons joined by AND or OR.");
+              const conditions = terms.map(({op, value}) => {
+                if (!["eq", "ne", "lt", "lte", "gt", "gte", "contains"].includes(op) ||
+                    !(typeof value === "string" || Number.isFinite(value)) || (op === "contains" && typeof value !== "string"))
+                  throw new TypeError("Supply a comparison and a text or finite numeric value.");
+                return {op, value};
+              });
+              queue({op: "tableCustomFilter", ...target, column, logic, conditions});
+            },
+            setTopBottomFilter(column, {direction, count, percent = false}) {
+              if (!["top", "bottom"].includes(direction) || typeof percent !== "boolean" ||
+                  !Number.isInteger(count) || count < 1 || count > (percent ? 100 : 500))
+                throw new RangeError("Choose top or bottom and 1–500 items or 1–100 percent.");
+              queue({op: "tableTopBottomFilter", ...target, column, direction, count, percent});
+            },
             setColorFilter(column, {by, color}) {
               if (!["fill", "font"].includes(by) || typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color))
                 throw new TypeError("Choose fill or font and supply a #RRGGBB color.");
@@ -690,6 +931,13 @@
           if (headerRow !== undefined && !Number.isInteger(headerRow)) throw new TypeError("Expected a worksheet row number.");
           return call({op: "excelHeaders", ...target, headerRow});
         };
+        /** @param {Parameters<ExcelRange["readPage"]>[0]} options */
+        function readPage({fields, limit, cursor = null} = {}, visibleOnly = false) {
+          if ((limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 65536)) ||
+              (cursor !== null && (!Number.isSafeInteger(cursor) || cursor < 1 || cursor > 1048576)))
+            throw new RangeError("Invalid Excel page limit or cursor.");
+          return call({op: "sheetReadPage", ...target, fields: fields ?? ["values"], limit, cursor, visibleOnly});
+        }
         const range = Object.freeze({
           address, get worksheetName() { return entry.name; },
           setRowHeight: size => queue({op: "sizeTrack", ...target, row: true, size}),
@@ -701,6 +949,7 @@
           where: condition => excelRows(index, headers(undefined)).where(condition),
           selectColumns: names => excelRows(index, headers(undefined)).selectColumns(names),
           visibleOnly: () => Object.freeze({
+            readPage: options => readPage(options, true),
             summarize: (metrics = ["sum", "average", "count"]) =>
                 call({op: "sheetSummary", ...target, metrics, visibleOnly: true}),
           }),
@@ -708,6 +957,7 @@
             if (kind !== "constants") throw new RangeError("Expected clearContents kind constants.");
             queue({op: "excelClearConstants", ...target});
           },
+          crossTab: options => excelRows(index, headers(undefined)).crossTab(options),
           groupBy: (key, column, metrics) => excelRows(index, headers(undefined)).groupBy(key, column, metrics),
           getSuggestedAggregateRange: () => {
             const source = call({op: "excelAggregateRange", ...target});
@@ -746,13 +996,7 @@
           },
           summarize: (metrics = ["sum", "average", "count"]) => call({op: "sheetSummary", ...target, metrics}),
           setFormat(format) { queue({op: "sheetFormat", ...target, format: {...format}}); },
-          /** @param {Parameters<ExcelRange["readPage"]>[0]} options */
-          readPage({fields, limit, cursor = null} = {}) {
-            if ((limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1 || limit > 65536)) ||
-                (cursor !== null && (!Number.isSafeInteger(cursor) || cursor < 1 || cursor > 1048576)))
-              throw new RangeError("Invalid Excel page limit or cursor.");
-            return call({op: "sheetReadPage", ...target, fields: fields ?? ["values"], limit, cursor});
-          },
+          readPage: options => readPage(options),
           read: ({fields = ["values"]} = {}) => call({op: "sheetRead", ...target, fields}),
           setValues: matrix => writeExcelMatrix("sheetValues", target, matrix),
           setFormulas: matrix => writeExcelMatrix("sheetFormulas", target, matrix),
@@ -782,6 +1026,13 @@
       return worksheet(sheet);
     },
     getActiveWorksheet: () => worksheet(metadata.sheets.find(s => s.index === metadata.section)),
+    getSelectedChart() {
+      if (!metadata.selectedChartId) return null;
+      const sheet = metadata.sheets.find(s => s.index === metadata.section);
+      if (!sheet || sheet.hidden) return null;
+      const chart = call({op: "sheetSelectedChart", sheet: sheet.index});
+      return chart ? sheetChart(sheet.index, chart, null) : null;
+    },
     getSelectedRange() {
       return metadata.selectionAddress ? this.getActiveWorksheet().getRange(metadata.selectionAddress) : null;
     },
@@ -868,8 +1119,9 @@
     },
   });
   return async function invoke(script) {
-    await script(Object.freeze(metadata.format === "xlsx" ? {excel: entry, commands} :
-        metadata.format === "pptx" ? {slides: entry, commands} : {word: entry, commands}));
+    const report = ({text}) => { call({op: "report", text}); };
+    await script(Object.freeze(metadata.format === "xlsx" ? {excel: entry, commands, report} :
+        metadata.format === "pptx" ? {slides: entry, commands, report} : {word: entry, commands, report}));
     if (!completed || active || pending.length) throw new Error("Await the run callback before returning.");
   };
 })

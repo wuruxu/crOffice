@@ -190,6 +190,8 @@
       <message name="IDS_CROFFICE_FILTER_BLANKS" desc="Worksheet column filter">(Blanks)</message>
       <message name="IDS_CROFFICE_FILTER_FAILED" desc="Worksheet column filter">The filter could not be applied.</message>
       <message name="IDS_CROFFICE_SLIDE_SHOW" desc="Start the slide show from the first slide">Start slide show</message>
+      <message name="IDS_CROFFICE_RANGE_PASSWORD" desc="Protected worksheet range password dialog">Password to edit this range</message>
+      <message name="IDS_CROFFICE_RANGE_PASSWORD_FAILED" desc="Protected worksheet range password dialog">Incorrect range password</message>
     </messages>
     <messages first_id="31200">
       <message name="IDS_CROFFICE_CELL_TOO_LONG" desc="Excel cell text length limit">A cell can contain up to 32,767 characters. Shorten the text before saving.</message>
@@ -251,6 +253,11 @@
       <message name="IDS_CROFFICE_CELL_BACKGROUND" desc="Spreadsheet cell background color">Cell background color</message>
       <message name="IDS_CROFFICE_FIT_SLIDE" desc="Fit and center the whole slide in the editing viewport">Fit slide to window</message>
       <message name="IDS_CROFFICE_PLAY_FROM_SLIDE" desc="Thumbnail context menu action that starts playback at this exact slide">Start slide show from this slide</message>
+      <message name="IDS_CROFFICE_CODEX_TITLE" desc="Codex panel title" translateable="false">Codex</message>
+      <message name="IDS_CROFFICE_CODEX_SEND" desc="Codex editing conversation">Send</message>
+      <message name="IDS_CROFFICE_CODEX_APPLYING" desc="Codex editing conversation">Applying edit…</message>
+      <message name="IDS_CROFFICE_CODEX_CANCELLED" desc="Codex editing conversation">Edit cancelled.</message>
+      <message name="IDS_CROFFICE_CODEX_DRAFT_CREATED" desc="Codex editing conversation">New document created.</message>
       <message name="IDS_CROFFICE_CODEX_EDIT" desc="Codex Word editing">Edit with Codex</message>
       <message name="IDS_CROFFICE_CODEX_FRESH" desc="Codex Word editing">Start a new conversation</message>
       <message name="IDS_CROFFICE_CODEX_RECOVER" desc="Codex Word editing">Open the draft in a new document?</message>
@@ -387,6 +394,11 @@
       <message name="IDS_CROFFICE_VIEW_NORMAL" desc="Worksheet tab view command">Normal view</message>
       <message name="IDS_CROFFICE_VIEW_LAYOUT" desc="Worksheet tab view command">Page layout view</message>
       <message name="IDS_CROFFICE_VIEW_BREAKS" desc="Worksheet tab view command">Page break preview</message>
+      <message name="IDS_CROFFICE_AI_VIEW_LAST_EDIT" desc="Chat action that scrolls the document to the last change">View last change</message>
+      <message name="IDS_CROFFICE_AI_CHANGE_COUNT" desc="Word edit locations, including those visible upon completion">Changes: <ph name="total">$1<ex>28</ex></ph> · In view: <ph name="visible">$2<ex>5</ex></ph></message>
+      <message name="IDS_CROFFICE_AI_MARKER" desc="Badge on the editing assistant's visual cursor">✦ AI</message>
+      <message name="IDS_CROFFICE_AI_VISIBLE_EDITS" desc="Number of visible Word changes highlighted after an AI edit">AI · New rows: <ph name="rows">$1<ex>2</ex></ph> · Edited cells: <ph name="cells">$2<ex>2</ex></ph> · Paragraphs: <ph name="paragraphs">$3<ex>0</ex></ph></message>
+      <message name="IDS_CROFFICE_NOTE_UPDATE_FAILED" desc="Error when saving a footnote, endnote, or speaker note">Could not update the note.</message>
     </messages>
   </release>
 </grit>

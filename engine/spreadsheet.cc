@@ -1,5 +1,6 @@
 #include "crOffice/engine/model.h"
 
+#include "base/base64.h"
 #include "base/command_line.h"
 #include "base/containers/adapters.h"
 
@@ -231,6 +232,16 @@ size_t IconLevels(CellIcon::Family family) {
          family == CellIcon::kFiveRating || family == CellIcon::kBoxes ? 5 : 3;
 }
 
+bool AddFilterComparison(AutoFilterColumn& rule, std::string_view op, const std::u16string& value) {
+  static constexpr std::pair<std::string_view, std::u16string_view> operators[] = {
+      {"", u"="}, {"equal", u"="}, {"notEqual", u"<>"}, {"greaterThan", u">"},
+      {"greaterThanOrEqual", u">="}, {"lessThan", u"<"}, {"lessThanOrEqual", u"<="}};
+  const auto it = std::ranges::find(operators, op, [](const auto& item) { return item.first; });
+  if (it == std::end(operators)) return false;
+  rule.comparisons.push_back(std::u16string(it->second) + value);
+  return true;
+}
+
 void ReadFilterVisibility(OfficeDocument& doc, size_t sheet, Node* filter, const std::string& part) {
   if (!filter) return;
   auto range = CellRange::Parse(filter->Attr("ref"));
@@ -288,14 +299,9 @@ void ReadFilterVisibility(OfficeDocument& doc, size_t sheet, Node* filter, const
       }
     } else if (auto* custom = column->First(S, "customFilters")) {
       rule.match_all = SheetFlag(custom, "and");
-      static constexpr std::pair<std::string_view, std::u16string_view> operators[] = {
-          {"", u"="}, {"equal", u"="}, {"notEqual", u"<>"}, {"greaterThan", u">"},
-          {"greaterThanOrEqual", u">="}, {"lessThan", u"<"}, {"lessThanOrEqual", u"<="}};
       auto terms = custom->All(S, "customFilter");
       for (auto* item : terms) {
-        auto op = std::ranges::find(operators, item->Attr("operator"), [](const auto& entry) { return entry.first; });
-        if (op == std::end(operators)) break;
-        rule.comparisons.push_back(std::u16string(op->second) + DecodeSheetString(item->Attr("val")));
+        if (!AddFilterComparison(rule, item->Attr("operator"), DecodeSheetString(item->Attr("val")))) break;
       }
       if (!terms.empty() && rule.comparisons.size() == terms.size()) rule.kind = AutoFilterColumn::kCustom;
     } else if (auto* color = column->First(S, "colorFilter")) {
@@ -1324,12 +1330,22 @@ void ReadSheetDrawings(Model& model, Node* worksheet, const std::string& path, s
       }
       if (frame) {
         auto* data = First(First(frame, A, "graphic"), A, "graphicData");
-        d.picture.chart = ReadChart(model, assets, ChartReference(data), [&](Node* fill, size_t accent) {
+        auto* reference_node = ChartReference(data);
+        d.picture.chart = ReadChart(model, assets, reference_node, [&](Node* fill, size_t accent) {
           if (fill) return paint(fill);
           auto color = colors.Theme(4 + accent);
           return color ? std::optional(SK_ColorBLACK | *color) : std::nullopt;
-        }, section);
+        }, colors.scheme, nullptr, section);
         if (!d.picture.chart) continue;
+        d.chart_id = Attr(nv, "id");
+        if (reference_node->Is(Ns::kChart, "chart")) {
+          const auto& part = assets.at(reference_node->Attr("id", Ns::kOfficeRel)).target;
+          if (auto* bars = WorksheetColumnBars(First(model.package->Part(part), Ns::kChart, "chart"))) {
+            const auto grouping = Attr(bars->First(Ns::kChart, "grouping"), "val");
+            if (grouping == "stacked") d.chart_type = SheetDrawing::ChartType::kStackedColumn;
+            else if (grouping == "clustered" || grouping.empty()) d.chart_type = SheetDrawing::ChartType::kClusteredColumn;
+          }
+        }
       } else if (pic) {
         auto* fill = child(pic, "blipFill");
         auto* blip = First(fill, A, "blip");
@@ -1926,6 +1942,55 @@ bool ReadValidationCriteria(Node* item, const OfficeDocument& doc, size_t sheet,
     }
   } else return false;
   return true;
+}
+
+void ReadEditableRanges(Node* worksheet, WorksheetStyles& styles, const std::set<std::u16string>& grants) {
+  std::map<std::u16string, Node*> ranges;
+  auto collect = [&](Node* list, Ns ns) {
+    if (!list) return;
+    for (auto* item : list->All(ns, "protectedRange")) {
+      auto key = base::i18n::FoldCase(DecodeSheetString(item->Attr("name")));
+      if (!key.empty()) ranges[std::move(key)] = item;
+    }
+  };
+  collect(worksheet->First(S, "protectedRanges"), S);
+  if (auto* list = worksheet->First(S, "extLst")) {
+    for (auto* ext : list->All(S, "ext"))
+      collect(ext->First(Ns::kSheet2010, "protectedRanges"), Ns::kSheet2010);
+  }
+  std::vector<CellRange> areas;
+  for (const auto& [name, item] : ranges) {
+    WorksheetStyles::RangePassword verifier;
+    auto has = [&](std::string_view attr) { return std::ranges::any_of(item->attrs, [&](const Attribute& a) {
+      return a.uri.empty() && a.name == attr;
+    }); };
+    const auto legacy = item->Attr("password");
+    verifier.algorithm = item->Attr("algorithmName");
+    const bool hashed = has("algorithmName") || has("hashValue") ||
+                        has("saltValue") || has("spinCount");
+    if (hashed) {
+      if (has("password") || verifier.algorithm.empty() ||
+          !base::Base64Decode(item->Attr("hashValue"), &verifier.digest) || verifier.digest.empty() ||
+          !has("saltValue") || !base::Base64Decode(item->Attr("saltValue"), &verifier.salt) ||
+          verifier.salt.size() > 65536 || !base::StringToUint(item->Attr("spinCount"), &verifier.spins) ||
+          verifier.spins > 10000000) continue;
+    } else if (has("password") && legacy != "0000") {
+      unsigned code;
+      if (legacy.size() != 4 || !base::HexStringToUInt(legacy, &code)) continue;
+      verifier.legacy = code;
+    } else if (has("securityDescriptor") || item->First(S, "securityDescriptor")) continue;
+    std::vector<CellRange> protected_areas;
+    auto refs = item->Is(S, "protectedRange") ? item->Attr("sqref") : Value(item->First(Ns::kExcel2006, "sqref"));
+    for (auto ref : base::SplitStringPiece(refs, base::kWhitespaceASCII, base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+      auto bounds = ReferenceRange(ref, 0);
+      if (!bounds) continue;
+      CellRange area{bounds->first.address, bounds->last.address};
+      if (area.IsValid()) (hashed || verifier.legacy ? protected_areas : areas).push_back(area);
+    }
+    if (!protected_areas.empty()) styles.password_ranges.emplace(name, WorksheetStyles::PasswordRange{
+        WorksheetStyles::ConditionalRanges(std::move(protected_areas)), std::move(verifier), grants.contains(name)});
+  }
+  if (!areas.empty()) styles.editable_ranges.emplace(std::move(areas));
 }
 
 void ReadValidations(Node* worksheet, WorksheetStyles& styles, const OfficeDocument& doc, size_t sheet) {
@@ -2541,7 +2606,11 @@ bool Model::Workbook(Node* root) {
       }
     }
   }
-  doc->date1904 = SheetFlag(root->First(S, "workbookPr"), "date1904");
+  auto* workbook_props = root->First(S, "workbookPr");
+  doc->date1904 = SheetFlag(workbook_props, "date1904");
+  const auto show_objects = Attr(workbook_props, "showObjects");
+  if (show_objects == "none") doc->drawing_display = OfficeDocument::DrawingDisplay::kNone;
+  else if (show_objects == "placeholders") doc->drawing_display = OfficeDocument::DrawingDisplay::kPlaceholders;
   auto* sheets = root->First(S, "sheets");
   if (!sheets) return false;
   if (auto* link = Related(links, "sharedStrings")) {
@@ -2856,6 +2925,7 @@ bool Model::Workbook(Node* root) {
     }
     auto& styles = doc->worksheet_styles.emplace_back();
     styles.chart_sheet = chart_sheet;
+    styles.worksheet_part = path;
     if ((!preview || preview->section == section) && !chart_sheet) {
       if (!ReadPivotTables(path, styles)) return false;
       for (auto& pivot : styles.pivots)
@@ -2980,6 +3050,14 @@ bool Model::Workbook(Node* root) {
     styles.row_geometry.AppendSpan(1, default_height, default_hidden);
     auto* protection = worksheet->First(S, "sheetProtection");
     styles.protected_contents = SheetFlag(protection, "sheet");
+    if (styles.protected_contents) {
+      styles.protected_part = path;
+      const auto granted = doc->range_grants.find(path);
+      ReadEditableRanges(worksheet, styles, granted == doc->range_grants.end() ? std::set<std::u16string>() : granted->second);
+    }
+    auto editable_or_password = [&](CellAddress pos, size_t style) {
+      return doc->CanEditCell(section, pos, style) || (!doc->sheet_locked.back() && styles.HasRangePassword(pos));
+    };
     styles.allow_filters = !doc->sheet_locked.back() && (!styles.protected_contents || !SheetFlag(protection, "autoFilter", true));
     styles.select_locked = !styles.protected_contents || !SheetFlag(protection, "selectLockedCells");
     styles.select_unlocked = !styles.protected_contents || !SheetFlag(protection, "selectUnlockedCells");
@@ -3049,7 +3127,7 @@ bool Model::Workbook(Node* root) {
         block.row = anchor->first.row;
         block.column = anchor->first.column;
         block.cell_style = styles.At(anchor->first);
-        block.editable = doc->CanEditCell(section, block.cell_style);
+        block.editable = editable_or_password(anchor->first, block.cell_style);
         block.sheet_value = SheetValue::kBlank;
         set_anchor(block, anchor->second);
         if (!Add(std::move(block), Binding{path})) return false;
@@ -3276,7 +3354,7 @@ bool Model::Workbook(Node* root) {
           const bool if_na = base::StartsWith(trimmed, "IFNA(", base::CompareCase::INSENSITIVE_ASCII) ||
               base::StartsWith(trimmed, "_xlfn.IFNA(", base::CompareCase::INSENSITIVE_ASCII);
           const bool index_array = base::StartsWith(trimmed, "INDEX(", base::CompareCase::INSENSITIVE_ASCII);
-          if (dynamic || axis || if_na || index_array || base::StartsWith(trimmed, "TRANSPOSE(", base::CompareCase::INSENSITIVE_ASCII)) {
+          if (dynamic || axis || if_na || index_array || base::StartsWith(trimmed, "MMULT(", base::CompareCase::INSENSITIVE_ASCII) || base::StartsWith(trimmed, "TRANSPOSE(", base::CompareCase::INSENSITIVE_ASCII)) {
             auto displayed = DisplayCellFormula(expression);
             parsed = ParseCellArithmetic(base::UTF16ToUTF8(std::u16string_view(displayed).substr(1)), *doc, section, true, address);
           }
@@ -3286,7 +3364,7 @@ bool Model::Workbook(Node* root) {
             fixed = nested && parsed->MaySpill() &&
                 (((*nested)->operation == Aggregate::kRow && area->Width() == 1) ||
                  ((*nested)->operation == Aggregate::kColumn && area->Height() == 1) ||
-                 (*nested)->operation == Aggregate::kIfNa || (*nested)->operation == Aggregate::kTranspose || (*nested)->operation == Aggregate::kIndex);
+                 (*nested)->operation == Aggregate::kIfNa || (*nested)->operation == Aggregate::kMmult || (*nested)->operation == Aggregate::kTranspose || (*nested)->operation == Aggregate::kIndex);
           }
           const bool spill = dynamic && ((parsed && parsed->MaySpill()) ||
               base::StartsWith(expression, "_xlfn._xlws.FILTER(", base::CompareCase::INSENSITIVE_ASCII) ||
@@ -3345,7 +3423,7 @@ bool Model::Workbook(Node* root) {
         else if (type == "s" || type == "str" || type == "inlineStr") block.sheet_value = SheetValue::kText;
         if (!formula && (type == "n" || type.empty()) && value.empty())
           block.sheet_value = SheetValue::kBlank;
-        block.editable = !formula && doc->CanEditCell(section, block.cell_style) &&
+        block.editable = !formula && editable_or_password(address, block.cell_style) &&
             (type.empty() || type == "n" || type == "d" || type == "b" || type == "s" || type == "str" || type == "inlineStr");
         binding.leaves = RichLeaves(binding.rich);
         block.boolean_cell = type == "b";
@@ -3375,11 +3453,11 @@ bool Model::Workbook(Node* root) {
               if (visible && inserted.second) block.shared_formula_id = id;
             }
           }
-          if (block.shared_formula_id) block.editable = doc->CanEditCell(section, block.cell_style);
+          if (block.shared_formula_id) block.editable = editable_or_password(address, block.cell_style);
           if (!block.shared_formula_id && visible && !expression.empty()) {
             block.formula_text = DisplayCellFormula(expression);
             block.editable = (dynamic_lookup || formula->Attr("t").empty() || formula->Attr("t") == "normal") &&
-                             doc->CanEditCell(section, block.cell_style);
+                             editable_or_password(address, block.cell_style);
           }
         }
         if (binding.rich) {
@@ -3599,13 +3677,18 @@ bool Model::Workbook(Node* root) {
     for (size_t i = first_block; i < doc->blocks.size(); ++i) {
       auto& block = doc->blocks[i];
       if (doc->sheet_locked.back() || styles.InPivot({block.row, block.column})) block.editable = false;
-      if (!block.editable || block.sheet_value != SheetValue::kFormula) continue;
+      if (block.editable && !doc->CanEditCell(section, {block.row, block.column}, block.cell_style)) {
+        block.editable = false;
+        block.editable_with_range_password = true;
+      }
+      if ((!block.editable && !block.editable_with_range_password) || block.sheet_value != SheetValue::kFormula) continue;
       if (block.shared_formula_id) {
         block.formula_text = doc->FormulaTooltip(block);
         if (block.formula_text.empty() || block.formula_text.size() > 8193 ||
             !AccountText(block.formula_text.size())) {
           block.editable = false;
           block.formula_text.clear();
+          block.editable_with_range_password = false;
           continue;
         }
       }
@@ -3715,11 +3798,14 @@ void Model::AddValidationInputs() {
       const size_t position = it - cells.begin();
       size_t style = styles.At(address);
       if (styles.Hidden(address) || styles.Anchor(address) != address) continue;
-      const bool editable = !styles.InPivot(address) && doc->CanEditCell(sheet, style) &&
+      const bool available = !doc->sheet_locked[sheet] && !styles.InPivot(address) &&
           !std::ranges::any_of(doc->reserved_cells[sheet], [&](const auto& r) { return r.Contains(address); });
-      if (!editable && address != opening) continue;
+      const bool editable = available && doc->CanEditCell(sheet, address, style);
+      const bool password_required = available && !editable && styles.HasRangePassword(address);
+      if (!editable && !password_required && address != opening) continue;
       Block block;
       block.editable = editable;
+      block.editable_with_range_password = password_required;
       block.row = address.row;
       block.column = address.column;
       block.cell_style = style;
@@ -4317,7 +4403,7 @@ bool Model::WriteCellFormats(const DocumentEdits& edits) {
     if (!doc->CanFormatSheetCell(section)) {
       auto input_style = CellStyleEdit{format.original};
       input_style.quote_prefix = format.quote_prefix;
-      if (!format.quote_prefix || format != input_style || !doc->CanEditCell(section, format.original)) return false;
+      if (!format.quote_prefix || format != input_style || !doc->CanEditCell(section, address, format.original)) return false;
     }
     auto [entry, insert] = added.try_emplace(format, originals.size() + added.size());
     if (insert) {
@@ -4866,7 +4952,8 @@ bool Model::WriteValueFilter(const SheetValueFilter& edit) {
       if (!before && id > offset) before = child.get();
     } else if (!before && (child->Is(S, "sortState") || child->Is(S, "extLst"))) before = child.get();
   }
-  if (!column_node && !edit.value && !edit.color && !edit.exact_values && !edit.reapply) return true;
+  if (!column_node && !edit.value && !edit.color && !edit.exact_values && edit.comparisons.empty() &&
+      !edit.rank && !edit.reapply) return true;
   if (!column_node) {
     column_node = filter->Add("filterColumn", before);
     column_node->SetAttr("colId", base::NumberToString(offset));
@@ -4957,6 +5044,30 @@ bool Model::WriteValueFilter(const SheetValueFilter& edit) {
     rule.kind = AutoFilterColumn::kColor;
     rule.fill_color = fill;
     rule.color = rgb;
+  } else if (!edit.comparisons.empty()) {
+    auto& rule = found->criteria.try_emplace(column, AutoFilterColumn{column}).first->second;
+    rule.kind = AutoFilterColumn::kCustom;
+    rule.match_all = edit.match_all;
+    auto* custom = column_node->Add("customFilters", column_node->First(S, "extLst"));
+    if (edit.match_all) custom->SetAttr("and", "1");
+    for (const auto& comparison : edit.comparisons) {
+      if (!AddFilterComparison(rule, comparison.comparison, comparison.value)) return false;
+      auto* term = custom->Add("customFilter");
+      term->SetAttr("operator", comparison.comparison);
+      term->SetAttr("val", EncodeSheetString(comparison.value));
+    }
+  } else if (edit.rank) {
+    auto& rule = found->criteria.try_emplace(column, AutoFilterColumn{column}).first->second;
+    rule.kind = AutoFilterColumn::kRank;
+    rule.top = edit.rank->top;
+    rule.percent = edit.rank->percent;
+    rule.rank = edit.rank->count;
+    if (!doc->UpdateFilterBounds(edit.sheet, range, rule)) return false;
+    auto* top = column_node->Add("top10", column_node->First(S, "extLst"));
+    top->SetAttr("top", rule.top ? "1" : "0");
+    top->SetAttr("percent", rule.percent ? "1" : "0");
+    top->SetAttr("val", base::NumberToString(edit.rank->count));
+    if (rule.rank_cutoff) top->SetAttr("filterVal", base::NumberToString(*rule.rank_cutoff));
   } else if (edit.exact_values) {
     values = column_node->Add("filters", column_node->First(S, "extLst"));
     auto& rule = found->criteria.emplace(column, AutoFilterColumn{column}).first->second;
@@ -5026,8 +5137,10 @@ bool Model::WriteValueFilter(const SheetValueFilter& edit) {
   for (size_t i = 0; i < styles.filters.size(); ++i) {
     const auto& other = styles.filters[i];
     active |= !other.criteria.empty();
-    for (const auto& [column_index, rule] : other.criteria)
-      doc->ClassifyFilterRows(edit.sheet, other.range, rows, rule, i, edit.reapply);
+    for (const auto& [column_index, rule] : other.criteria) {
+      const bool fresh_rank = edit.rank && &other == &*found && column_index == column;
+      doc->ClassifyFilterRows(edit.sheet, other.range, rows, rule, i, edit.reapply || fresh_rank);
+    }
   }
   auto hidden = [&](int row) {
     return in_outline(row) || manual.contains(row) || styles.filtered_rows.contains(row) ||
@@ -5766,7 +5879,7 @@ bool Model::WritePivotValue(size_t sheet, CellAddress address, std::optional<dou
   return true;
 }
 
-bool Model::WriteChartCaches(const DocumentEdits& edits, bool all_sources) {
+bool Model::WriteChartCaches(const DocumentEdits& edits, bool all_sources, std::string_view only_part) {
   if (chart_sources.empty() || (edits.blocks.empty() && edits.lookup_arrays.empty() && !edits.refresh_pivots && !all_sources)) return true;
   using Key = std::pair<size_t, CellAddress>;
   std::set<Key> changed;
@@ -5801,6 +5914,7 @@ bool Model::WriteChartCaches(const DocumentEdits& edits, bool all_sources) {
       visit(Key{range.sheet, {row, col}}, i++);
   };
   for (const auto& [node, source] : chart_sources) {
+    if (!only_part.empty() && source.part != only_part) continue;
     if (!all_sources && !modified.contains(worksheets[source.range.sheet])) continue;
     const bool multi = node->Is(chart_ns, "multiLvlStrRef");
     const bool label = multi || node->Is(Ns::kChart2012, "datalabelsRange");
@@ -5899,17 +6013,30 @@ bool Model::WriteChartCaches(const DocumentEdits& edits, bool all_sources) {
       continue;
     }
     if (Namespace(ref->uri) == Ns::kChartEx) {
-      auto* level = ref->First(Ns::kChartEx, "lvl");
-      if (!level) level = ref->Add("lvl");
-      std::erase_if(level->children, [](const auto& node) { return node->Is(Ns::kChartEx, "pt"); });
+      const bool hierarchy = IsHierarchyCategoryDimension(ref);
+      const auto& range = source->range.cells;
+      const bool vertical = Attr(ref->First(Ns::kChartEx, "f"), "dir") != "row";
+      const int depth = hierarchy ? (vertical ? range.Width() : range.Height()) : 1;
+      const auto length = range.CellCount() / depth;
+      auto levels = ref->All(Ns::kChartEx, "lvl");
+      if (hierarchy) while (int(levels.size()) > depth) {
+        ref->Take(levels.back());
+        levels.pop_back();
+      }
+      while (int(levels.size()) < depth) levels.push_back(ref->Add("lvl"));
+      for (int layer = 0; layer < depth; ++layer) {
+        std::erase_if(levels[layer]->children, [](const auto& node) { return node->Is(Ns::kChartEx, "pt"); });
+        levels[layer]->SetAttr("ptCount", base::NumberToString(length));
+      }
       const bool numeric = ref->Is(Ns::kChartEx, "numDim");
-      level->SetAttr("ptCount", base::NumberToString(source->range.cells.CellCount()));
       visit_range(source->range, [&](const Key& key, int i) {
         const auto& point = points.at(key);
         const auto& text = numeric ? point.number : point.text;
         if (!text || (numeric && !ParseSheetNumber(*text))) return;
-        auto* pt = level->Add("pt");
-        pt->SetAttr("idx", base::NumberToString(i));
+        const int layer = !hierarchy ? 0 : vertical ? range.last.column - key.second.column : range.last.row - key.second.row;
+        const int index = !hierarchy ? i : vertical ? key.second.row - range.first.row : key.second.column - range.first.column;
+        auto* pt = levels[layer]->Add("pt");
+        pt->SetAttr("idx", base::NumberToString(index));
         if (numeric) {
           pt->SetText(*text);
         } else {

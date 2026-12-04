@@ -24,7 +24,7 @@ double ShapeUnit(std::string_view value, double fallback = 0);
 std::vector<SlideGeometry::Path> CustomShapePaths(Node* geometry, gfx::SizeF size);
 std::optional<SlideGeometry::Kind> PresetShape(std::string_view preset);
 void ApplyPresetAdjustments(Node* preset, SlideGeometry& shape);
-gfx::Vector2d DrawingLightDirection(Node* properties);
+gfx::Vector2dF DrawingLightDirection(Node* properties);
 float ReadSoftEdge(Node* effects);
 void ReadLineDash(Node* line, DrawingLinePattern& pattern);
 
@@ -46,6 +46,10 @@ class Model {
   ~Model();
   bool Add(Block block, Binding binding);
   bool Word(Node* root, DocumentEdits& edits);
+  void RegisterNote(NoteKey key, const std::string& part, Node* content);
+  bool WriteNote(NoteKey key, const std::u16string& value);
+  Node* CreateSpeakerNote(size_t section, std::string& part);
+  std::map<NoteKey, std::pair<std::string, Node*>> note_targets;
   std::map<std::u16string, SheetTableStyle::Element> named_sheet_styles;
   std::map<Node*, Node*> story_section_fields, ref_format_sources;
   std::map<std::string, std::string> open_bookmarks;
@@ -73,7 +77,7 @@ class Model {
     bool omit_page = false;
   };
   std::map<Node*, std::vector<ContentsEntry>> contents_entries;
-  bool unsupported_index = false;
+  bool unsupported_index = false, has_locked_index = false;
   struct FormXmlTarget {
     raw_ptr<Node> element;
     std::string part, attribute, uri;
@@ -155,7 +159,8 @@ class Model {
   std::map<std::string, std::unique_ptr<OfficeDocument>> embedded_chart_workbooks;
   struct ChartSource { std::string part; raw_ptr<Node> reference; SheetCommand::RangeArgument range; };
   std::map<Node*, ChartSource> chart_sources;
-  bool WriteChartCaches(const DocumentEdits& edits, bool all_sources = false);
+  bool WriteChartCaches(const DocumentEdits& edits, bool all_sources = false, std::string_view only_part = {});
+  bool WriteSheetChart(const DocumentEdits::SheetChartEdit& edit);
   bool ExtendTable(size_t sheet, CellAddress selection, bool select_row);
   bool WriteValueFilter(const SheetValueFilter& filter);
   bool ReapplySort(size_t sheet, const WorksheetStyles::Filter& filter);
@@ -192,6 +197,7 @@ class Model {
   size_t run_count_ = 0;
 };
 
+bool IsHierarchyCategoryDimension(Node* ref);
 bool WriteCategoryLevels(Node* ref, const SheetCommand::RangeArgument& source, const OfficeDocument& workbook,
                          const std::map<CellAddress, std::u16string>& current, bool& changed,
                          const std::map<CellAddress, std::u16string>* prior = nullptr);
@@ -200,7 +206,8 @@ OfficeChart::Reference ChartSourceRange(Node* ref, const OfficeDocument& doc, si
 bool ResolveCellLink(std::string_view ref, const OfficeDocument& doc, size_t section, WorksheetStyles::Hyperlink& link);
 bool ResolveSheetQualifier(std::string_view& ref, const OfficeDocument& doc, size_t& sheet);
 std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links, Node* reference,
-                                      base::FunctionRef<std::optional<uint32_t>(Node*, size_t)> color, std::optional<size_t> sheet = {});
+                                      base::FunctionRef<std::optional<uint32_t>(Node*, size_t)> color, Node* host_scheme,
+                                      Node* host_map = nullptr, std::optional<size_t> sheet = {});
 
 std::string ThemeTypeface(Node* group, std::string_view slot, const std::string& language,
                           const std::string& alternate = {});
@@ -209,6 +216,7 @@ bool IsAlternate(const Node& node);
 bool SupportsWordShapeChoice(Node& choice);
 Node* SelectBranch(Node& alternate, Package* package = nullptr, const Relationships* links = nullptr);
 Node* ChartReference(Node* graphic_data);
+Node* WorksheetColumnBars(Node* chart);
 bool HasExtendedChart(Package& package, const Relationships& links, Node* reference);
 Node* First(Node* node, Ns ns, std::string_view local);
 std::optional<TextOverflow> ReadTextOverflow(Node* body);

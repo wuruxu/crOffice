@@ -289,4 +289,15 @@
   <translation id="5481539921575269612">Choisissez un nom de feuille valide.</translation>
   <translation id="5064534365079767140">Une feuille porte déjà ce nom.</translation>
   <translation id="854609631827110050">Placez le curseur dans un paragraphe modifiable du corps du document avant d’insérer un tableau.</translation>
+  <translation id="7613313948474091755">✦ IA</translation>
+  <translation id="4478756138087737256">IA · Lignes ajoutées: <ph name="ROWS"/> · Cellules modifiées: <ph name="CELLS"/> · Paragraphes: <ph name="PARAGRAPHS"/></translation>
+  <translation id="1483493594462132177">Envoyer</translation>
+  <translation id="3509422916887294698">Application de la modification…</translation>
+  <translation id="4821701167830068608">Modification annulée.</translation>
+  <translation id="2738689051722586841">Nouveau document créé.</translation>
+  <translation id="970802306117091916">Voir la dernière modification</translation>
+  <translation id="1993115895145959218">Modifications : <ph name="TOTAL"/> · Visibles : <ph name="VISIBLE"/></translation>
+  <translation id="3642079249143887569">Mot de passe pour modifier cette plage</translation>
+  <translation id="6815044817642927100">Mot de passe de plage incorrect</translation>
+  <translation id="6736494162504728073">Impossible de mettre à jour la note.</translation>
 </translationbundle>

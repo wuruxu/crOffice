@@ -764,21 +764,33 @@ MathBox MeasureMathCell(const WordMatrix& matrix, base::span<const WordMatrix::T
       if (rows.empty()) continue;
       const int axis = delimiter || term.base_justification == "top" ? axes.front() :
                        term.base_justification == "bot" ? axes.back() : height / 2;
+      const bool centered = delimiter && !term.match_delimiter;
+      const int glyph_height = centered ? 2 * std::max(axis, height - axis) : height;
+      const int glyph_top = centered ? -glyph_height / 2 : -axis;
       auto glyph = [&](std::u16string_view text, int at) {
+        if (text.empty()) return 0;
         if (term.grow) {
-          if (auto path = math.StretchGlyph(text, font.GetFontSize(), height)) {
+          if (auto path = math.StretchGlyph(text, font.GetFontSize(), glyph_height)) {
             const auto ink = path->computeTightBounds();
-            const int width = base::ClampCeil(ink.width()), extent = base::ClampCeil(ink.height());
-            const int top = (height - extent) / 2 - axis;
-            box.labels.push_back({text, {at, top, width, extent}, font, false, path->makeOffset(-ink.left(), -ink.top())});
+            const int width = base::ClampCeil(ink.width());
+            const bool fit = term.match_delimiter && ink.height() > 0;
+            const int extent = fit ? glyph_height : base::ClampCeil(ink.height());
+            const float scale = fit ? glyph_height / ink.height() : 1.f;
+            const int top = glyph_top + (glyph_height - extent) / 2;
+            auto placement = SkMatrix::ScaleTranslate(1, scale, -ink.left(), -ink.top() * scale);
+            box.labels.push_back({text, {at, top, width, extent}, font, false, path->makeTransform(placement)});
             box.above = std::max(box.above, -top);
             box.below = std::max(box.below, top + extent);
             return width;
           }
         }
         const int width = gfx::GetStringWidth(text, font);
-        if (width) box.labels.push_back({text, {at, term.grow ? -axis : -text_above, width, term.grow ? height : h},
-                                        font, term.grow});
+        if (width) {
+          const int top = term.grow ? glyph_top : -text_above, extent = term.grow ? glyph_height : h;
+          box.labels.push_back({text, {at, top, width, extent}, font, term.grow});
+          box.above = std::max(box.above, -top);
+          box.below = std::max(box.below, top + extent);
+        }
         return width;
       };
       int column = x + glyph(term.open, x);
@@ -1379,8 +1391,8 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
       std::ranges::replace(soft_breaks, u'\n', u'\u2028');  // Line separators keep Pango's paragraph open.
       displayed = soft_breaks;
     }
-    auto marks = block.hang_punctuation && !block.mark.drawing_text ? WordHangingPunctuation(run) : std::u16string_view();
-    const bool compress_leading = block.compress_start_punctuation && !WordHangingPunctuation(run).empty();
+    auto marks = block.HangsPunctuation() && !block.mark.drawing_text ? WordHangingPunctuation(run) : std::u16string_view();
+    const bool compress_leading = block.compress_start_punctuation && !(block.word_grid.preserve_punctuation && run.snap_to_grid) && !WordHangingPunctuation(run).empty();
     auto ranges = WordRtlRanges(run, displayed, prior_character, following[r]);
     auto rtl_range = ranges.begin();
     bool override_brackets = false;
@@ -1389,6 +1401,23 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
       bytes += mark;
       resets[bytes.size()] = offset + std::min(source, run.text.size());
     };
+    std::vector<gfx::Range> turned;
+    std::optional<Run> glyph;
+    if (block.rotate_cell_east_asian && !displayed.empty()) {
+      base::i18n::BreakIterator chars(displayed, base::i18n::BreakIterator::BREAK_CHARACTER);
+      if (chars.Init()) while (chars.Advance()) {
+        int32_t pos = chars.prev(), cp;
+        U16_NEXT(displayed, pos, static_cast<int32_t>(chars.pos()), cp);
+        const int east_asian_width = u_getIntPropertyValue(cp, UCHAR_EAST_ASIAN_WIDTH);
+        if (east_asian_width == U_EA_WIDE || east_asian_width == U_EA_FULLWIDTH || east_asian_width == U_EA_HALFWIDTH)
+          turned.emplace_back(chars.prev(), chars.pos());
+      }
+      if (!turned.empty()) {
+        glyph.emplace(run);
+        glyph->rotated_text = true;
+      }
+    }
+    auto cluster = turned.begin();
     auto append_span = [&](size_t first, size_t last, int32_t next_cp) {
       while (first < last) {
         const bool rtl = rtl_range != ranges.end() && rtl_range->start() <= first;
@@ -1412,14 +1441,32 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
         int32_t after = next_cp, look = end;
         if (end < displayed.size()) U16_NEXT(displayed, look, static_cast<int32_t>(displayed.size()), after);
         const size_t byte_start = bytes.size();
-        AppendText(run, displayed.substr(first, end - first), font, bytes, attrs, block, after,
+        size_t cursor = first;
+        while (cluster != turned.end() && cluster->end() <= end) {
+          if (cluster->start() < cursor) { ++cluster; continue; }
+          const size_t start = cluster->start();
+          AppendText(run, displayed.substr(cursor, start - cursor), font, bytes, attrs, block, -1,
+                     cells, small_cap_sources_, underlines, foreground_);
+          glyph->text = displayed.substr(start, cluster->length());
+          const size_t byte = bytes.size();
+          object_text_[byte] = base::UTF16ToUTF8(glyph->text);
+          bytes += "\xEF\xBF\xBC";
+          display_only_.emplace_back(byte, 3);
+          if (!cells.empty()) cells[byte] = {};
+          Attribute(attrs, InlineTextAttribute(nullptr, base::span_from_ref(*glyph), block, layout, font,
+                                               foreground_, available), byte, bytes.size());
+          cursor = cluster->end();
+          resets[bytes.size()] = offset + std::min(cursor, run.text.size());
+          ++cluster;
+        }
+        AppendText(run, displayed.substr(cursor, end - cursor), font, bytes, attrs, block, after,
                    cells, small_cap_sources_, underlines, foreground_);
-        if (char16_t glyph = WordEmphasisGlyph(run); glyph && bytes.size() > byte_start) {
+        if (char16_t emphasis_glyph = WordEmphasisGlyph(run); emphasis_glyph && bytes.size() > byte_start) {
           const int pixels = std::max(4, (run.size ? run.size : font.GetFontSize()) / 2);
           const auto& family = run.east_asian_family.empty() ? run.family : run.east_asian_family;
           auto mark_font = gfx::FontList({family.empty() ? font.GetFontName() : family}, gfx::Font::NORMAL,
                                          pixels, gfx::Font::Weight::NORMAL);
-          emphasis_ranges.push_back({byte_start, bytes.size(), glyph, run.emphasis == Run::Emphasis::kUnderDot,
+          emphasis_ranges.push_back({byte_start, bytes.size(), emphasis_glyph, run.emphasis == Run::Emphasis::kUnderDot,
                                      mark_font, run.rgb ? SK_ColorBLACK | *run.rgb : foreground_});
         }
         if (compress_leading || !marks.empty()) {
@@ -1545,14 +1592,20 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
     pango_layout_set_width(layout, wrap_width);
   }
   pango_layout_set_attributes(layout, attrs);
-  if (block.hyphen_zone > 0 && !hyphens.empty()) {
+  if ((block.hyphen_zone > 0 || block.consecutive_hyphen_limit) && !hyphens.empty()) {
+    unsigned consecutive = 0;
     pango_layout_set_justify(layout, false);
     // Keep the word on the following line when its preceding space falls in
     // the compatibility zone. Use shaped advances, including bidi runs.
     for (int i = 0; i < pango_layout_get_line_count(layout); ++i) {
       auto* line = pango_layout_get_line_readonly(layout, i);
       const int end = line->start_index + line->length;
-      if (line->length < 2 || !std::ranges::binary_search(display_only_, std::pair<size_t, size_t>{size_t(end - 2), 2})) continue;
+      if (line->length < 2 || !std::ranges::binary_search(display_only_, std::pair<size_t, size_t>{size_t(end - 2), 2})) {
+        consecutive = 0;
+        continue;
+      }
+      const bool limit_reached = block.consecutive_hyphen_limit && consecutive >= block.consecutive_hyphen_limit;
+      ++consecutive;
       int start = end;
       while (start > line->start_index) {
         int prev = start;
@@ -1562,24 +1615,37 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
         if (!u_isalpha(ch) && !u_getCombiningClass(ch) && ch != 0xad) break;
         start = prev;
       }
-      if (start == line->start_index || start == end || end == static_cast<int>(bytes.size())) continue;
-      int* ranges = nullptr;
-      int count = 0;
-      int last_ink = start;
-      while (last_ink > line->start_index && bytes[last_ink - 1] == ' ') --last_ink;
-      if (last_ink == line->start_index) continue;
-      pango_layout_line_get_x_ranges(line, line->start_index, last_ink, &ranges, &count);
-      int advance = 0;
-      // SAFETY: Pango returns two coordinates per range and transfers ownership.
-      auto spans = UNSAFE_BUFFERS(base::span(ranges, static_cast<size_t>(2 * count)));
-      for (size_t j = 0; j < spans.size(); j += 2) advance += std::abs(spans[j + 1] - spans[j]);
-      g_free(ranges);
-      const int indent = line->is_paragraph_start ? std::max(0, first_indent) : std::max(0, -first_indent);
-      if (available - indent - double(advance) / PANGO_SCALE > block.hyphen_zone) continue;
-      int after = end + 1;
+      if (start == end || end == static_cast<int>(bytes.size())) continue;
+      if (!limit_reached) {
+        int* ranges = nullptr;
+        int count = 0;
+        int last_ink = start;
+        while (last_ink > line->start_index && bytes[last_ink - 1] == ' ') --last_ink;
+        if (last_ink == line->start_index) continue;
+        pango_layout_line_get_x_ranges(line, line->start_index, last_ink, &ranges, &count);
+        int advance = 0;
+        // SAFETY: Pango returns two coordinates per range and transfers ownership.
+        auto spans = UNSAFE_BUFFERS(base::span(ranges, static_cast<size_t>(2 * count)));
+        for (size_t j = 0; j < spans.size(); j += 2) advance += std::abs(spans[j + 1] - spans[j]);
+        g_free(ranges);
+        const int indent = line->is_paragraph_start ? std::max(0, first_indent) : std::max(0, -first_indent);
+        if (!block.hyphen_zone || available - indent - double(advance) / PANGO_SCALE > block.hyphen_zone) continue;
+      }
+      int after = end;
+      if (limit_reached) {
+        while (after < static_cast<int>(bytes.size())) {
+          int character_end = after;
+          UChar32 ch;
+          // SAFETY: ICU bounds this UTF-8 step by the paragraph length.
+          UNSAFE_BUFFERS(U8_NEXT(bytes.data(), character_end, static_cast<int>(bytes.size()), ch));
+          if (!u_isalpha(ch) && !u_getCombiningClass(ch) && ch != 0xad) break;
+          after = character_end;
+        }
+      } else ++after;
       while (after < static_cast<int>(bytes.size()) && U8_IS_TRAIL(bytes[after])) ++after;
       auto* updated = pango_attr_list_copy(attrs);
       Attribute(updated, pango_attr_allow_breaks_new(false), start, after);
+      consecutive = 0;
       pango_layout_set_attributes(layout, updated);
       pango_attr_list_unref(attrs);
       attrs = updated;
