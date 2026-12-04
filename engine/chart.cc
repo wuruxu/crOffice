@@ -1,6 +1,12 @@
 #include "crOffice/engine/model.h"
 
 #include "base/i18n/case_conversion.h"
+#include "base/i18n/unicodestring.h"
+// ICU's inline builder setters use parameter names matching their fields.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wshadow"
+#include "third_party/icu/source/i18n/unicode/numberformatter.h"
+#pragma clang diagnostic pop
 
 #include <algorithm>
 #include <chrono>
@@ -114,14 +120,17 @@ std::u16string ChartText(Node* source, std::vector<std::pair<size_t, size_t>>* r
 OfficeChart::Reference ChartSourceRange(Node* ref, const OfficeDocument& doc, size_t sheet) {
   if (!ref) return {};
   const auto formula = Value(ref->First(Namespace(ref->uri), "f"));
-  std::string_view address = formula;
+  return ChartSourceRange(formula, doc, sheet, ref->Is(C, "multiLvlStrRef"));
+}
+
+OfficeChart::Reference ChartSourceRange(std::string_view address, const OfficeDocument& doc, size_t sheet, bool multilevel) {
   if (!ResolveSheetQualifier(address, doc, sheet)) return {};
   const auto colon = address.find(':');
   auto first = CellBoundReference::Parse(address.substr(0, colon));
   auto last = colon == address.npos ? first : CellBoundReference::Parse(address.substr(colon + 1));
   if (!first || !last) return {};
   const CellRange cells{first->address, last->address};
-  if (!cells.IsValid() || (!ref->Is(C, "multiLvlStrRef") && cells.first.row != cells.last.row && cells.first.column != cells.last.column) ||
+  if (!cells.IsValid() || (!multilevel && cells.first.row != cells.last.row && cells.first.column != cells.last.column) ||
       cells.last.row - cells.first.row >= 32768) return {};
   return SheetCommand::RangeArgument{sheet, cells};
 }
@@ -252,7 +261,7 @@ Node* ExtendedSeries(Node* root, Node*& pareto_line) {
   if (series.size() != 1) return nullptr;
   auto* item = series.front();
   const auto layout = item->Attr("layoutId");
-  if (layout == "waterfall" || (layout == "clusteredColumn" && First(item->First(CX, "layoutPr"), CX, "binning"))) return item;
+  if (layout == "boxWhisker" || layout == "waterfall" || layout == "funnel" || (layout == "clusteredColumn" && First(item->First(CX, "layoutPr"), CX, "binning"))) return item;
   return nullptr;
 }
 
@@ -331,7 +340,7 @@ std::shared_ptr<OfficeChart> ReadExtendedChart(Model& model, const std::string& 
   };
   auto numbers = bind(value_dim), labels = bind(category_dim);
   if (numbers) count = size_t(numbers->cells.Width()) * numbers->cells.Height();
-  if (!count || (pareto_line && !histogram && !category_dim)) return {};
+  if (!count || count > kMaxDocumentBlocks || (pareto_line && !histogram && !category_dim)) return {};
   auto result = std::make_shared<OfficeChart>();
   if (pareto_line) result->series.reserve(2);
   result->vertical = true;
@@ -341,7 +350,43 @@ std::shared_ptr<OfficeChart> ReadExtendedChart(Model& model, const std::string& 
   result->categories.resize(count);
   auto& output = result->series.emplace_back();
   output.rgb = color(nullptr, 0).value_or(0xff4472c4) | 0xff000000;
-  output.invert_negative = !histogram && !pareto_line;
+  const bool box_plot = series->Attr("layoutId") == "boxWhisker";
+  result->funnel = series->Attr("layoutId") == "funnel";
+  output.invert_negative = !result->funnel && !histogram && !pareto_line && !box_plot;
+  if (result->funnel) {
+    output.name = base::UTF8ToUTF16(Value(First(First(series->First(CX, "tx"), CX, "txData"), CX, "v")));
+    auto read_label = [](Node* source, OfficeChart::DataLabel& label) {
+      if (auto* visibility = source->First(CX, "visibility")) {
+        auto flag = [&](const char* name, bool& dest) {
+          auto val = visibility->Attr(name);
+          if (!val.empty()) dest = val == "true" || val == "1";
+        };
+        flag("value", label.value);
+        flag("categoryName", label.category);
+        flag("seriesName", label.series);
+      }
+      if (auto* format = source->First(CX, "numFmt")) {
+        label.format = format->Attr("formatCode");
+        label.source_linked = format->Attr("sourceLinked") != "0" && format->Attr("sourceLinked") != "false";
+      }
+      if (auto* separator = source->First(CX, "separator")) label.separator = base::UTF8ToUTF16(separator->Value());
+      if (auto pos = source->Attr("pos"); !pos.empty()) label.position = pos;
+    };
+    if (auto* label_group = series->First(CX, "dataLabels")) {
+      output.labels.position = "ctr";
+      output.labels.source_linked = true;
+      read_label(label_group, output.labels);
+      for (const auto& node : label_group->children) {
+        size_t index;
+        if ((!node->Is(CX, "dataLabelHidden") && !node->Is(CX, "dataLabel")) ||
+            !base::StringToSizeT(node->Attr("idx"), &index) || index >= count) continue;
+        auto& label = output.point_labels.try_emplace(index, output.labels).first->second;
+        if (node->Is(CX, "dataLabelHidden")) label.deleted = true;
+        else read_label(node.get(), label);
+      }
+    }
+    if (auto fill = color(First(series->First(CX, "spPr"), A, "solidFill"), 0)) output.rgb = *fill | 0xff000000;
+  }
   output.negative_fill = color(nullptr, 1).value_or(0xffed7d31) | 0xff000000;
   output.values.resize(count);
   output.value_source = numbers;
@@ -365,7 +410,7 @@ std::shared_ptr<OfficeChart> ReadExtendedChart(Model& model, const std::string& 
       output.bar_points[at].fill = color(nullptr, 2).value_or(0xffa5a5a5) | 0xff000000;
     }
   }
-  if (!categories && !labels) for (size_t i = 0; i < count; ++i) result->categories[i] = base::NumberToString16(i + 1);
+  if (!box_plot && !categories && !labels) for (size_t i = 0; i < count; ++i) result->categories[i] = base::NumberToString16(i + 1);
   if (pareto_line) {
     auto raw = std::make_shared<OfficeChart::Pareto>();
     raw->categories = std::move(result->categories);
@@ -385,6 +430,27 @@ std::shared_ptr<OfficeChart> ReadExtendedChart(Model& model, const std::string& 
     result->secondary_value_display.edge = "r";
     result->secondary_category_display.hidden = true;
     if (!result->UpdatePareto(raw->categories, raw->samples)) return {};
+  } else if (box_plot) {
+    auto& box = result->box_plot.emplace();
+    auto* text = First(series->First(CX, "tx"), CX, "txData");
+    output.name = base::UTF8ToUTF16(Value(First(text, CX, "v")));
+    if (!category_dim) result->categories.clear();
+    if (auto rgb = color(First(series->First(CX, "spPr"), A, "solidFill"), 0))
+      output.rgb = *rgb | 0xff000000;
+    auto* layout = series->First(CX, "layoutPr");
+    box.inclusive = Attr(First(layout, CX, "statistics"), "quartileMethod") == "inclusive";
+    auto* visibility = First(layout, CX, "visibility");
+    auto enabled = [&](const char* name, bool fallback) {
+      const auto flag = Attr(visibility, name);
+      return flag.empty() ? fallback : flag == "true" || flag == "1";
+    };
+    box.outliers = enabled("outliers", true);
+    box.inner_points = enabled("nonoutliers", false);
+    box.mean_marker = enabled("meanMarker", true);
+    box.mean_line = enabled("meanLine", false);
+    box.cached_values = std::make_shared<const std::vector<std::optional<double>>>(std::move(output.values));
+    box.cached_labels = std::make_shared<const std::vector<std::u16string>>(std::move(result->categories));
+    result->UpdateBoxPlot(*box.cached_labels, *box.cached_values);
   } else if (histogram) {
     result->histogram = std::move(histogram);
     result->histogram->cached_samples = std::move(output.values);
@@ -392,7 +458,7 @@ std::shared_ptr<OfficeChart> ReadExtendedChart(Model& model, const std::string& 
     result->source_linked = false;
     result->axis_format = "0";
     if (!result->BinHistogram(result->histogram->cached_samples)) return {};
-  } else if (!output.UpdateWaterfallBases()) return {};
+  } else if (!result->funnel && !output.UpdateWaterfallBases()) return {};
   for (auto* point : series->All(CX, "dataPt")) {
     size_t at;
     auto* fill = First(point->First(CX, "spPr"), A, "solidFill");
@@ -584,37 +650,52 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
     if (auto* overlay = legend->First(C, "overlay"))
       result->legend_overlay = overlay->Attr("val") != "0" && overlay->Attr("val") != "false";
   }
-  auto chart_axis = [&](Node* group, const char* type) -> Node* {
-    const auto ids = group->All(C, "axId");
-    for (auto* axis : plot->All(C, type)) {
-      auto id = Attr(First(axis, C, "axId"), "val");
-      if (ids.empty() || std::ranges::any_of(ids, [&](Node* ref) { return ref->Attr("val") == id; })) return axis;
-    }
-    return nullptr;
+  std::map<std::string, Node*> axes_by_id;
+  for (const auto& node : plot->children) {
+    if (!node->Is(C, "valAx") && !node->Is(C, "catAx") && !node->Is(C, "dateAx")) continue;
+    auto id = Attr(First(node.get(), C, "axId"), "val");
+    if (!id.empty()) axes_by_id.emplace(id, node.get());
+  }
+  auto crossed_axis = [&](Node* node) -> Node* {
+    auto it = axes_by_id.find(Attr(First(node, C, "crossAx"), "val"));
+    return it == axes_by_id.end() ? nullptr : it->second;
   };
-  auto category_for = [&](Node* group) {
-    auto* category = chart_axis(group, "catAx");
-    return category ? category : chart_axis(group, "dateAx");
-  };
-  auto* category_axis = category_for(bars);
-  auto* axis = chart_axis(bars, "valAx");
-  auto scatter_axes = [&](Node* group) -> std::pair<Node*, Node*> {
-    const auto ids = group->All(C, "axId");
+  auto axis_pair = [&](Node* group, bool xy) {
     Node* x = nullptr;
     Node* y = nullptr;
-    if (ids.size() == 2) for (const auto& child : plot->children) {
-      auto* candidate = child.get();
-      if (!candidate->Is(C, "valAx") && !candidate->Is(C, "catAx") && !candidate->Is(C, "dateAx")) continue;
-      const auto id = Attr(First(candidate, C, "axId"), "val");
-      if (id == ids.front()->Attr("val")) x = candidate;
-      if (candidate->Is(C, "valAx") && id == ids.back()->Attr("val")) y = candidate;
+    const auto refs = group->All(C, "axId");
+    for (auto* ref : refs) {
+      auto it = axes_by_id.find(ref->Attr("val"));
+      if (it == axes_by_id.end()) continue;
+      auto* axis = it->second;
+      if (!axis->Is(C, "valAx")) {
+        if (xy && x && x->Is(C, "valAx") && !y) y = x;
+        x = axis;
+      } else if (xy && !x) x = axis;
+      else if (!y) y = axis;
     }
-    return {x, y};
+    if (refs.empty() && !xy) {
+      x = First(plot, C, "catAx");
+      if (!x) x = First(plot, C, "dateAx");
+      y = First(plot, C, "valAx");
+    }
+    if (!y) {
+      auto* cross = crossed_axis(x);
+      if (cross && cross != x && cross->Is(C, "valAx")) y = cross;
+    }
+    if (!x) {
+      auto* cross = crossed_axis(y);
+      if (cross && cross != y && (xy || !cross->Is(C, "valAx"))) x = cross;
+    }
+    if (xy && x && y && x->Is(C, "valAx") && y->Is(C, "valAx")) {
+      const auto x_edge = Attr(First(x, C, "axPos"), "val");
+      const auto y_edge = Attr(First(y, C, "axPos"), "val");
+      if ((x_edge == "l" || x_edge == "r") && (y_edge == "b" || y_edge == "t")) std::swap(x, y);
+    }
+    return std::pair{x, y};
   };
-  if (scatter) {
-    std::tie(category_axis, axis) = scatter_axes(bars);
-    if (!category_axis || !axis || axis == category_axis) return {};
-  }
+  auto [category_axis, axis] = axis_pair(bars, scatter);
+  if (scatter && (!category_axis || !axis || axis == category_axis)) return {};
   auto text_style = [&](Node* owner, OfficeChart::TextStyle inherited) {
     auto apply = [&](Node* props, OfficeChart::TextStyle& inherited) {
       if (!props) return;
@@ -813,6 +894,32 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
       if (auto* overlay = First(title_node, C, "overlay"))
         item.overlay = overlay->Attr("val") != "0" && overlay->Attr("val") != "false";
     }
+    if (auto* units = First(axis_node, C, "dispUnits")) {
+      static constexpr std::pair<std::string_view, double> scales[] = {
+          {"hundreds", 1e2}, {"thousands", 1e3}, {"tenThousands", 1e4}, {"hundredThousands", 1e5},
+          {"millions", 1e6}, {"tenMillions", 1e7}, {"hundredMillions", 1e8}, {"billions", 1e9}, {"trillions", 1e12}};
+      auto builtin = Attr(First(units, C, "builtInUnit"), "val");
+      auto custom = number(units, "custUnit");
+      double divisor = custom.value_or(0.);
+      if (divisor <= 0.)
+        for (auto [name, factor] : scales) if (name == builtin) divisor = factor;
+      if (divisor > 0.) d.display_unit = divisor;
+      if (auto* label = First(units, C, "dispUnitsLbl"); label && divisor > 0.) {
+        auto& item = d.unit_label.emplace();
+        auto* tx = First(label, C, "tx");
+        item.text = ChartText(tx);
+        item.source = binding(tx, true);
+        if (item.text.empty()) {
+          UErrorCode status = U_ZERO_ERROR;
+          auto formatter = icu::number::NumberFormatter::withLocale(icu::Locale::getDefault());
+          auto label_text = custom ? formatter.formatDouble(d.display_unit, status).toString(status) :
+              formatter.notation(icu::number::Notation::compactLong()).formatDouble(d.display_unit, status).toString(status);
+          item.text = U_SUCCESS(status) ? base::i18n::UnicodeStringToString16(label_text) : base::NumberToString16(d.display_unit);
+        }
+        item.style = text_style(label, result->text_style);
+        item.layout = ReadManualLayout(label);
+      }
+    }
     d.crossing = Attr(First(axis_node, C, "crosses"), "val");
     d.crosses_at = number(axis_node, "crossesAt");
     d.labels = Attr(First(axis_node, C, "tickLblPos"), "val");
@@ -911,12 +1018,8 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
     const bool prices = group == price_group;
     const bool line_group = prices || radar || xy || group->Is(C, "lineChart");
     const auto scatter_style = Attr(First(group, C, "scatterStyle"), "val");
-    auto* group_category = category_for(group);
-    auto* value_axis = chart_axis(group, "valAx");
-    if (xy) {
-      std::tie(group_category, value_axis) = scatter_axes(group);
-      if (!group_category || !value_axis || group_category == value_axis) continue;
-    }
+    auto [group_category, value_axis] = axis_pair(group, xy);
+    if (xy && (!group_category || !value_axis || group_category == value_axis)) continue;
     const bool secondary = value_axis && axis && value_axis != axis;
     if (xy) {
       auto& config = result->scatter_axes[secondary].emplace();
@@ -934,9 +1037,24 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
     if (secondary && !result->secondary_axis) {
       auto* second_category = group_category;
       result->secondary_category_display = display(second_category);
-      if (second_category == category_axis) result->secondary_category_display.title.reset();
+      if (second_category == category_axis) {
+        result->secondary_category_display.title.reset();
+        result->secondary_category_display.unit_label.reset();
+      }
       result->secondary_reverse_categories = reversed(second_category);
       result->secondary_value_display = display(value_axis);
+      // A shared category axis can cross the primary value axis even in a
+      // secondary plot group. Resolve positions in the referenced axis units.
+      auto bind_crossing = [&](OfficeChart::AxisDisplay& display, Node* owner, Node* primary, Node* secondary) {
+        if (auto* target = crossed_axis(owner)) {
+          if (target == primary) display.crosses_secondary = false;
+          else if (target == secondary) display.crosses_secondary = true;
+        }
+      };
+      bind_crossing(result->category_display, category_axis, axis, value_axis);
+      bind_crossing(result->secondary_category_display, second_category, axis, value_axis);
+      bind_crossing(result->value_display, axis, category_axis, second_category);
+      bind_crossing(result->secondary_value_display, value_axis, category_axis, second_category);
       auto& second = result->secondary_axis.emplace();
       second.line = stroke(value_axis, 0x808080);
       second.category_line = stroke(second_category, 0x808080);
@@ -1029,6 +1147,13 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
       if (total > 65536) return {};
       auto& item = result->series.emplace_back();
       item.plot_group = group_id;
+      if (group->Is(C, "bar3DChart")) {
+        auto* shape = ser->First(C, "shape");
+        if (!shape) shape = group->First(C, "shape");
+        const auto type = Attr(shape, "val");
+        if (type == "cylinder") item.bar_shape = OfficeChart::Series::BarShape::kCylinder;
+        else if (type == "cone") item.bar_shape = OfficeChart::Series::BarShape::kCone;
+      }
       item.stock_price = role;
       if (auto* range = LabelExtension(ser, "datalabelsRange")) {
         item.label_range = binding(range);
@@ -1075,6 +1200,14 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
       item.category_source = category_source;
       item.name_source = name_source;
       auto* value_ref = First(value_node, C, "numRef");
+      if (!result->embedded_workbook.empty()) {
+        item.embedded_value_formula = Value(First(value_ref, C, "f"));
+        auto* category = ser->First(C, "cat");
+        auto* categories_ref = First(category, C, "strRef");
+        if (!categories_ref) categories_ref = First(category, C, "numRef");
+        item.embedded_category_formula = Value(First(categories_ref, C, "f"));
+        item.embedded_name_formula = Value(First(First(ser->First(C, "tx"), C, "strRef"), C, "f"));
+      }
       auto* cache = value_ref ? First(value_ref, C, "numCache") : First(value_node, C, "numLit");
       item.source_format = Value(First(cache, C, "formatCode"));
       if (secondary && result->secondary_axis->source_linked && result->secondary_axis->format.empty())
@@ -1197,6 +1330,13 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
         }
       }
       if (pie) {
+        auto explosion = [](Node* owner, unsigned fallback) {
+          unsigned value;
+          return base::StringToUint(Attr(First(owner, C, "explosion"), "val"), &value) ?
+              std::min(value, 2147483647u) : fallback;
+        };
+        const unsigned series_offset = explosion(ser, 0);
+        item.slice_explosion.assign(count, series_offset);
         const auto vary = Attr(First(group, C, "varyColors"), "val");
         for (size_t i = 0; i < count; ++i) {
           item.slice_colors.push_back(fill || no_fill || vary == "0" || vary == "false" ? item.rgb : series_color(i, count - 1));
@@ -1205,6 +1345,7 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
           size_t index;
           if (!base::StringToSizeT(Attr(First(point, C, "idx"), "val"), &index) || index >= count) continue;
           auto* point_props = First(point, C, "spPr");
+          item.slice_explosion[index] = explosion(point, series_offset);
           if (First(point_props, A, "noFill")) item.slice_colors[index] = SK_ColorTRANSPARENT;
           else if (auto* solid = First(point_props, A, "solidFill"))
             item.slice_colors[index] = color(solid, index % std::size(palette)).value_or(item.slice_colors[index]);
@@ -1528,6 +1669,49 @@ bool OfficeChart::UpdatePareto(const std::vector<std::u16string>& labels, const 
   return true;
 }
 
+void OfficeChart::UpdateBoxPlot(const std::vector<std::u16string>& labels,
+                               const std::vector<std::optional<double>>& samples) {
+  auto& plot = *box_plot;
+  plot.boxes.clear();
+  categories.clear();
+  auto& values = series.front().values;
+  values.clear();
+  std::map<std::u16string, size_t> indices;
+  std::vector<std::vector<double>> samples_by_category;
+  for (size_t i = 0; i < samples.size(); ++i) {
+    if (!samples[i] || !std::isfinite(*samples[i])) continue;
+    const auto& label = i < labels.size() ? labels[i] : series.front().name;
+    auto [it, inserted] = indices.try_emplace(label, samples_by_category.size());
+    if (inserted) {
+      categories.push_back(label);
+      samples_by_category.emplace_back();
+    }
+    samples_by_category[it->second].push_back(*samples[i]);
+  }
+  for (auto& group : samples_by_category) {
+    std::ranges::sort(group);
+    const size_t count = group.size();
+    auto median = [&](size_t start, size_t n) {
+      return std::midpoint(group[start + (n - 1) / 2], group[start + n / 2]);
+    };
+    const size_t half = std::max<size_t>(1, count / 2 + (plot.inclusive ? count % 2 : 0));
+    auto& box = plot.boxes.emplace_back();
+    box.median = median(0, count);
+    box.first_quartile = median(0, half);
+    box.third_quartile = median(count - half, half);
+    const long double fence = 1.5L * (static_cast<long double>(box.third_quartile) - box.first_quartile);
+    auto low = std::lower_bound(group.begin(), group.end(), box.first_quartile - fence);
+    auto high = std::upper_bound(group.begin(), group.end(), box.third_quartile + fence);
+    box.low = *low;
+    box.high = *std::prev(high);
+    box.mean = std::accumulate(group.begin(), group.end(), 0.L) / count;
+    if (plot.outliers) box.points.insert(box.points.end(), group.begin(), low);
+    if (plot.inner_points) box.points.insert(box.points.end(), low, high);
+    if (plot.outliers) box.points.insert(box.points.end(), high, group.end());
+    values.emplace_back(box.median);
+  }
+}
+
 bool OfficeChart::BinHistogram(const std::vector<std::optional<double>>& samples) {
   const auto& bin = *histogram;
   auto& frequencies = series.front().values;
@@ -1633,6 +1817,33 @@ OfficeChart OfficeDocument::ResolveSheetChart(const OfficeChart& source) const {
       return true;
     });
   };
+  if (chart.box_plot) {
+    const auto& box = *chart.box_plot;
+    const auto& series = chart.series.front();
+    if (!series.value_source && !series.category_source) return chart;
+    auto samples = *box.cached_values;
+    auto labels = *box.cached_labels;
+    const bool use_cache = !CellValueRevision() && !calculation_generation();
+    if (series.value_source) {
+      samples.assign(extent(series.value_source), {});
+      read(series.value_source, [&](size_t i, const Block& cell, const Calculation& value) {
+        if (value) {
+          if (auto* n = std::get_if<double>(&value->value)) samples[i] = *n;
+        } else if (use_cache && cell.HasStoredFormula() && i < box.cached_values->size())
+          samples[i] = (*box.cached_values)[i];
+      });
+    }
+    if (series.category_source) {
+      labels.assign(extent(series.category_source), {});
+      read(series.category_source, [&](size_t i, const Block& cell, const Calculation& value) {
+        if (value) labels[i] = base::UTF8ToUTF16(value->Serialize());
+        else if (use_cache && cell.HasStoredFormula() && i < box.cached_labels->size())
+          labels[i] = (*box.cached_labels)[i];
+      });
+    }
+    chart.UpdateBoxPlot(labels, samples);
+    return chart;
+  }
   if (chart.pareto) {
     const auto& bars = chart.series.front();
     if (!bars.category_source && !bars.value_source) return chart;
@@ -1693,8 +1904,10 @@ OfficeChart OfficeDocument::ResolveSheetChart(const OfficeChart& source) const {
   };
   linked_text(chart.title_source, chart.title);
   for (auto* axis : {&chart.category_display, &chart.value_display, &chart.secondary_category_display,
-                     &chart.secondary_value_display})
+                     &chart.secondary_value_display}) {
     if (axis->title) linked_text(axis->title->source, axis->title->text);
+    if (axis->unit_label) linked_text(axis->unit_label->source, axis->unit_label->text);
+  }
 
   auto hidden = [&](const Reference& ref, size_t index) {
     if (!chart.visible_only || index >= extent(ref)) return false;
@@ -1921,6 +2134,7 @@ OfficeChart OfficeDocument::ResolveSheetChart(const OfficeChart& source) const {
         point_labels.emplace(out, std::move(it->second));
       if (auto it = series.range_labels.find(i); it != series.range_labels.end()) range_labels.emplace(out, std::move(it->second));
       if (auto it = series.bar_points.find(i); it != series.bar_points.end()) bar_points.emplace(out, it->second);
+      if (i < series.slice_explosion.size()) series.slice_explosion[out] = series.slice_explosion[i];
       if (i < series.slice_colors.size()) series.slice_colors[out] = series.slice_colors[i];
       if (series.nonnumeric.contains(i)) nonnumeric.insert(out);
       if (auto it = series.point_formats.find(i); it != series.point_formats.end()) formats.emplace(out, std::move(it->second));
@@ -1937,6 +2151,7 @@ OfficeChart OfficeDocument::ResolveSheetChart(const OfficeChart& source) const {
     series.bar_points = std::move(bar_points);
     series.point_formats = std::move(formats);
     if (!series.slice_colors.empty()) series.slice_colors.resize(out);
+    if (!series.slice_explosion.empty()) series.slice_explosion.resize(out);
     series.nonnumeric = std::move(nonnumeric);
   }
   return chart;

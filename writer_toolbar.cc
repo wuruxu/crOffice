@@ -8,7 +8,6 @@
 #include "base/i18n/number_formatting.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
-#include "components/vector_icons/vector_icons.h"
 #include "crOffice/grit/croffice_strings.h"
 #include "crOffice/word_layout.h"
 #include "crOffice/toolbar_controls.h"
@@ -41,7 +40,9 @@ using Checked = ax::mojom::CheckedState;
 class FormatButton : public views::Button {
   METADATA_HEADER(FormatButton, views::Button)
  public:
-  FormatButton(int id, base::RepeatingClosure action) : views::Button(std::move(action)), image_(OfficeToolImage(id)) {
+  FormatButton(int id, base::RepeatingClosure action)
+      : views::Button(std::move(action)), label_(id), image_(OfficeToolImage(id)),
+        disabled_image_(OfficeToolImage(id, ui::kColorIconDisabled)) {
     ConfigureOfficeToolbarButton(this);
     SetPreferredSize(gfx::Size(28, 28));
     SetRequestFocusOnPress(false);
@@ -55,6 +56,7 @@ class FormatButton : public views::Button {
   void SetChecked(Checked checked) {
     if (checked_ == checked) return;
     checked_ = checked;
+    image_ = OfficeToolImage(label_, checked == Checked::kTrue ? ui::kColorSysOnSecondaryContainer : ui::kColorIcon);
     GetViewAccessibility().SetCheckedState(checked);
     SetBackground(checked == Checked::kTrue ? views::CreatePillBackground(ui::kColorSysSecondaryContainer) : nullptr);
   }
@@ -64,16 +66,28 @@ class FormatButton : public views::Button {
   }
   Checked checked() const { return checked_; }
  private:
+  void OnThemeChanged() override {
+    views::Button::OnThemeChanged();
+    SchedulePaint();
+  }
   void PaintButtonContents(gfx::Canvas* canvas) override {
     const auto* colors = GetColorProvider();
-    auto ink = colors->GetColor(GetEnabledInViewsSubtree() ? ui::kColorIcon : ui::kColorIconDisabled);
+    const ui::ColorId foreground = !GetEnabledInViewsSubtree() ? ui::kColorIconDisabled :
+        checked_ == Checked::kTrue ? ui::kColorSysOnSecondaryContainer : ui::kColorIcon;
+    const SkColor ink = colors->GetColor(foreground);
     const int x = (width() - kOfficeIconSize) / 2;
     const int y = (height() - kOfficeIconSize) / 2;
-    canvas->DrawImageInt(image_, x, y, GetEnabledInViewsSubtree() ? 255 : 102);
-    if (swatch_) canvas->FillRect(gfx::Rect(x + 2, y + 20, 20, 3), GetEnabledInViewsSubtree() ? *swatch_ : ink);
+    const auto image = (GetEnabledInViewsSubtree() ? image_ : disabled_image_).Rasterize(colors);
+    if (!image.isNull()) canvas->DrawImageInt(image, x, y);
+    if (swatch_) {
+      const gfx::Rect strip(x + 2, y + 19, 20, 4);
+      canvas->FillRect(strip, *swatch_);
+      canvas->DrawRect(gfx::RectF(strip), colors->GetColor(ui::kColorSysOutline));
+    }
     if (checked_ == Checked::kMixed) canvas->FillRect(gfx::Rect(width()/2 - 4, height() - 3, 8, 1), ink);
   }
-  gfx::ImageSkia image_;
+  const int label_;
+  ui::ImageModel image_, disabled_image_;
   std::optional<SkColor> swatch_;
   Checked checked_ = Checked::kFalse;
 };
@@ -94,20 +108,21 @@ class ParagraphMenu : public views::MenuButton, public ui::SimpleMenuModel::Dele
     SetBorder(views::CreateEmptyBorder(gfx::Insets()));
     SetHorizontalAlignment(gfx::ALIGN_CENTER);
     if (label == IDS_CROFFICE_UNDERLINE) {
-      SetImageModel(STATE_NORMAL, ui::ImageModel::FromVectorIcon(vector_icons::kCaretDownOldIcon, ui::kColorIcon, 12));
+      SetToolbarMenuArrowImages(this);
       SetPreferredSize(gfx::Size(14, 28));
       choices_ = {{"single", GetStringUTF16(IDS_CROFFICE_UNDERLINE_SINGLE)},
                   {"double", GetStringUTF16(IDS_CROFFICE_UNDERLINE_DOUBLE)},
                   {"words", GetStringUTF16(IDS_CROFFICE_UNDERLINE_WORDS)},
                   {"none", GetStringUTF16(IDS_CROFFICE_UNDERLINE_NONE)}};
     } else if (label == IDS_CROFFICE_LINE_SPACING) {
-      SetImageModel(STATE_NORMAL, ui::ImageModel::FromImageSkia(OfficeToolImage(label)));
+      SetImageModel(STATE_NORMAL, OfficeToolImage(label));
+      SetImageModel(STATE_DISABLED, OfficeToolImage(label, ui::kColorIconDisabled));
       SetPreferredSize(gfx::Size(28, 28));
       for (int spacing : {240, 276, 360, 480})
         choices_.emplace_back(base::NumberToString(spacing), base::FormatDouble(spacing / 240.0, 0, 2));
     } else {
       SetPreferredSize(gfx::Size(132, 28));
-      SetImageModel(STATE_NORMAL, ui::ImageModel::FromVectorIcon(vector_icons::kCaretDownOldIcon, ui::kColorIcon, 12));
+      SetToolbarMenuArrowImages(this);
       SetHorizontalAlignment(gfx::ALIGN_RIGHT);
       SetBorder(views::CreateRoundedRectBorder(1, 3, ui::kColorSysNeutralOutline));
     }

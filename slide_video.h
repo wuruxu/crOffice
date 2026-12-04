@@ -23,7 +23,7 @@ class SlideVideo : public crplayer::CrMediaPlayerObserver, public crplayer::CrMe
   void SetPaused(bool paused);
   bool paused() const { return paused_; }
   bool active() const { return !finished_; }
-  bool Paint(gfx::Canvas& canvas, gfx::Size size);
+  bool Paint(gfx::Canvas& canvas, gfx::Size size, bool fit = false);
 
  private:
   void Start(std::string bytes);

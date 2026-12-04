@@ -265,6 +265,11 @@ GifPlayback::GifPlayback(std::shared_ptr<const PackageData> data, const std::str
   repetitions_ = codec_->getRepetitionCount();
 }
 
+gfx::Size EncodedPictureSize(const std::string& bytes) {
+  auto codec = PictureCodec(bytes);
+  return codec ? gfx::Size(codec->dimensions().width(), codec->dimensions().height()) : gfx::Size();
+}
+
 GifPlayback::~GifPlayback() = default;
 
 GifPlayback::Frame GifPlayback::Next() {
@@ -527,10 +532,11 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ReviewPreview(std::shared_ptr<co
 std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_ptr<const PackageData> source,
     DocumentEdits changes, DocumentEdits action) {
   auto tab_actions = std::exchange(action.tab_actions, {});
+  auto decisions = std::exchange(action.revision_decisions, {});
   const bool slide_batch = !tab_actions.empty() && std::ranges::all_of(tab_actions, [](const auto& item) {
     return std::holds_alternative<DocumentEdits::SlideAction>(item);
   });
-  if (!source || ((source->archive || source->archive_source) && !action.chart_workbook && !action.slide_action && action.shape_fills.empty() && action.shape_offsets.empty() && !slide_batch))
+  if (!source || ((source->archive || source->archive_source) && action.chart_workbooks.empty() && !action.slide_action && action.shape_fills.empty() && action.shape_offsets.empty() && action.picture_sizes.empty() && !slide_batch))
     return nullptr;
   auto data = std::make_shared<PackageData>();
   data->parts = source->parts;
@@ -568,7 +574,10 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
   const auto extended = action.extend_table;
   const auto pivot_sheet = action.pivot_sheet;
   changed = false;
-  if ((!action.empty() || tab_actions.empty()) && !apply(std::move(action))) return nullptr;
+  if ((!action.empty() || (tab_actions.empty() && decisions.empty())) && !apply(std::move(action))) return nullptr;
+  for (const auto& decision : decisions) {
+    if (!apply(DocumentEdits::ReviewRevision(decision))) return nullptr;
+  }
   for (auto& tab : tab_actions) {
     DocumentEdits step;
     if (auto* sheet = std::get_if<DocumentEdits::SheetAction>(&tab)) {

@@ -1,7 +1,9 @@
 #include "crOffice/toolbar_controls.h"
 
+#include <algorithm>
 #include <map>
 
+#include "base/containers/lru_cache.h"
 #include "base/containers/span.h"
 #include "base/no_destructor.h"
 #include "base/time/time.h"
@@ -21,6 +23,8 @@
 #include "ui/base/metadata/metadata_impl_macros.h"
 #include "ui/menus/simple_menu_model.h"
 #include "ui/views/controls/menu/menu_runner.h"
+#include "ui/color/color_provider.h"
+#include "ui/gfx/color_utils.h"
 #include "ui/gfx/text_utils.h"
 #include "ui/gfx/canvas.h"
 #include "ui/native_theme/native_theme.h"
@@ -140,29 +144,97 @@ void ConfigureOfficeToolbarButton(views::Button* button, bool circular) {
   ink->GetInkDrop()->SetShowHighlightOnFocus(true);
 }
 
-gfx::ImageSkia OfficeToolImage(int label) {
-  static base::NoDestructor<std::map<int, gfx::ImageSkia>> cache;
-  auto [entry, inserted] = cache->try_emplace(label);
-  if (inserted) {
-    libcr::SvgIconCache icon(ui::ResourceBundle::GetSharedInstance().LoadDataResourceString(
-        ToolbarIconResource(label)), gfx::SizeF(kOfficeIconSize, kOfficeIconSize));
-    for (int scale : {1, 2}) {
-      const int size = scale * kOfficeIconSize;
-      auto image = icon.GetImageModel(gfx::Size(size, size));
-      if (!image.IsEmpty())
-        entry->second.AddRepresentation(gfx::ImageSkiaRep(*image.GetImage().AsImageSkia().bitmap(), scale));
+namespace {
+
+bool UsesOriginalArtwork(int label) {
+  switch (label) {
+    case IDS_CROFFICE_NEW:
+    case IDS_CROFFICE_OPEN:
+    case IDS_CROFFICE_SAVE:
+    case IDS_APP_CUT:
+    case IDS_APP_COPY:
+    case IDS_APP_PASTE:
+    case IDS_CROFFICE_UNDO:
+    case IDS_CROFFICE_REDO:
+    case IDS_CROFFICE_PAGE_SETUP:
+    case IDS_CROFFICE_INSERT_TABLE:
+    case IDS_CROFFICE_CURRENCY:
+    case IDS_CROFFICE_RECALCULATE:
+    case IDS_CROFFICE_CANCEL:
+    case IDS_CROFFICE_APPLY_INPUT:
+    case IDS_CROFFICE_NAVIGATION:
+    case IDS_CROFFICE_PREVIOUS:
+    case IDS_CROFFICE_NEXT:
+    case IDS_CROFFICE_PLAY_FROM_SLIDE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Several elementary glyphs have a light paper face behind dark strokes.
+// Use darkness as well as alpha so tinting preserves the marks on that face.
+SkBitmap ToolbarGlyphMask(const SkBitmap& source, int height) {
+  SkBitmap mask;
+  mask.allocN32Pixels(source.width(), height);
+  for (int y = 0; y < height; ++y) {
+    for (int x = 0; x < source.width(); ++x) {
+      const SkColor pixel = source.getColor(x, y);
+      const int coverage = std::min(255, 2 * (255 - color_utils::GetLuma(pixel)));
+      *mask.getAddr32(x, y) = SkColorSetA(SK_ColorBLACK, (SkColorGetA(pixel) * coverage + 127) / 255);
     }
   }
+  mask.setImmutable();
+  return mask;
+}
+
+const gfx::ImageSkia& ToolbarArtwork(int label) {
+  static base::NoDestructor<std::map<int, gfx::ImageSkia>> cache;
+  auto [entry, inserted] = cache->try_emplace(label);
+  if (!inserted) return entry->second;
+  libcr::SvgIconCache icon(ui::ResourceBundle::GetSharedInstance().LoadDataResourceString(
+      ToolbarIconResource(label)), gfx::SizeF(kOfficeIconSize, kOfficeIconSize));
+  // The font and highlight buttons draw their current color below the glyph.
+  const int height = label == IDS_CROFFICE_FONT_COLOR || label == IDS_CROFFICE_HIGHLIGHT ? 18 : kOfficeIconSize;
+  for (int scale : {1, 2}) {
+    const int size = scale * kOfficeIconSize;
+    const auto image = icon.GetImageModel(gfx::Size(size, size));
+    if (image.IsEmpty()) continue;
+    const SkBitmap source = image.GetImage().AsBitmap();
+    entry->second.AddRepresentation(gfx::ImageSkiaRep(
+        UsesOriginalArtwork(label) ? source : ToolbarGlyphMask(source, height * scale), scale));
+  }
   return entry->second;
+}
+
+gfx::ImageSkia ThemedToolImage(int label, ui::ColorId ink, const ui::ColorProvider* colors) {
+  if (!colors) return {};
+  const SkColor color = colors->GetColor(ink);
+  static base::NoDestructor<base::LRUCache<std::pair<int, SkColor>, gfx::ImageSkia>> cache(128);
+  const auto key = std::pair(label, color);
+  auto found = cache->Get(key);
+  if (found == cache->end())
+    found = cache->Put(key, gfx::ImageSkiaOperations::CreateColorMask(ToolbarArtwork(label), color));
+  return found->second;
+}
+
+}  // namespace
+
+ui::ImageModel OfficeToolImage(int label, ui::ColorId ink) {
+  const auto& image = ToolbarArtwork(label);
+  if (image.isNull()) return {};
+  if (UsesOriginalArtwork(label)) {
+    return ui::ImageModel::FromImageSkia(ink == ui::kColorIconDisabled ?
+        gfx::ImageSkiaOperations::CreateTransparentImage(image, 0.4) : image);
+  }
+  return ui::ImageModel::FromImageGenerator(base::BindRepeating(&ThemedToolImage, label, ink), image.size());
 }
 
 views::ImageButton* AddOfficeAction(views::View* row, int label, views::Button::PressedCallback callback) {
   auto* button = row->AddChildView(views::CreateVectorImageButton(std::move(callback)));
   ConfigureOfficeToolbarButton(button);
-  auto image = OfficeToolImage(label);
-  button->SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel::FromImageSkia(image));
-  button->SetImageModel(views::Button::STATE_DISABLED, ui::ImageModel::FromImageSkia(
-      gfx::ImageSkiaOperations::CreateTransparentImage(image, 0.4)));
+  button->SetImageModel(views::Button::STATE_NORMAL, OfficeToolImage(label));
+  button->SetImageModel(views::Button::STATE_DISABLED, OfficeToolImage(label, ui::kColorIconDisabled));
   button->SetPreferredSize(gfx::Size(28, 28));
   button->SetRequestFocusOnPress(false);
   auto name = gfx::RemoveAccelerator(l10n_util::GetStringUTF16(label));
@@ -171,11 +243,17 @@ views::ImageButton* AddOfficeAction(views::View* row, int label, views::Button::
   return button;
 }
 
+void SetToolbarMenuArrowImages(views::MenuButton* button, int size) {
+  button->SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel::FromVectorIcon(
+      vector_icons::kCaretDownOldIcon, ui::kColorIcon, size));
+  button->SetImageModel(views::Button::STATE_DISABLED, ui::ImageModel::FromVectorIcon(
+      vector_icons::kCaretDownOldIcon, ui::kColorIconDisabled, size));
+}
+
 views::MenuButton* AddToolbarMenuArrow(views::View* row, int label, views::Button::PressedCallback callback) {
   auto* button = row->AddChildView(std::make_unique<views::MenuButton>(std::move(callback)));
   ConfigureOfficeToolbarButton(button, /*circular=*/false);
-  button->SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel::FromVectorIcon(
-      vector_icons::kCaretDownOldIcon, ui::kColorIcon, 12));
+  SetToolbarMenuArrowImages(button);
   button->SetPreferredSize(gfx::Size(16, kToolbarButtonSize));
   button->SetRequestFocusOnPress(false);
   const auto name = l10n_util::GetStringUTF16(label);
@@ -196,14 +274,15 @@ class SlideAlignmentMenu : public views::MenuButton, public ui::SimpleMenuModel:
     SetBorder(views::CreateEmptyBorder(gfx::Insets()));
     SetPreferredSize(gfx::Size(28, 28));
     SetHorizontalAlignment(gfx::ALIGN_CENTER);
-    SetImageModel(STATE_NORMAL, ui::ImageModel::FromImageSkia(OfficeToolImage(IDS_CROFFICE_ALIGN_TO_SLIDE)));
+    SetImageModel(STATE_NORMAL, OfficeToolImage(IDS_CROFFICE_ALIGN_TO_SLIDE));
+    SetImageModel(STATE_DISABLED, OfficeToolImage(IDS_CROFFICE_ALIGN_TO_SLIDE, ui::kColorIconDisabled));
     const auto label = l10n_util::GetStringUTF16(IDS_CROFFICE_ALIGN_TO_SLIDE);
     GetViewAccessibility().SetName(label);
     SetTooltipText(label);
     for (int id : {IDS_CROFFICE_ALIGN_LEFT, IDS_CROFFICE_ALIGN_CENTER, IDS_CROFFICE_ALIGN_RIGHT,
                    IDS_CROFFICE_ALIGN_TOP, IDS_CROFFICE_ALIGN_MIDDLE, IDS_CROFFICE_ALIGN_BOTTOM}) {
       if (id == IDS_CROFFICE_ALIGN_TOP) menu_.AddSeparator(ui::NORMAL_SEPARATOR);
-      menu_.AddItemWithIcon(id, l10n_util::GetStringUTF16(id), ui::ImageModel::FromImageSkia(OfficeToolImage(id)));
+      menu_.AddItemWithIcon(id, l10n_util::GetStringUTF16(id), OfficeToolImage(id, ui::kColorMenuIcon));
     }
   }
   ~SlideAlignmentMenu() override = default;
@@ -240,12 +319,12 @@ class ColorMenu : public views::MenuButton, public ui::SimpleMenuModel::Delegate
         menu_.AddItemWithStringId(1, clear_label);
         menu_.AddSeparator(ui::NORMAL_SEPARATOR);
       }
-      SetImageModel(STATE_NORMAL, ui::ImageModel::FromVectorIcon(
-          vector_icons::kCaretDownOldIcon, ui::kColorIcon, 12));
+      SetToolbarMenuArrowImages(this);
     } else {
       SetHorizontalAlignment(gfx::ALIGN_CENTER);
       SetBorder(views::CreateEmptyBorder(gfx::Insets()));
-      SetImageModel(STATE_NORMAL, ui::ImageModel::FromImageSkia(OfficeToolImage(label)));
+      SetImageModel(STATE_NORMAL, OfficeToolImage(label));
+      SetImageModel(STATE_DISABLED, OfficeToolImage(label, ui::kColorIconDisabled));
       SetPreferredSize(gfx::Size(28, 28));
     }
     int id = 2;

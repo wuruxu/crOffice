@@ -1,11 +1,13 @@
 #include "crOffice/script/word_script.h"
 
 #include "crOffice/script/excel_range.h"
+#include "crOffice/engine/model.h"
 
 #include "ui/views/controls/textfield/textfield.h"
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <mutex>
 #include <set>
 #include <tuple>
@@ -103,9 +105,9 @@ std::optional<WordDraft> ReadDraftParagraphs(const base::ListValue& paragraphs) 
   return draft;
 }
 
-bool PlainText(std::u16string_view text) {
-  return std::ranges::none_of(text, [](char16_t c) {
-    return c < 0x20 || c == 0xfffe || c == 0xffff;
+bool PlainText(std::u16string_view text, bool allow_line_breaks = false) {
+  return std::ranges::none_of(text, [allow_line_breaks](char16_t c) {
+    return (c < 0x20 && !(allow_line_breaks && c == u'\n')) || c == 0xfffe || c == 0xffff;
   });
 }
 
@@ -124,7 +126,12 @@ bool ParseFormat(const base::DictValue& values, CharacterFormat& format) {
   for (const auto [key, value] : values) {
     if (key == "bold" && value.is_bool()) format.bold = value.GetBool();
     else if (key == "italic" && value.is_bool()) format.italic = value.GetBool();
-    else if (key == "strike" && value.is_bool()) format.strike = value.GetBool();
+    else if (key == "baseline" && value.is_string()) {
+      if (value.GetString() == "normal") format.baseline = Run::Baseline::kNormal;
+      else if (value.GetString() == "superscript") format.baseline = Run::Baseline::kSuperscript;
+      else if (value.GetString() == "subscript") format.baseline = Run::Baseline::kSubscript;
+      else return false;
+    } else if (key == "strike" && value.is_bool()) format.strike = value.GetBool();
     else if (key == "underline" && value.is_string()) {
       format.underline = Run::ParseUnderline(value.GetString());
       if (!format.underline) return false;
@@ -167,6 +174,9 @@ base::DictValue RangeFont(const Block& block, gfx::Range range, const CharacterF
     font.Set("bold", typing && typing->bold ? *typing->bold : complex ? run.complex_bold : run.bold);
     font.Set("italic", typing && typing->italic ? *typing->italic : complex ? run.complex_italic : run.italic);
     font.Set("underline", Run::UnderlineName(typing && typing->underline ? *typing->underline : run.underline));
+    const auto baseline = typing && typing->baseline ? *typing->baseline : run.baseline;
+    font.Set("baseline", baseline == Run::Baseline::kNormal ? "normal" :
+                         baseline == Run::Baseline::kSuperscript ? "superscript" : "subscript");
     font.Set("strike", typing && typing->strike ? *typing->strike : run.strike);
     const auto rgb = typing && typing->rgb ? typing->rgb : run.rgb;
     font.Set("color", rgb ? base::StringPrintf("#%06X", *rgb) : "auto");
@@ -286,7 +296,16 @@ class Session {
           Cursor cursor, std::optional<CharacterFormat> typing, std::unique_ptr<gfx::FontList> default_font)
       : blocks_(std::move(blocks)), model_(std::move(model)), page_(std::move(page)), default_font_(std::move(default_font)),
         next_id_(blocks_.empty() ? 0 : blocks_.rbegin()->first + 1), cursor_(cursor), typing_(std::move(typing)) {
-    if (model_->format == "pptx") live_offsets_ = model_->shape_offsets;
+    if (model_->format == "pptx") {
+      live_offsets_ = model_->shape_offsets;
+      std::set<int> seen;
+      for (const auto& [id, block] : blocks_) {
+        const auto shape = model_->slide_shapes.find(block.shape);
+        if (shape == model_->slide_shapes.end() || (shape->second.type != "shape" && shape->second.type != "textBox")) continue;
+        if (!seen.insert(block.shape).second) single_text_paragraphs_.erase(block.shape);
+        else if (block.editable) single_text_paragraphs_.emplace(block.shape, id);
+      }
+    }
     if (model_->format == "docx") {
       word_order_.reserve(blocks_.size());
       for (const auto& [id, block] : blocks_) word_order_.push_back(id);
@@ -300,6 +319,11 @@ class Session {
     if (write) {
       result_.page_replacements.reset();
       result_.sheet_summary.clear();
+    }
+    if (write && page_.form_fields_only) {
+      const auto* op = req->FindString("op");
+      if (!op || (*op != "setFormField" && *op != "history"))
+        Fail("Only form fields can be filled in this mode.", IDS_CROFFICE_SCRIPT_READ_ONLY);
     }
     auto value = result_.error.empty() ? Dispatch(*req) : std::nullopt;
     if (write) {
@@ -363,27 +387,41 @@ class Session {
   DocumentScriptResult Finish(std::string error) {
     if (!error.empty()) result_.error = std::move(error);
     if (result_.error.empty()) {
+      for (size_t id = 0; id < model_->checkboxes.size(); ++id) {
+        const auto& field = model_->checkboxes[id];
+        if (field.original != field.current) result_.form_values.emplace(id, field.current);
+      }
       for (const auto& part : changed_stories_)
         result_.word_edits.stories.parts.emplace(part, std::move(model_->word_stories.at(part)));
       result_.cursor = cursor_;
       result_.typing = std::move(typing_);
+      for (const auto& [action, first] : appended_cells_) {
+        auto& edit = result_.word_table_resizes[action];
+        const int count = edit.kind == WordTableResize::Kind::kAppendColumn ? edit.rows : edit.columns;
+        edit.cells.reserve(count);
+        for (int i = 0; i < count; ++i) {
+          result_.paragraph_styles.erase(first + i);  // The new paragraph carries its final style.
+          edit.cells.push_back(std::move(blocks_.at(first + i)));
+        }
+      }
       // Native style actions address the reparsed document, including newly
       // inserted table paragraphs. Translate snapshot handles in document order.
-      if (!inserted_.empty() && (!result_.paragraph_styles.empty() || !result_.chapter_moves.empty())) {
-        std::vector<size_t> positions(original_count_);
+      if (!inserted_.empty() && (!result_.paragraph_styles.empty() || !result_.chapter_moves.empty() || !result_.word_table_resizes.empty())) {
+        std::vector<size_t> positions(next_id_);
         auto styles = std::exchange(result_.paragraph_styles, {});
         size_t position = 0;
         auto remap = [&](size_t id) {
+          positions[id] = position;
           if (auto it = styles.find(id); it != styles.end())
             result_.paragraph_styles.emplace(position, std::move(it->second));
           ++position;
         };
         for (size_t id = 0; id < original_count_; ++id) {
-          positions[id] = position;
           remap(id);
           if (auto it = inserted_.find(id); it != inserted_.end())
             for (size_t cell : it->second) remap(cell);
         }
+        for (auto& edit : result_.word_table_resizes) edit.anchor = positions.at(edit.anchor);
         for (auto& cut : result_.chapter_moves) {
           cut.first = positions.at(cut.first);
           cut.middle = positions.at(cut.middle);
@@ -396,12 +434,17 @@ class Session {
       }
       for (size_t id : changed_)
         if (id < original_count_) result_.paragraphs.emplace(id, std::move(blocks_.at(id)));
-      if (model_->format == "xlsx" && (!result_.tab_actions.empty() || workbook_ || recalculated_)) {
+      if (model_->format == "xlsx" && (!result_.tab_actions.empty() || !pending_outlines_.empty() || workbook_ || recalculated_)) {
         if (!FlushWorkbookTabs(/*finishing=*/true)) return std::move(result_);
         if (workbook_) {
           result_.workbook = std::move(workbook_);
           return std::move(result_);
         }
+      }
+      for (const auto& part : edited_chart_books_) {
+        const auto& book = *chart_books_.at(part);
+        auto edits = book.Changes();
+        if (!edits.empty()) result_.chart_workbooks.push_back({part, book.snapshot, std::make_shared<DocumentEdits>(std::move(edits))});
       }
       for (const auto& key : sheet_writes_) {
         auto index = model_->CellPosition(key.first, key.second);
@@ -808,26 +851,31 @@ class Session {
     return base::Value(std::move(out));
   }
 
+  auto TableKey(size_t id) const {
+    const auto& block = blocks_.at(id);
+    return std::tuple{id >= original_count_, block.inserted_table, block.formula_table, block.table_id};
+  }
+
   base::Value Tables(bool current = false) const {
     base::ListValue tables;
-    std::map<std::tuple<bool, uint64_t, int>, size_t> indices;
+    std::map<decltype(TableKey(0)), size_t> indices;
     auto append = [&](size_t id) {
       const auto& cell = blocks_.at(id);
       if (cell.table_id < 0 && !cell.inserted_table) return;
       if (current) {
         auto caret = blocks_.find(cursor_.block);
-        if (caret == blocks_.end() || caret->second.inserted_table != cell.inserted_table ||
-            caret->second.table_id != cell.table_id || id >= original_count_) return;
+        if (caret == blocks_.end() || TableKey(cursor_.block) != TableKey(id)) return;
       }
       // Newly staged table IDs live in a separate namespace from committed IDs.
       auto [it, fresh] = indices.try_emplace(
-          std::tuple{id >= original_count_, cell.inserted_table, cell.table_id}, tables.size());
+          TableKey(id), tables.size());
       if (fresh) tables.Append(base::ListValue());
       base::DictValue entry;
       entry.Set("id", static_cast<int>(id));
       entry.Set("row", cell.row);
       entry.Set("column", cell.column);
       entry.Set("span", cell.grid_span);
+      entry.Set("columns", cell.table_columns);
       entry.Set("source", static_cast<int>(cell.source_index));
       if (cell.merge_anchor) entry.Set("anchor", static_cast<int>(*cell.merge_anchor));
       tables[it->second].GetList().Append(std::move(entry));
@@ -923,12 +971,151 @@ class Session {
     return base::Value(true);
   }
 
+  bool ParseSheetFormat(const base::DictValue* patch, CharacterFormat& font, std::optional<uint32_t>& fill,
+                        CellStyleEdit& layout) {
+    const auto invalid = [&](const char* reason) { Fail(reason); return false; };
+    if (!patch || patch->empty()) return false;
+    for (const auto [key, value] : *patch) {
+      if (key == "underline" && value.is_string()) {
+        const auto& mode = value.GetString();
+        if (mode == "none") layout.font.underline = SheetUnderline::kNone;
+        else if (mode == "single") layout.font.underline = SheetUnderline::kSingle;
+        else if (mode == "double") layout.font.underline = SheetUnderline::kDouble;
+        else if (mode == "singleAccounting") layout.font.underline = SheetUnderline::kSingleAccounting;
+        else if (mode == "doubleAccounting") layout.font.underline = SheetUnderline::kDoubleAccounting;
+        else return invalid("Invalid underline style.");
+      } else if (key == "verticalAlignment" && value.is_string()) {
+        layout.vertical = value.GetString();
+        if (layout.vertical != "top" && layout.vertical != "center" && layout.vertical != "bottom" &&
+            layout.vertical != "justify" && layout.vertical != "distributed") return invalid("Invalid vertical alignment.");
+      } else if (key == "size") {
+        const auto points = value.GetIfDouble();
+        if (!points || *points < 1 || *points > 409) return invalid("Font size must be between 1 and 409 points.");
+        layout.font.points = *points;
+      } else if (key == "bold" || key == "italic" || key == "color" || key == "name") {
+        if (!ParseFormat(base::DictValue().Set(key, value.Clone()), font)) return false;
+      } else if (key == "fill") {
+        CharacterFormat color;
+        if (!ParseFormat(base::DictValue().Set("color", value.Clone()), color)) return false;
+        fill = color.rgb;
+      } else if (key == "horizontalAlignment" && value.is_string()) {
+        layout.horizontal = value.GetString();
+        if (layout.horizontal != "general" && layout.horizontal != "left" &&
+            layout.horizontal != "center" && layout.horizontal != "right" && layout.horizontal != "fill" &&
+            layout.horizontal != "justify" && layout.horizontal != "distributed" &&
+            layout.horizontal != "centerContinuous") return invalid("Unsupported horizontal alignment.");
+      } else if (key == "wrapText" && value.is_bool()) {
+        layout.wrap = value.GetBool();
+      } else if (key == "numberFormat" && value.is_string()) {
+        const auto& code = value.GetString();
+        if (!PlainText(base::UTF8ToUTF16(code)) || !(layout.number = model_->InternNumberFormat(code)))
+          return invalid("Invalid number format.");
+      } else return false;
+    }
+    return true;
+  }
+
+  std::optional<base::Value> ReadSheetRange(const base::DictValue& req, size_t sheet, CellRange range, bool paged) {
+    const int width = range.Width(), last_row = range.last.row;
+    const int max_rows = 65536 / width;
+    if (paged) {
+      const int first = req.FindInt("cursor").value_or(range.first.row);
+      const int limit = req.FindInt("limit").value_or(std::min(256, max_rows));
+      if (first < range.first.row || first > last_row || limit < 1 || limit > max_rows)
+        return Fail("Specify a cursor within the range and at most 65536 cells per page.");
+      range.first.row = first;
+      range.last.row = std::min(last_row, first + limit - 1);
+    }
+    const int height = range.last.row - range.first.row + 1;
+    if (height > max_rows) return Fail("Read at most 65536 cells per range or use readPage.");
+    const auto* fields = req.FindList("fields");
+    if (!fields || fields->empty() || (paged && fields->size() > 3)) return Fail("Select values, formulas or text.");
+    base::DictValue out;
+    for (const auto& field : *fields) {
+      if (!field.is_string()) return {};
+      const auto& name = field.GetString();
+      if (name != "values" && name != "text" && name != "formulas") return {};
+      if (paged && out.contains(name)) return Fail("Select each page field once.");
+      base::ListValue rows;
+      for (int r = 0; r < height; ++r) {
+        base::ListValue row;
+        for (int c = 0; c < width; ++c) row.Append(name == "text" ? base::Value("") : base::Value());
+        rows.Append(std::move(row));
+      }
+      out.Set(name, std::move(rows));
+    }
+    auto* values = out.FindList("values");
+    auto* texts = out.FindList("text");
+    auto* formulas = out.FindList("formulas");
+    size_t payload = 0;
+    int returned = height;
+    const bool complete = model_->VisitSheetCells(sheet, range, [&](const Block& cell) {
+      if (cell.runs.empty() && !cell.HasStoredFormula() && !cell.sheet_formula) return true;
+      const int r = cell.row - range.first.row, c = cell.column - range.first.column;
+      if (formulas) {
+        auto formula = model_->FormulaTooltip(cell);
+        if (!formula.empty()) {
+          payload += formula.size();
+          (*formulas)[r].GetList()[c] = base::Value(formula);
+        }
+      }
+      if (values || texts) {
+        const auto calculated = model_->CalculatedValue(cell);
+        const bool pending = !calculated && (model_->EnteredFormula(cell) ||
+            (cell.HasStoredFormula() && !cell.formula_cache));
+        if (texts) {
+          auto text = SheetDisplayText(*model_, cell, calculated);
+          payload += text.size();
+          (*texts)[r].GetList()[c] = base::Value(text);
+        }
+        if (values && !pending) {
+          auto& value = (*values)[r].GetList()[c];
+          if (calculated) {
+            if (auto number = calculated->Number()) value = base::Value(*number);
+            else if (auto* flag = std::get_if<bool>(&calculated->value)) value = base::Value(*flag);
+            else {
+              auto serialized = calculated->Serialize();
+              payload += serialized.size();
+              value = base::Value(std::move(serialized));
+            }
+          } else if (cell.IsBooleanValue()) {
+            const auto raw = cell.CellValueText();
+            value = base::Value(raw == u"1" || base::EqualsCaseInsensitiveASCII(raw, u"true"));
+          } else if (auto number = model_->CellNumber(cell)) value = base::Value(*number);
+          else {
+            auto raw = cell.CellValueText();
+            payload += raw.size();
+            const auto input = cell.runs.empty() ? std::nullopt : cell.runs.front().input_type;
+            if (!raw.empty() || input == CellInputType::kText || (cell.string_cache && !input))
+              value = base::Value(raw);
+          }
+        }
+      }
+      if (payload <= (16u << 20)) return true;
+      returned = r;  // The visitor is in worksheet order. Discard the partial row.
+      return false;
+    });
+    if (!complete && (!paged || !returned || returned == height)) return Fail("Read this range in smaller chunks.");
+    if (!paged) return base::Value(std::move(out));
+    base::ListValue rows;
+    for (int i = 0; i < returned; ++i) {
+      base::DictValue row;
+      row.Set("rowNumber", range.first.row + i);
+      for (auto [name, matrix] : out) row.Set(name, std::move(matrix.GetList()[i]));
+      rows.Append(std::move(row));
+    }
+    const int next = range.first.row + returned;
+    return base::Value(base::DictValue().Set("rows", std::move(rows))
+        .Set("nextCursor", next <= last_row ? base::Value(next) : base::Value()));
+  }
+
   std::optional<base::Value> SheetRange(const base::DictValue& req, const std::string& op) {
     const auto sheet = req.FindInt("sheet");
     const auto* address = req.FindString("address");
     auto range = address ? CellRange::Parse(*address) : std::nullopt;
     if (!sheet || *sheet < 0 || !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet)) || !range)
       return Fail("Specify a visible worksheet and an A1 cell or rectangular range.");
+    if (op == "sheetRead" || op == "sheetReadPage") return ReadSheetRange(req, *sheet, *range, op == "sheetReadPage");
     if (op == "sheetSummary")
       return SummarizeRange(*sheet, *range, req.FindList("metrics"), req.FindBool("visibleOnly").value_or(false));
     if (op == "sheetMatrix") {
@@ -943,122 +1130,49 @@ class Session {
       range->last.column += static_cast<int>(width) - 1;
     }
     const int height = range->last.row - range->first.row + 1, width = range->last.column - range->first.column + 1;
-    if (height > 65536 / width) return Fail("Read or write at most 65536 cells per range.");
-    if (op == "sheetRead") {
-      const auto* fields = req.FindList("fields");
-      if (!fields || fields->empty()) return {};
-      base::DictValue out;
-      for (const auto& field : *fields) {
-        if (!field.is_string()) return {};
-        const auto& name = field.GetString();
-        if (name != "values" && name != "text" && name != "formulas") return {};
-        base::ListValue rows;
-        for (int r = 0; r < height; ++r) {
-          base::ListValue row;
-          for (int c = 0; c < width; ++c) row.Append(name == "text" ? base::Value("") : base::Value());
-          rows.Append(std::move(row));
-        }
-        out.Set(name, std::move(rows));
-      }
-      auto* values = out.FindList("values");
-      auto* texts = out.FindList("text");
-      auto* formulas = out.FindList("formulas");
-      size_t payload = 0;
-      const bool complete = model_->VisitSheetCells(*sheet, *range, [&](const Block& cell) {
-        const int r = cell.row - range->first.row, c = cell.column - range->first.column;
-        if (formulas) {
-          auto formula = model_->FormulaTooltip(cell);
-          if (!formula.empty()) {
-            payload += formula.size();
-            (*formulas)[r].GetList()[c] = base::Value(formula);
-          }
-        }
-        if (values || texts) {
-          const auto calculated = model_->CalculatedValue(cell);
-          const bool pending = !calculated && (model_->EnteredFormula(cell) ||
-              (cell.HasStoredFormula() && !cell.formula_cache));
-          if (texts) {
-            auto text = SheetDisplayText(*model_, cell, calculated);
-            payload += text.size();
-            (*texts)[r].GetList()[c] = base::Value(text);
-          }
-          if (values && !pending) {
-            auto& value = (*values)[r].GetList()[c];
-            if (calculated) {
-              if (auto number = calculated->Number()) value = base::Value(*number);
-              else if (auto* flag = std::get_if<bool>(&calculated->value)) value = base::Value(*flag);
-              else {
-                auto serialized = calculated->Serialize();
-                payload += serialized.size();
-                value = base::Value(std::move(serialized));
-              }
-            } else if (cell.IsBooleanValue()) {
-              const auto raw = cell.CellValueText();
-              value = base::Value(raw == u"1" || base::EqualsCaseInsensitiveASCII(raw, u"true"));
-            } else if (auto number = model_->CellNumber(cell)) value = base::Value(*number);
-            else {
-              auto raw = cell.CellValueText();
-              payload += raw.size();
-              if (!raw.empty() || cell.runs.front().input_type == CellInputType::kText ||
-                  (cell.string_cache && !cell.runs.front().input_type)) value = base::Value(raw);
-            }
-          }
-        }
-        return payload <= (16u << 20);
-      });
-      if (!complete) return Fail("Read this range in smaller chunks.");
-      return base::Value(std::move(out));
-    }
-    if (op == "sheetFormat") {
-      const auto* patch = req.FindDict("format");
-      if (!patch || patch->empty()) return {};
+    const bool filtered = op == "sheetRowFormat" || op == "sheetRowValues";
+    if (!filtered && height > 65536 / width) return Fail("Read or write at most 65536 cells per range.");
+    if (op == "sheetFormat" || filtered) {
       CharacterFormat font;
       std::optional<uint32_t> fill;
       CellStyleEdit layout{};
-      for (const auto [key, value] : *patch) {
-        if (key == "underline" && value.is_string()) {
-          const auto& mode = value.GetString();
-          if (mode == "none") layout.font.underline = SheetUnderline::kNone;
-          else if (mode == "single") layout.font.underline = SheetUnderline::kSingle;
-          else if (mode == "double") layout.font.underline = SheetUnderline::kDouble;
-          else if (mode == "singleAccounting") layout.font.underline = SheetUnderline::kSingleAccounting;
-          else if (mode == "doubleAccounting") layout.font.underline = SheetUnderline::kDoubleAccounting;
-          else return Fail("Invalid underline style.");
-        } else if (key == "verticalAlignment" && value.is_string()) {
-          layout.vertical = value.GetString();
-          if (layout.vertical != "top" && layout.vertical != "center" && layout.vertical != "bottom" &&
-              layout.vertical != "justify" && layout.vertical != "distributed") return Fail("Invalid vertical alignment.");
-        } else if (key == "size") {
-          const auto points = value.GetIfDouble();
-          if (!points || *points < 1 || *points > 409) return Fail("Font size must be between 1 and 409 points.");
-          layout.font.points = *points;
-        } else if (key == "bold" || key == "italic" || key == "color" || key == "name") {
-          if (!ParseFormat(base::DictValue().Set(key, value.Clone()), font)) return {};
-        } else if (key == "fill") {
-          CharacterFormat color;
-          if (!ParseFormat(base::DictValue().Set("color", value.Clone()), color)) return {};
-          fill = color.rgb;
-        } else if (key == "horizontalAlignment" && value.is_string()) {
-          layout.horizontal = value.GetString();
-          if (layout.horizontal != "general" && layout.horizontal != "left" &&
-              layout.horizontal != "center" && layout.horizontal != "right" && layout.horizontal != "fill" &&
-              layout.horizontal != "justify" && layout.horizontal != "distributed" &&
-              layout.horizontal != "centerContinuous") return Fail("Unsupported horizontal alignment.");
-        } else if (key == "wrapText" && value.is_bool()) {
-          layout.wrap = value.GetBool();
-        } else if (key == "numberFormat" && value.is_string()) {
-          const auto& code = value.GetString();
-          if (!PlainText(base::UTF8ToUTF16(code)) || !(layout.number = model_->InternNumberFormat(code)))
-            return Fail("Invalid number format.");
-        } else return {};
+      const auto* values = req.FindList("values");
+      if (op != "sheetRowValues" && !ParseSheetFormat(req.FindDict("format"), font, fill, layout)) return {};
+      std::vector<int> columns;
+      std::vector<int> rows;
+      if (filtered) {
+        const auto* targets = req.FindList("columns");
+        if (!targets || targets->empty() || targets->size() > size_t(width)) return Fail("Specify named columns.");
+        std::set<int> unique;
+        for (const auto& value : *targets) {
+          auto index = value.GetIfInt();
+          if (!index || *index < range->first.column || *index > range->last.column || !unique.insert(*index).second)
+            return Fail("Invalid or repeated column.");
+          columns.push_back(*index);
+        }
+        if (op == "sheetRowValues" && (!values || values->size() != columns.size()))
+          return Fail("Supply one value per target column.");
+        auto matches = MatchingExcelRows(*model_, req, *sheet, *range, 65536 / columns.size(), result_.error);
+        if (!matches) return {};
+        rows = std::move(*matches);
       }
-      for (int i = 0; i < range->CellCount(); ++i) {
-        const auto at = range->AddressAt(i);
+      const auto count = filtered ? static_cast<int64_t>(rows.size() * columns.size()) : range->CellCount();
+      int modified = 0;
+      for (int i = 0; i < count; ++i) {
+        const CellAddress at = filtered ? CellAddress{rows[i / columns.size()], columns[i % columns.size()]}
+                                       : range->AddressAt(i);
         bool changed = false;
-        if (!model_->SetScriptCellFormat(*sheet, at, font, fill, changed, layout))
-          return Fail("Cannot format " + at.Name() + ". Check sheet protection, merged cells and cell limits.");
-        if (changed) sheet_writes_.emplace(*sheet, at);
+        if (op == "sheetRowValues") {
+          if (!WriteSheetValue(*sheet, at, (*values)[i % columns.size()], false, &changed)) return {};
+        } else {
+          if (!model_->SetScriptCellFormat(*sheet, at, font, fill, changed, layout))
+            return Fail("Cannot format " + at.Name() + ". Check sheet protection, merged cells and cell limits.");
+          if (changed) sheet_writes_.emplace(*sheet, at);
+        }
+        if (changed) ++modified;
       }
+      if (filtered)
+        return base::Value(base::DictValue().Set("matched", static_cast<int>(rows.size())).Set("modified", modified));
       return base::Value(true);
     }
     const auto* matrix = req.FindList("matrix");
@@ -1154,6 +1268,115 @@ class Session {
     return base::Value(static_cast<int>(ids.front()));
   }
 
+  std::optional<base::Value> ResizeWordTable(const base::DictValue& req, std::string_view op) {
+    const auto id = req.FindInt("id"), rows = req.FindInt("rows"), cols = req.FindInt("columns");
+    if (!id || !blocks_.contains(*id) || !rows || *rows < 1 || !cols || *cols < 1 || *cols > 63) return {};
+    const auto& anchor = blocks_.at(*id);
+    if ((anchor.table_id < 0 && !anchor.inserted_table) || model_->track_revisions ||
+        model_->opening_viewport || anchor.section >= model_->word_sections.size() ||
+        !model_->word_sections[anchor.section].setup_editable)
+      return Fail("Cannot change this table structure in the current editing mode.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    using Kind = WordTableResize::Kind;
+    const bool column = op == "appendWordColumn";
+    auto& actions = result_.word_table_resizes;
+    if (op == "repeatWordHeaders") {
+      const auto count = req.FindInt("count");
+      if (!count || *count < 0 || *count > *rows) return Fail("Invalid number of repeating header rows.");
+      actions.push_back({Kind::kRepeatHeaders, size_t(*id), *rows, *cols, *count, {}});
+      page_stale_ = true;
+      return base::Value(true);
+    }
+    const int count = column ? *rows : *cols;
+    const auto* templates = req.FindList("templates");
+    const auto* values = req.FindList("values");
+    if (!templates || templates->size() != size_t(count) || !values || values->size() > size_t(count) ||
+        (column && *cols == 63) || blocks_.size() + size_t(count) > kMaxDocumentBlocks)
+      return Fail("The new row or column exceeds the table or document limits.");
+    appended_cells_.emplace_back(actions.size(), next_id_);
+    actions.push_back({column ? Kind::kAppendColumn : Kind::kAppendRow, size_t(*id), *rows, *cols, 0, {}});
+    base::ListValue ids;
+    for (int i = 0; i < count; ++i) {
+      const auto& item = (*templates)[i];
+      const auto source = item.GetIfInt();
+      if (!item.is_none() && (!source || !blocks_.contains(*source))) return {};
+      const auto& donor = source ? blocks_.at(*source) : anchor;
+      auto& cell = blocks_[next_id_];
+      static_cast<ParagraphFormat&>(cell) = static_cast<const ParagraphFormat&>(donor);
+      cell.table_id = anchor.table_id;
+      cell.inserted_table = anchor.inserted_table;
+      cell.section = anchor.section;
+      cell.cell_fill = donor.cell_fill;
+      cell.row = column ? i : *rows;
+      cell.column = column ? *cols : i;
+      Run run = cell.mark;
+      if (!donor.runs.empty()) {
+        const auto& first = donor.runs.front();
+        run.bold = first.bold;
+        run.complex_bold = first.complex_bold;
+        run.italic = first.italic;
+        run.complex_italic = first.complex_italic;
+        run.rgb = first.rgb;
+        run.family = first.family;
+        run.high_ansi_family = first.high_ansi_family;
+        run.east_asian_family = first.east_asian_family;
+        run.complex_family = first.complex_family;
+        run.half_points = first.half_points;
+        run.complex_half_points = first.complex_half_points;
+      }
+      if (run != cell.mark) {
+        cell.cell_mark_format = std::make_shared<WordCellMarkFormat>(cell.mark, run);
+        cell.mark = run;
+      }
+      if (size_t(i) < values->size()) {
+        if (!(*values)[i].is_string()) return {};
+        run.text = base::UTF8ToUTF16((*values)[i].GetString());
+        if (!PlainText(run.text) || run.text.size() > remaining_growth_) return Fail("Invalid Word cell text.");
+        remaining_growth_ -= run.text.size();
+      }
+      cell.runs.push_back(std::move(run));
+      ids.Append(static_cast<int>(next_id_++));
+    }
+    page_stale_ = true;
+    return base::Value(std::move(ids));
+  }
+
+  std::optional<base::Value> ReadWordMatrix(const base::DictValue& req) {
+    const auto* matrix = req.FindList("matrix");
+    if (!matrix || matrix->empty() || !matrix->front().is_list()) return {};
+    const size_t columns = matrix->front().GetList().size();
+    if (!columns || matrix->size() > 65536 / columns) return Fail("Word table rectangle is too large.");
+    base::ListValue result;
+    size_t units = 0;
+    for (const auto& line : *matrix) {
+      const auto* row = line.GetIfList();
+      if (!row || row->size() != columns) return {};
+      base::ListValue values;
+      for (const auto& entry : *row) {
+        if (entry.is_none()) {
+          values.Append(base::Value());
+          continue;
+        }
+        const auto* ids = entry.GetIfList();
+        if (!ids || ids->empty()) return {};
+        std::u16string text;
+        for (size_t i = 0; i < ids->size(); ++i) {
+          const auto id = (*ids)[i].GetIfInt();
+          if (!id || !blocks_.contains(*id)) return {};
+          const auto& block = blocks_.at(*id);
+          if (block.table_id < 0 && !block.inserted_table) return {};
+          const auto paragraph = block.Text();
+          units += paragraph.size() + (i != 0);
+          if (units > (16u << 20)) return Fail("Read a smaller Word table rectangle.");
+          if (i) text.push_back(u'\n');
+          text += paragraph;
+        }
+        values.Append(text);
+      }
+      result.Append(std::move(values));
+    }
+    return base::Value(std::move(result));
+  }
+
   std::optional<base::Value> EditTableCells(const base::DictValue& req) {
     const auto* cells = req.FindList("cells");
     const auto* texts = req.FindList("texts");
@@ -1202,10 +1425,115 @@ class Session {
     return base::Value(true);
   }
 
+  OfficeDocument* ChartBook(const std::string& part) {
+    if (part.empty()) return nullptr;
+    auto [it, first] = chart_books_.try_emplace(part);
+    if (first) {
+      if (auto original = OfficeDocument::OpenChartWorkbook(model_->snapshot, part)) {
+        it->second = original->SheetScriptSnapshot();
+        it->second->snapshot = original->snapshot;
+      }
+    }
+    return it->second.get();
+  }
+
+  std::optional<base::Value> SlideChart(const base::DictValue& req, std::string_view op, std::optional<int> section) {
+    if (!section || *section < 0 || size_t(*section) >= model_->sections.size()) return Fail("Unknown slide.");
+    if (op == "slideCharts") {
+      base::ListValue list;
+      for (const auto& [id, chart] : page_.charts) {
+        const auto& shape = model_->slide_shapes.at(id);
+        if (shape.section == size_t(*section))
+          list.Append(base::DictValue().Set("id", id).Set("name", shape.name).Set("title", chart->title));
+      }
+      return base::Value(std::move(list));
+    }
+    const auto id = req.FindInt("shape");
+    if (!id || !page_.charts.contains(*id) || model_->slide_shapes.at(*id).section != size_t(*section))
+      return Fail("Unknown chart on this slide.");
+    const auto& chart = *page_.charts.at(*id);
+    auto* book = ChartBook(chart.embedded_workbook);
+    auto reference = [&](const std::string& formula) -> OfficeChart::Reference {
+      if (!book || formula.empty()) return {};
+      auto ref = ooxml::ChartSourceRange(formula, *book, 0);
+      return ref && ref->sheet < book->worksheet_styles.size() ? ref : std::nullopt;
+    };
+    if (op == "slideChartValues") {
+      const auto* points = req.FindList("points");
+      if (!book || !points || points->empty() || points->size() > 65536) return Fail("Specify editable embedded chart points.");
+      std::map<int, OfficeChart::Reference> sources;
+      std::set<std::pair<size_t, CellAddress>> targets;
+      for (const auto& point : *points) {
+        if (!point.is_dict()) return Fail("Invalid chart point.");
+        const auto& entry = point.GetDict();
+        const auto series = entry.FindInt("seriesIndex"), index = entry.FindInt("pointIndex");
+        const auto value = entry.FindDouble("value");
+        if (!series || size_t(*series) >= chart.series.size() || !index || *index < 0 || !value || !std::isfinite(*value))
+          return Fail("Invalid chart series, point index or value.");
+        auto [it, fresh] = sources.try_emplace(*series);
+        if (fresh) it->second = reference(chart.series[*series].embedded_value_formula);
+        const auto& ref = it->second;
+        if (!ref || *index >= ref->cells.CellCount()) return Fail("The point has no editable embedded source cell.");
+        const auto at = ref->cells.AddressAt(*index);
+        if (!targets.emplace(ref->sheet, at).second) return Fail("Two chart points target the same cell.");
+        bool changed = false;
+        if (!book->SetScriptCell(ref->sheet, at, base::NumberToString16(*value), CellInputType::kNumber, changed))
+          return Fail("Cannot edit chart source cell " + at.Name() + ".");
+        if (changed) edited_chart_books_.insert(chart.embedded_workbook);
+      }
+      return base::Value(true);
+    }
+    base::ListValue series;
+    size_t total = 0, text_units = 0;
+    constexpr size_t kMaxLabelUnits = (16u << 20) / sizeof(char16_t);
+    for (const auto& item : chart.series) {
+      const auto values = reference(item.embedded_value_formula);
+      const auto labels = reference(item.embedded_category_formula);
+      const auto title = reference(item.embedded_name_formula);
+      const size_t count = values ? size_t(values->cells.CellCount()) : item.values.size();
+      total += count;
+      if (total > 65536) return Fail("The chart exceeds the series data limit.");
+      auto name = item.name;
+      std::vector<std::optional<double>> numbers(count);
+      std::vector<std::u16string> categories(count);
+      if (!values) numbers = item.values;
+      auto visit = [&](const OfficeChart::Reference& ref, auto consume) {
+        return !ref || book->VisitSheetCells(ref->sheet, ref->cells, [&](const Block& cell) {
+          const size_t index = cell.row - ref->cells.first.row + cell.column - ref->cells.first.column;
+          if (index < count) consume(index, cell);
+          return text_units <= kMaxLabelUnits;
+        });
+      };
+      if (!visit(values, [&](size_t i, const Block& cell) {
+            const auto value = ExcelKeyValue(*book, cell);
+            if (value && std::holds_alternative<double>(*value)) numbers[i] = std::get<double>(*value);
+          }) || !visit(labels, [&](size_t i, const Block& cell) {
+            categories[i] = book->CellDisplay(cell, nullptr, book->CalculatedValue(cell));
+            text_units += categories[i].size();
+          }) || !visit(title, [&](size_t, const Block& cell) {
+            name = book->CellDisplay(cell, nullptr, book->CalculatedValue(cell));
+          })) return Fail("Cannot read the embedded chart data within the result limit.");
+      text_units += name.size();
+      base::ListValue data, names;
+      for (size_t i = 0; i < count; ++i) {
+        data.Append(numbers[i] ? base::Value(*numbers[i]) : base::Value());
+        const auto& label = !labels && i < chart.categories.size() ? chart.categories[i] : categories[i];
+        if (!labels) text_units += label.size();
+        if (text_units > kMaxLabelUnits) return Fail("Chart labels exceed the result limit.");
+        names.Append(label);
+      }
+      series.Append(base::DictValue().Set("index", static_cast<int>(series.size())).Set("name", name)
+          .Set("hasValueSource", values.has_value()).Set("categories", std::move(names)).Set("values", std::move(data)));
+    }
+    return base::Value(std::move(series));
+  }
+
   // Refresh the private package before a subsequent data operation needs the new
   // sheet names/order or rewritten formulas. Consecutive tab changes share a flush.
   bool FlushWorkbookTabs(bool finishing = false, DocumentEdits action = {}) {
     const bool data_edits = recalculated_ || !sheet_writes_.empty() || !result_.added_sheets.empty() || !result_.track_sizes.empty();
+    action.outline_actions = std::move(pending_outlines_);
+    pending_outlines_.clear();
     if (result_.tab_actions.empty() && !data_edits && action.empty()) return true;
     auto changes = model_->Changes();
     if (page_.workbook_tabs) changes.workbook_tabs = page_.workbook_tabs;
@@ -1247,13 +1575,57 @@ class Session {
     return it == table.columns.end() ? std::nullopt : std::optional(it->second);
   }
 
-  std::optional<base::Value> UpdateTableRows(const base::DictValue& req, const SheetTable& table) {
+  std::optional<base::Value> AppendTableRows(const SheetTable& table, const base::ListValue& rows) {
+    const size_t sheet = table.sheet;  // The flush replaces the model that owns table.
+    if (rows.empty() || rows.size() > size_t(1048576 - table.range.last.row) ||
+        rows.size() > 65536u / table.range.Width()) return Fail("Invalid table row count.");
+    const int first = table.range.last.row + 1 - table.totals;
+    CellRange extension{{table.range.last.row + 1, table.range.first.column},
+                        {table.range.last.row + static_cast<int>(rows.size()), table.range.last.column}};
+    if (!model_->VisitSheetCells(sheet, extension, [](const Block& b) { return !HasExcelRowData(b); }))
+      return Fail("The table would overwrite data below it.");
+    std::vector<std::pair<CellAddress, const base::Value*>> writes;
+    int row = first;
+    for (const auto& record : rows) {
+      if (!record.is_dict()) return Fail("Supply records keyed by table column names.");
+      std::set<int> seen;
+      for (const auto [key, value] : record.GetDict()) {
+        const auto col = TableColumn(table, key);
+        if (!col || !seen.insert(*col).second || table.calculated_columns.contains(*col))
+          return Fail("Unknown, duplicate or calculated table column.");
+        writes.emplace_back(CellAddress{row, *col}, &value);
+      }
+      ++row;
+    }
+    const auto& filters = model_->worksheet_styles[sheet].filters;
+    const bool filtered = std::ranges::any_of(filters, [&](const auto& item) {
+      return item.part == table.part && !item.criteria.empty();
+    });
+    SheetValueFilter reapply{sheet, table.range.first};
+    reapply.table_part = table.part;
+    reapply.reapply = true;
+    DocumentEdits action;
+    action.extend_table.emplace(sheet, table.range.first);
+    action.append_table_rows = static_cast<int>(rows.size());
+    if (!FlushWorkbookTabs(false, std::move(action))) return {};
+    for (const auto& [at, value] : writes)
+      if (!WriteSheetValue(sheet, at, *value, false)) return {};
+    if (filtered) {
+      DocumentEdits refresh;
+      refresh.filter = std::move(reapply);
+      if (!FlushWorkbookTabs(false, std::move(refresh))) return {};
+    }
+    return base::Value(true);
+  }
+
+  std::optional<base::Value> UpdateTableRows(const base::DictValue& req, const SheetTable& table, bool upsert) {
     const auto* key_name = req.FindString("column");
     const auto key = key_name ? TableColumn(table, *key_name) : std::nullopt;
     const auto* records = req.FindList("records");
     if (!key || !records || records->empty() || records->size() > 65536) return Fail("Invalid key column or record count.");
     using Fields = std::map<int, const base::Value*>;
     std::map<SheetOperand, Fields> updates;
+    std::vector<SheetOperand> input_order;
     size_t count = 0;
     for (const auto& record : *records) {
       if (!record.is_dict()) return Fail("Expected a table record.");
@@ -1270,8 +1642,9 @@ class Session {
         } else if (table.calculated_columns.contains(*col)) return Fail("Cannot overwrite a calculated table column.");
       }
       fields.erase(*key);
-      if (!id || fields.empty() || !updates.emplace(*id, std::move(fields)).second)
-        return Fail("Each record needs a unique nonempty key and at least one update.");
+      if (!id || (!upsert && fields.empty()) || !updates.emplace(*id, std::move(fields)).second)
+        return Fail("Supply unique nonempty keys and valid update fields.");
+      input_order.push_back(std::move(*id));
     }
     const CellRange keys{{table.range.first.row + table.headers, *key}, {table.range.last.row - table.totals, *key}};
     std::map<SheetOperand, int> rows;
@@ -1283,10 +1656,15 @@ class Session {
         })) return Fail("The table key column contains empty, invalid or duplicate keys.");
     if (keys.first.row <= keys.last.row && rows.size() != size_t(keys.last.row - keys.first.row + 1))
       return Fail("The table key column contains empty cells.");
-    for (const auto& [id, fields] : updates)
-      if (!rows.contains(id)) return Fail("A requested key is missing from the table.");
+    base::ListValue additions;
+    for (size_t i = 0; i < input_order.size(); ++i) {
+      if (rows.contains(input_order[i])) continue;
+      if (!upsert) return Fail("A requested key is missing from the table.");
+      additions.Append((*records)[i].Clone());
+    }
     int modified = 0;
     for (const auto& [id, fields] : updates) {
+      if (!rows.contains(id)) continue;
       bool row_changed = false;
       for (const auto& [col, value] : fields) {
         bool changed = false;
@@ -1294,6 +1672,12 @@ class Session {
         row_changed |= changed;
       }
       if (row_changed) ++modified;
+    }
+    if (upsert) {
+      const int inserted = static_cast<int>(additions.size());
+      if (inserted && !AppendTableRows(table, additions)) return {};
+      return base::Value(base::DictValue().Set("inserted", inserted).Set("modified", modified)
+          .Set("unchanged", static_cast<int>(updates.size()) - inserted - modified));
     }
     return base::Value(base::DictValue().Set("matched", static_cast<int>(updates.size())).Set("modified", modified));
   }
@@ -1307,48 +1691,10 @@ class Session {
     const SheetTable& table = it->second;
     if (op == "tableFilters" || op == "tableSortState")
       return ReadTableRules(*model_, table, op == "tableSortState", result_.error);
-    DocumentEdits action;
-    if (op == "tableUpdateByKey") return UpdateTableRows(req, table);
+    if (op == "tableUpdateByKey" || op == "tableUpsertByKey") return UpdateTableRows(req, table, op == "tableUpsertByKey");
     if (op == "tableAppend") {
       const auto* rows = req.FindList("records");
-      if (!rows || rows->empty() || rows->size() > size_t(1048576 - table.range.last.row) ||
-          rows->size() > 65536u / table.range.Width()) return Fail("Invalid table row count.");
-      const int first = table.range.last.row + 1 - table.totals;
-      CellRange extension{{table.range.last.row + 1, table.range.first.column},
-                          {table.range.last.row + static_cast<int>(rows->size()), table.range.last.column}};
-      if (!model_->VisitSheetCells(*sheet, extension, [](const Block& b) { return !HasExcelRowData(b); }))
-        return Fail("The table would overwrite data below it.");
-      std::vector<std::pair<CellAddress, const base::Value*>> writes;
-      int row = first;
-      for (const auto& record : *rows) {
-        if (!record.is_dict()) return Fail("Supply records keyed by table column names.");
-        std::set<int> seen;
-        for (const auto [key, value] : record.GetDict()) {
-          const auto col = TableColumn(table, key);
-          if (!col || !seen.insert(*col).second || table.calculated_columns.contains(*col))
-            return Fail("Unknown, duplicate or calculated table column.");
-          writes.emplace_back(CellAddress{row, *col}, &value);
-        }
-        ++row;
-      }
-      const auto& filters = model_->worksheet_styles[*sheet].filters;
-      const bool filtered = std::ranges::any_of(filters, [&](const auto& item) {
-        return item.part == table.part && !item.criteria.empty();
-      });
-      SheetValueFilter reapply{size_t(*sheet), table.range.first};
-      reapply.table_part = table.part;
-      reapply.reapply = true;
-      action.extend_table.emplace(*sheet, table.range.first);
-      action.append_table_rows = static_cast<int>(rows->size());
-      if (!FlushWorkbookTabs(false, std::move(action))) return {};
-      for (const auto& [at, value] : writes)
-        if (!WriteSheetValue(*sheet, at, *value, false)) return {};
-      if (filtered) {
-        DocumentEdits refresh;
-        refresh.filter = std::move(reapply);
-        if (!FlushWorkbookTabs(false, std::move(refresh))) return {};
-      }
-      return base::Value(true);
+      return rows ? AppendTableRows(table, *rows) : std::nullopt;
     }
     SheetValueFilter filter{size_t(*sheet), table.range.first};
     filter.table_part = table.part;
@@ -1367,13 +1713,26 @@ class Session {
       }
     } else if (op == "tableReapplySort") {
       filter.reapply_sort = true;
+    } else if (op == "tableReapplyFilters") {
+      const auto& filters = model_->worksheet_styles[*sheet].filters;
+      const auto saved = std::ranges::find(filters, table.part, &WorksheetStyles::Filter::part);
+      if (saved == filters.end() || saved->criteria.empty()) return base::Value(true);
+      filter.header.column = saved->criteria.begin()->first;
+      filter.reapply = true;
     } else {
       if (!table.headers) return Fail("This table has no filter header.");
       const auto* field = req.FindString("column");
       const auto col = field ? TableColumn(table, *field) : std::nullopt;
       if (!col) return Fail("Unknown table filter column.");
       filter.header.column = *col;
-      if (op == "tableFilter") {
+      if (op == "tableColorFilter") {
+        const auto* by = req.FindString("by");
+        const auto* color = req.Find("color");
+        const auto rgb = color ? ParseRgbColor(*color) : std::nullopt;
+        if (!by || (*by != "fill" && *by != "font") || !rgb)
+          return Fail("Choose fill or font and supply a #RRGGBB color.");
+        filter.color = SheetValueFilter::Color{*by == "fill", rgb};
+      } else if (op == "tableFilter") {
         const auto* values = req.FindList("values");
         if (!values || values->empty()) return Fail("Supply filter values or call clearFilter.");
         filter.exact_values.emplace();
@@ -1383,8 +1742,52 @@ class Session {
         }
       }
     }
+    if (filter.sort_columns.empty() && !filter.reapply_sort) {
+      // Applying pending edits reparses the package. At that point a previously
+      // excluded row may already match, and its hidden bit alone is ambiguous.
+      const auto& styles = model_->worksheet_styles[*sheet];
+      const auto& known = styles.filtered_rows;
+      const auto& uncertain = styles.uncertain_filter_rows;
+      const int first = table.range.first.row, last = table.range.last.row;
+      auto& previous = filter.previously_filtered_rows.emplace();
+      std::set_union(known.upper_bound(first), known.upper_bound(last),
+                     uncertain.upper_bound(first), uncertain.upper_bound(last), std::back_inserter(previous));
+    }
+    DocumentEdits action;
     action.filter = std::move(filter);
     if (!FlushWorkbookTabs(false, std::move(action))) return {};
+    return base::Value(true);
+  }
+
+  std::optional<base::Value> WorksheetView(const base::DictValue& req, bool write) {
+    const auto sheet = req.FindInt("sheet");
+    if (!sheet || *sheet < 0 || !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet)) ||
+        model_->worksheet_styles[*sheet].chart_sheet) return Fail("Expected a visible worksheet.");
+    const auto& styles = model_->worksheet_styles[*sheet];
+    constexpr std::array<std::string_view, 3> modes{"normal", "pageLayout", "pageBreakPreview"};
+    size_t mode = static_cast<size_t>(styles.view);
+    if (!write) return base::Value(base::DictValue().Set("mode", modes.at(mode)).Set("showGridLines", styles.DrawGridlines()));
+    if (!model_->can_save_workbook_view || model_->opening_viewport) return Fail("Worksheet view changes are unavailable.");
+    const auto* patch = req.FindDict("view");
+    if (!patch || patch->empty()) return Fail("Supply worksheet view options.");
+    std::optional<bool> grid;
+    for (const auto [key, value] : *patch) {
+      if (key == "mode" && value.is_string()) {
+        const auto found = std::ranges::find(modes, value.GetString());
+        if (found == modes.end()) return Fail("Unknown worksheet view mode.");
+        mode = found - modes.begin();
+      } else if (key == "showGridLines" && value.is_bool()) {
+        grid = value.GetBool();
+      } else return Fail("Invalid worksheet view option.");
+    }
+    const bool page_layout = mode == static_cast<size_t>(WorksheetStyles::View::kPageLayout);
+    if (page_layout && grid && *grid != styles.print_page.gridlines)
+      return Fail("Page layout uses the print gridline setting.");
+    using Action = DocumentEdits::SheetAction;
+    if (mode != static_cast<size_t>(styles.view))
+      result_.tab_actions.emplace_back(Action{Action::Kind::kView, size_t(*sheet), mode});
+    if (!page_layout && grid && *grid != styles.show_gridlines)
+      result_.tab_actions.emplace_back(Action{Action::Kind::kGrid, size_t(*sheet)});
     return base::Value(true);
   }
 
@@ -1442,6 +1845,56 @@ class Session {
     return base::Value(true);
   }
 
+  std::optional<base::Value> WorksheetOutline(const base::DictValue& req, bool edit) {
+    const auto sheet = req.FindInt("sheet");
+    if (!sheet || *sheet < 0 || !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet))) return {};
+    auto& styles = model_->worksheet_styles[*sheet];
+    if (!edit) {
+      base::ListValue list;
+      auto append = [&](const char* axis, const WorksheetStyles::Outline& groups) {
+        for (const auto& [summary, group] : groups)
+          list.Append(base::DictValue().Set("axis", axis).Set("summary", summary)
+              .Set("first", group.first).Set("last", group.last).Set("collapsed", group.collapsed));
+      };
+      append("row", styles.row_outline);
+      append("column", styles.column_outline);
+      return base::Value(std::move(list));
+    }
+    const auto* axis = req.FindString("axis");
+    const auto summary = req.FindInt("summary");
+    const auto collapsed = req.FindBool("collapsed");
+    if (!axis || (*axis != "row" && *axis != "column") || !summary || !collapsed) return {};
+    const bool rows = *axis == "row";
+    auto& groups = rows ? styles.row_outline : styles.column_outline;
+    const auto selected = groups.find(*summary);
+    if (selected == groups.end()) return Fail("This outline group no longer exists.");
+    if (selected->second.collapsed == *collapsed) return base::Value(true);
+    if (model_->opening_viewport || model_->sheet_locked[*sheet] || styles.protected_contents)
+      return Fail("This outline group is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+
+    // Apply the inner toggle with its ancestors expanded so inherited hidden
+    // rows or columns are not saved as manually hidden detail.
+    std::vector<int> ancestors;
+    for (const auto& [marker, group] : groups)
+      if (group.collapsed && group.first <= selected->second.first && group.last >= selected->second.last &&
+          marker != *summary) ancestors.push_back(marker);
+    std::ranges::sort(ancestors, [&](int a, int b) {
+      const auto& first = groups.at(a);
+      const auto& second = groups.at(b);
+      return first.last - first.first > second.last - second.first;
+    });
+    using Action = DocumentEdits::SheetAction;
+    auto toggle = [&](int marker) {
+      const auto kind = rows ? Action::Kind::kRowOutline : Action::Kind::kColumnOutline;
+      pending_outlines_.push_back(Action{kind, size_t(*sheet), size_t(marker), {}, {}});
+    };
+    for (int marker : ancestors) toggle(marker);
+    toggle(*summary);
+    for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it) toggle(*it);
+    selected->second.collapsed = *collapsed;
+    return base::Value(true);
+  }
+
   std::optional<base::Value> ResizeTracks(const base::DictValue& req) {
     const auto* address = req.FindString("address");
     const auto range = address ? CellRange::Parse(*address) : std::nullopt;
@@ -1461,6 +1914,149 @@ class Session {
     return base::Value(true);
   }
 
+  static size_t BookmarkOffset(const Block& block, size_t first_run) {
+    size_t offset = 0;
+    for (const auto& run : block.runs) {
+      if (run.origin >= first_run) break;
+      offset += run.text.size();
+    }
+    return offset;
+  }
+
+  std::optional<base::Value> BookmarkRanges(const base::DictValue& req) {
+    const auto* name = req.FindString("name");
+    if (!name || !model_->bookmarks.contains(*name)) return Fail("Unknown Word bookmark.");
+    const auto& start = model_->bookmarks.at(*name);
+    const auto& end = model_->bookmark_ends.at(*name);
+    const auto first = std::ranges::find(word_order_, start.block);
+    const auto last = std::ranges::find(word_order_, end.block);
+    base::ListValue ranges;
+    if (first == word_order_.end()) return base::Value(std::move(ranges));
+    if (last < first) return Fail("The bookmark boundaries are out of order.");
+    const auto& origin = blocks_.at(*first);
+    const auto columns = model_->bookmark_columns.find(*name);
+    auto append = [&](size_t id, bool starts, bool ends) {
+      const auto& block = blocks_.at(id);
+      if (block.floating_text != origin.floating_text || (origin.floating_text && block.shape != origin.shape) ||
+          block.endnote_paragraph != origin.endnote_paragraph) return;
+      if (columns != model_->bookmark_columns.end()) {
+        const auto [low, high] = columns->second;
+        if (low < 0 || block.table_id != origin.table_id || block.column < 0 || block.column > high ||
+            block.column + block.grid_span <= low) return;
+      }
+      const auto begin = starts ? BookmarkOffset(block, start.first_run) : 0;
+      const auto stop = BookmarkOffset(block, ends ? end.first_run : SIZE_MAX);
+      if (begin < stop) ranges.Append(Target(id, gfx::Range(begin, stop)));
+    };
+    for (auto it = first; it != word_order_.end(); ++it) {
+      append(*it, it == first, it == last);
+      if (it == last) break;
+      if (auto added = inserted_.find(*it); added != inserted_.end())
+        for (size_t id : added->second) append(id, false, false);
+    }
+    return base::Value(std::move(ranges));
+  }
+
+  bool CanFillField(const WordCheckbox& field) const {
+    return !model_->opening_viewport && !model_->original_preview.has_value() && !field.current.unwrapped &&
+           field.CanFill(model_->filling_forms);
+  }
+
+  base::Value ReadFormFields() const {
+    base::ListValue fields;
+    for (size_t id = 0; id < model_->checkboxes.size(); ++id) {
+      const auto& field = model_->checkboxes[id];
+      if (field.current.unwrapped) continue;
+      const auto& choices = field.choices;
+      std::string type = "checkbox";
+      base::Value value(field.current.value());
+      base::ListValue options;
+      if (choices && (choices->dropdown || choices->text_input)) {
+        type = choices->dropdown ? (choices->text_input ? "comboBox" : "dropdown") : choices->date_picker ? "date" : "text";
+        value = base::Value(field.current.text);
+        if (choices->dropdown) {
+          for (size_t i = 0; i < choices->ItemCount(); ++i) options.Append(choices->labels.at(i));
+          if (field.current.selection < choices->ItemCount()) value = base::Value(choices->labels.at(field.current.selection));
+        }
+      }
+      fields.Append(base::DictValue().Set("id", static_cast<int>(id)).Set("name", field.name).Set("type", type)
+          .Set("value", std::move(value)).Set("choices", std::move(options)).Set("canFill", CanFillField(field)));
+    }
+    return base::Value(std::move(fields));
+  }
+
+  std::optional<base::Value> SetFormField(const base::DictValue& req) {
+    const auto id = req.FindInt("id");
+    if (!id || *id < 0 || size_t(*id) >= model_->checkboxes.size()) return Fail("Unknown form field.");
+    const auto& field = model_->checkboxes[*id];
+    if (!CanFillField(field)) return Fail("This form field is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    auto next = field.current;
+    const auto& choices = field.choices;
+    if (!choices || (!choices->dropdown && !choices->text_input)) {
+      const auto checked = req.FindBool("value");
+      if (!checked) return Fail("Expected a boolean checkbox value.");
+      if (next.value() == *checked) return base::Value(true);
+      next.checked = *checked;
+    } else {
+      const auto* raw = req.FindString("value");
+      if (!raw || !base::IsStringUTF8(*raw) || raw->size() > 262144) return Fail("Invalid form text.");
+      const auto text = base::UTF8ToUTF16(*raw);
+      if (std::ranges::any_of(text, [&](char16_t ch) {
+            return (ch < 32 && ch != u'\t' && !(choices->multiline && ch == u'\n')) || ch == 0xfffe || ch == 0xffff;
+          })) return Fail("Invalid character in form field.");
+      bool selected = false;
+      if (choices->dropdown) {
+        for (size_t i = 0; i < choices->ItemCount(); ++i) {
+          if (choices->labels.at(i) != text) continue;
+          if (selected) return Fail("The option label is ambiguous.");
+          selected = true;
+          next.selection = i;
+          if (choices->content_list) next.text = text;
+        }
+      }
+      if (!selected) {
+        if (!choices->text_input) return Fail("Select an existing list option.");
+        if (choices->content_list) next.selection = choices->ItemCount();
+        auto formatted = choices->FormatInput(text, choices->date_picker ? &next.iso_date : nullptr);
+        if (!formatted) return Fail("Invalid form field value.");
+        next.text = std::move(*formatted);
+      }
+    }
+    if (next != field.current && !model_->SetCheckbox(*id, std::move(next))) return Fail("The form field rejected this value.");
+    return base::Value(true);
+  }
+
+  static constexpr auto kRevisionKinds = std::to_array<const char*>({"insert", "delete", "runFormat", "paragraphFormat",
+        "insertRow", "deleteRow", "insertCell", "deleteCell", "cellMerge", "sectionFormat"});
+  static_assert(kRevisionKinds.size() == WordRevision::kSectionFormat + 1);
+
+  std::optional<base::Value> ReviewRevision(const base::DictValue& req) {
+    const auto* id = req.FindString("id");
+    const auto* type = req.FindString("type");
+    const auto accept = req.FindBool("accept");
+    if (!id || !type || !accept || model_->opening_viewport || model_->original_preview.has_value())
+      return Fail("Revision review is unavailable.");
+    auto& revisions = model_->word_revisions;
+    const auto revision = std::ranges::find_if(revisions, [&](const WordRevision& item) {
+      return item.id == *id && *type == kRevisionKinds.at(item.kind);
+    });
+    if (revision == revisions.end()) return Fail("The revision is no longer available.");
+    result_.revision_decisions.push_back({revision->kind, revision->id, *accept});
+    revisions.erase(revision);
+    page_stale_ = true;
+    return base::Value(true);
+  }
+
+  base::Value ReadRevisions() const {
+    base::ListValue items;
+    for (const auto& change : model_->word_revisions) {
+      items.Append(base::DictValue().Set("id", change.id).Set("type", kRevisionKinds.at(change.kind)).Set("author", change.author)
+          .Set("excerpt", change.excerpt).Set("paragraphId", blocks_.contains(change.block) ?
+              base::Value(static_cast<int>(change.block)) : base::Value()));
+    }
+    return base::Value(std::move(items));
+  }
+
   base::Value ReadComments(const base::DictValue& req) const {
     base::ListValue list;
     for (const auto& [id, thread] : model_->word_comments) {
@@ -1476,12 +2072,8 @@ class Session {
       if (auto it = model_->comment_ranges.find(id); it != model_->comment_ranges.end()) {
         const auto& range = it->second;
         auto endpoint = [&](const Bookmark& mark) {
-          int offset = 0;
-          for (const auto& run : blocks_.at(mark.block).runs) {
-            if (run.origin >= mark.first_run) break;
-            offset += static_cast<int>(run.text.size());
-          }
-          return base::DictValue().Set("paragraphId", static_cast<int>(mark.block)).Set("offset", offset);
+          const auto offset = BookmarkOffset(blocks_.at(mark.block), mark.first_run);
+          return base::DictValue().Set("paragraphId", static_cast<int>(mark.block)).Set("offset", static_cast<int>(offset));
         };
         const auto& start = range.start ? range.start : range.end;
         const auto& end = range.end ? range.end : range.start;
@@ -1495,35 +2087,95 @@ class Session {
     return base::Value(std::move(list));
   }
 
-  std::optional<base::Value> ReadSlideShapes(std::optional<int> section) const {
+  std::optional<base::Value> ReadSlideShapes(std::optional<int> section, bool title_only) const {
     if (!section || *section < 0 || size_t(*section) >= model_->sections.size()) return {};
+    std::optional<int> title;
+    if (title_only) {
+      auto found = std::ranges::find_if(model_->slide_shapes, [&](const auto& item) {
+        return item.second.section == size_t(*section) && item.second.title;
+      });
+      if (found == model_->slide_shapes.end()) return base::Value();
+      title = found->first;
+    }
     std::map<int, std::u16string> texts;
     for (const auto& [id, block] : blocks_) {
-      if (block.section != size_t(*section)) continue;
+      if (block.section != size_t(*section) || (title && block.shape != *title)) continue;
       auto [item, first] = texts.try_emplace(block.shape);
       if (!first) item->second.push_back(u'\n');
       item->second += block.Text();
     }
     base::ListValue shapes;
     for (const auto& [id, item] : model_->slide_shapes) {
-      if (item.section != size_t(*section)) continue;
+      if (item.section != size_t(*section) || (title_only && !item.title)) continue;
       auto bounds = item.bounds;
       bounds.Offset(gfx::Vector2dF(model_->SlideOffset(id, live_offsets_)));
-      shapes.Append(base::DictValue().Set("id", id).Set("type", item.type).Set("name", item.name)
+      auto descriptor = base::DictValue().Set("id", id).Set("type", item.type).Set("name", item.name)
           .Set("text", texts.contains(id) ? texts.at(id) : std::u16string())
-          .Set("canFill", model_->shape_fills.contains(id)).Set("canAlign", live_offsets_.contains(id))
+          .Set("canSetText", single_text_paragraphs_.contains(id)).Set("canResize", model_->CanResizePicture(id))
+          .Set("canFill", model_->shape_fills.contains(id)).Set("canAlign", live_offsets_.contains(id)).Set("canMove", live_offsets_.contains(id))
           .Set("bounds", base::DictValue().Set("x", bounds.x()).Set("y", bounds.y())
-              .Set("width", bounds.width()).Set("height", bounds.height())));
+              .Set("width", bounds.width()).Set("height", bounds.height()));
+      if (title_only) return base::Value(std::move(descriptor));
+      shapes.Append(std::move(descriptor));
     }
-    return base::Value(std::move(shapes));
+    return title_only ? base::Value() : base::Value(std::move(shapes));
   }
 
-  std::optional<base::Value> EditSlideShape(const base::DictValue& req, bool fill) {
+  std::optional<base::Value> SetShapeText(const base::DictValue& req) {
+    const auto shape = req.FindInt("shape");
+    const auto* value = req.FindString("text");
+    if (!shape || !value || !single_text_paragraphs_.contains(*shape))
+      return Fail("This shape needs one editable text paragraph.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    const size_t id = single_text_paragraphs_.at(*shape);
+    auto& block = blocks_.at(id);
+    if (req.FindInt("section") != static_cast<int>(block.section)) return Fail("Unknown shape on this slide.");
+    auto replacement = base::UTF8ToUTF16(*value);
+    base::ReplaceSubstringsAfterOffset(&replacement, 0, u"\r\n", u"\n");
+    std::ranges::replace(replacement, u'\r', u'\n');
+    if (!PlainText(replacement, /*allow_line_breaks=*/true)) return Fail("Slide text contains an invalid control character.");
+    const auto old = block.Text();
+    if (old == replacement) return base::Value(true);
+    if (replacement.size() > old.size()) {
+      const size_t growth = replacement.size() - old.size();
+      if (growth > remaining_growth_) return Fail("Slide text exceeds the script text limit.");
+      remaining_growth_ -= growth;
+    }
+    const gfx::Range whole(0, old.size());
+    OfficeDocument::RewriteRanges(block, base::span_from_ref(whole), replacement, nullptr);
+    TextChanged(id, base::span_from_ref(whole), replacement.size());
+    return base::Value(true);
+  }
+
+  std::optional<base::Value> ResizePicture(const base::DictValue& req, int id) {
+    if (!model_->CanResizePicture(id)) return Fail("This picture cannot be resized.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    const auto width = req.FindDouble("width"), height = req.FindDouble("height");
+    if (width.has_value() == height.has_value()) return Fail("Specify one picture dimension.");
+    const double dimension = width ? *width : *height;
+    if (!(dimension >= 1 && dimension <= 100000)) return Fail("Picture dimension must be between 1 and 100000 DIP.");
+    const auto& edit = model_->picture_edits.at(id);
+    const auto initial = initial_picture_sizes_.try_emplace(id, model_->picture_sizes.at(id)).first->second;
+    const auto ratio = edit.lock_aspect ? edit.original : initial;
+    const int fixed = base::ClampRound(dimension);
+    const gfx::Size size(width ? fixed : std::max(1, base::ClampRound(double(fixed) * ratio.width() / ratio.height())),
+                         height ? fixed : std::max(1, base::ClampRound(double(fixed) * ratio.height() / ratio.width())));
+    if (!edit.Allows(size)) return Fail("The proportional picture size exceeds the supported dimensions.");
+    if (size == model_->picture_sizes.at(id)) return base::Value(true);
+    if (size == initial) result_.picture_sizes.erase(id);
+    else result_.picture_sizes[id] = size;
+    model_->picture_sizes.at(id) = size;
+    auto bounds = model_->PictureTransform(id, 0).MapRect(gfx::RectF(gfx::SizeF(edit.original)));
+    bounds.Offset(-gfx::Vector2dF(model_->SlideOffset(id, model_->shape_offsets)));
+    model_->slide_shapes.at(id).bounds = bounds;
+    return base::Value(true);
+  }
+
+  std::optional<base::Value> EditSlideShape(const base::DictValue& req, std::string_view op) {
     const auto section = req.FindInt("section");
     auto id = req.FindInt("shape");
     if (!id || !section || !model_->slide_shapes.contains(*id) ||
         model_->slide_shapes.at(*id).section != size_t(*section)) return Fail("Unknown shape on this slide.");
-    if (fill) {
+    if (op == "shapeSize") return ResizePicture(req, *id);
+    if (op == "shapeFill") {
       const auto* color = req.Find("color");
       const auto rgb = color ? ParseRgbColor(*color) : std::nullopt;
       if (!model_->shape_fills.contains(*id) || !rgb) return Fail("Specify a fillable shape and #RRGGBB.");
@@ -1531,25 +2183,34 @@ class Session {
       else result_.shape_fills[*id] = *rgb;
       return base::Value(true);
     }
-    const auto* axes = req.FindDict("axes");
-    if (!live_offsets_.contains(*id) || !axes || axes->empty()) return Fail("Specify a movable shape and alignment.");
-    auto bounds = model_->slide_shapes.at(*id).bounds;
-    bounds.Offset(gfx::Vector2dF(model_->SlideOffset(*id, live_offsets_)));
+    if (!live_offsets_.contains(*id)) return Fail("This shape cannot be moved.");
     auto offset = live_offsets_.at(*id);
-    for (const auto [axis, value] : *axes) {
-      const auto* pos = value.GetIfString();
-      if (!pos) return {};
-      if (axis == "horizontal") {
-        if (*pos == "left") offset.set_x(offset.x() + base::ClampRound(-bounds.x()));
-        else if (*pos == "center") offset.set_x(offset.x() + base::ClampRound(model_->paper_width * .5f - bounds.CenterPoint().x()));
-        else if (*pos == "right") offset.set_x(offset.x() + base::ClampRound(model_->paper_width - bounds.right()));
-        else return Fail("Invalid horizontal alignment.");
-      } else if (axis == "vertical") {
-        if (*pos == "top") offset.set_y(offset.y() + base::ClampRound(-bounds.y()));
-        else if (*pos == "middle") offset.set_y(offset.y() + base::ClampRound(model_->paper_height * .5f - bounds.CenterPoint().y()));
-        else if (*pos == "bottom") offset.set_y(offset.y() + base::ClampRound(model_->paper_height - bounds.bottom()));
-        else return Fail("Invalid vertical alignment.");
-      } else return Fail("Unknown alignment axis.");
+    if (op == "shapeMove") {
+      const auto x = req.FindInt("x"), y = req.FindInt("y");
+      if (!x || !y || !base::IsValueInRangeForNumericType<int>(int64_t(offset.x()) + *x) ||
+          !base::IsValueInRangeForNumericType<int>(int64_t(offset.y()) + *y))
+        return Fail("The movement exceeds the slide coordinate range.");
+      offset += gfx::Vector2d(*x, *y);
+    } else {
+      const auto* axes = req.FindDict("axes");
+      if (!axes || axes->empty()) return Fail("Specify a movable shape and alignment.");
+      auto bounds = model_->slide_shapes.at(*id).bounds;
+      bounds.Offset(gfx::Vector2dF(model_->SlideOffset(*id, live_offsets_)));
+      for (const auto [axis, value] : *axes) {
+        const auto* pos = value.GetIfString();
+        if (!pos) return {};
+        if (axis == "horizontal") {
+          if (*pos == "left") offset.set_x(offset.x() + base::ClampRound(-bounds.x()));
+          else if (*pos == "center") offset.set_x(offset.x() + base::ClampRound(model_->paper_width * .5f - bounds.CenterPoint().x()));
+          else if (*pos == "right") offset.set_x(offset.x() + base::ClampRound(model_->paper_width - bounds.right()));
+          else return Fail("Invalid horizontal alignment.");
+        } else if (axis == "vertical") {
+          if (*pos == "top") offset.set_y(offset.y() + base::ClampRound(-bounds.y()));
+          else if (*pos == "middle") offset.set_y(offset.y() + base::ClampRound(model_->paper_height * .5f - bounds.CenterPoint().y()));
+          else if (*pos == "bottom") offset.set_y(offset.y() + base::ClampRound(model_->paper_height - bounds.bottom()));
+          else return Fail("Invalid vertical alignment.");
+        } else return Fail("Unknown alignment axis.");
+      }
     }
     live_offsets_[*id] = offset;
     if (model_->shape_offsets.at(*id) == offset) result_.shape_offsets.erase(*id);
@@ -1557,9 +2218,83 @@ class Session {
     return base::Value(true);
   }
 
+  std::optional<base::DictValue> NamedRangeTarget(size_t sheet,
+      const std::optional<SheetCommand::RangeArgument>& ref) const {
+    if (!ref || ref->current_table_row || ref->implicit_row || ref->spill_anchor) return {};
+    const size_t target = ref->sheet == SIZE_MAX ? sheet : ref->sheet;
+    if (!std::ranges::binary_search(model_->visible_sheets, target)) return {};
+    const int stable = sheet_order_.empty() ? static_cast<int>(target) : sheet_order_.at(target);
+    return base::DictValue().Set("sheet", stable).Set("worksheetName", model_->sections.at(target))
+        .Set("address", ref->cells.first.Name() + ":" + ref->cells.last.Name());
+  }
+
+  base::Value ListNamedRanges(size_t sheet) const {
+    base::ListValue list;
+    for (size_t scope : {sheet, SIZE_MAX}) {
+      auto it = model_->defined_name_spellings.lower_bound({scope, {}});
+      for (; it != model_->defined_name_spellings.end() && it->first.first == scope; ++it) {
+        auto target = NamedRangeTarget(sheet, model_->defined_ranges.at(it->first));
+        if (!target) continue;
+        target->Remove("sheet");
+        target->Set("name", it->second);
+        target->Set("scope", scope == SIZE_MAX ? "workbook" : "worksheet");
+        list.Append(std::move(*target));
+      }
+    }
+    return base::Value(std::move(list));
+  }
+
+  std::optional<base::Value> SetPivotFilter(size_t sheet, const WorksheetStyles::PivotTable& pivot,
+                                           const base::DictValue& req) {
+    const auto* name = req.FindString("field");
+    const auto* items = req.FindList("items");
+    if (!name || !items || items->empty()) return Fail("Specify a filter field and at least one item.");
+    if (model_->opening_viewport || model_->worksheet_styles[sheet].protected_contents || model_->sheet_locked[sheet])
+      return Fail("The worksheet is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    const auto label = base::UTF8ToUTF16(*name);
+    std::optional<int> index;
+    for (const auto& field : pivot.fields) {
+      if (field.role != "filter" || field.name != label) continue;
+      if (index) return Fail("The pivot filter field name is ambiguous.");
+      index = field.index;
+    }
+    if (!index) return Fail("Unknown pivot filter field.");
+    const auto page = std::ranges::find(pivot.page_fields, *index, &WorksheetStyles::PivotTable::PageField::field);
+    if (page == pivot.page_fields.end()) return Fail("This report filter cannot be edited.");
+    std::set<std::u16string> requested;
+    for (const auto& value : *items)
+      if (!value.is_string() || !requested.insert(base::UTF8ToUTF16(value.GetString())).second)
+        return Fail("Specify unique filter item labels.");
+    std::set<int> indices;
+    std::set<std::u16string> matched;
+    bool changed = false;
+    for (const auto& member : page->items) {
+      const bool select = requested.contains(member.label);
+      if (select) {
+        if (!matched.insert(member.label).second) return Fail("A requested pivot item label is ambiguous.");
+        indices.insert(member.index);
+      }
+      changed |= select != member.selected;
+    }
+    if (matched.size() != requested.size()) return Fail("Unknown pivot filter item.");
+    if (!changed) return base::Value(true);
+    DocumentEdits action;
+    SheetValueFilter filter{sheet, page->button.range.first};
+    filter.pivot_selection.emplace(pivot.part, *index, std::move(indices));
+    filter.pivot_all = l10n_util::GetStringUTF16(IDS_CROFFICE_PIVOT_ALL);
+    filter.pivot_multiple = l10n_util::GetStringUTF16(IDS_CROFFICE_PIVOT_MULTIPLE);
+    action.filter = std::move(filter);
+    action.refresh_pivots = true;
+    action.pivot_sheet = sheet;
+    action.pivot_part = pivot.part;
+    if (!FlushWorkbookTabs(false, std::move(action))) return {};
+    return base::Value(true);
+  }
+
   std::optional<base::Value> Dispatch(base::DictValue& req) {
     const auto* op = req.FindString("op");
     if (!op) return Fail("Missing operation name.");
+    if (!pending_outlines_.empty() && *op != "setOutline" && *op != "outlineGroups" && !FlushWorkbookTabs()) return {};
     if (model_->format == "xlsx" && *op != "tabEdit") {
       if (!result_.tab_actions.empty() && !FlushWorkbookTabs()) return {};
       if (!sheet_order_.empty() && *op != "sheetAdd") {
@@ -1583,7 +2318,8 @@ class Session {
     }
     if (*op == "tabEdit") return EditTab(req);
     if (model_->format == "xlsx") {
-      if (*op == "pivots" || *op == "refreshPivot") {
+      if (*op == "sheetView" || *op == "setSheetView") return WorksheetView(req, *op == "setSheetView");
+      if (*op == "pivots" || *op == "pivotFields" || *op == "setPivotFilter" || *op == "refreshPivot") {
         const auto sheet = req.FindInt("sheet");
         if (!sheet || *sheet < 0 || !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet))) return {};
         const auto& pivots = model_->worksheet_styles[*sheet].pivots;
@@ -1595,8 +2331,40 @@ class Session {
           return base::Value(std::move(items));
         }
         const auto* id = req.FindString("id");
-        if (!id || !std::ranges::contains(pivots, *id, &WorksheetStyles::PivotTable::part))
+        const auto pivot = id ? std::ranges::find(pivots, *id, &WorksheetStyles::PivotTable::part) : pivots.end();
+        if (pivot == pivots.end())
           return Fail("The pivot table is no longer on this worksheet.", IDS_CROFFICE_SCRIPT_STALE);
+        if (*op == "setPivotFilter") return SetPivotFilter(*sheet, *pivot, req);
+        if (*op == "pivotFields") {
+          base::ListValue fields;
+          for (const auto& field : pivot->fields) {
+            base::Value selected, available;
+            bool writable = false;
+            if (field.role == "filter") {
+              const auto page = std::ranges::find(pivot->page_fields, field.index, &WorksheetStyles::PivotTable::PageField::field);
+              if (page != pivot->page_fields.end()) {
+                base::ListValue items, choices;
+                for (const auto& member : page->items) {
+                  choices.Append(member.label);
+                  if (member.selected) items.Append(member.label);
+                }
+                available = base::Value(std::move(choices));
+                writable = !model_->opening_viewport && !model_->worksheet_styles[*sheet].protected_contents && !model_->sheet_locked[*sheet];
+                selected = base::Value(std::move(items));
+              } else if (auto found = pivot->unplaced_filter_selections.find(field.index);
+                         found != pivot->unplaced_filter_selections.end()) {
+                base::ListValue items;
+                for (const auto& label : found->second) items.Append(label);
+                selected = base::Value(std::move(items));
+              }
+            }
+            fields.Append(base::DictValue().Set("role", field.role).Set("name", field.name).Set("sourceName", field.source_name)
+                .Set("aggregation", field.aggregation.empty() ? base::Value() : base::Value(field.aggregation))
+                .Set("selectedItems", std::move(selected)).Set("availableItems", std::move(available))
+                .Set("canSetFilterItems", writable));
+          }
+          return base::Value(std::move(fields));
+        }
         DocumentEdits action;
         action.refresh_pivots = true;
         action.pivot_sheet = *sheet;
@@ -1604,19 +2372,19 @@ class Session {
         if (!FlushWorkbookTabs(false, std::move(action))) return {};
         return base::Value(true);
       }
-      if (*op == "namedRange" || *op == "recalculate") {
+      if (*op == "namedRange" || *op == "namedRanges" || *op == "recalculate") {
         const auto sheet = req.FindInt("sheet");
         if (req.contains("sheet") && (!sheet || *sheet < 0 ||
             !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet)))) return Fail("Specify a visible worksheet.");
+        if (*op == "namedRanges") {
+          if (!sheet) return {};
+          return ListNamedRanges(*sheet);
+        }
         if (*op == "namedRange") {
           const auto* name = req.FindString("name");
           if (!name || !sheet) return {};
-          const auto resolved = model_->DefinedRange(*sheet, *name);
-          if (!resolved || resolved->current_table_row || resolved->implicit_row || resolved->spill_anchor ||
-              !std::ranges::binary_search(model_->visible_sheets, resolved->sheet)) return base::Value();
-          const int stable = sheet_order_.empty() ? static_cast<int>(resolved->sheet) : sheet_order_.at(resolved->sheet);
-          return base::Value(base::DictValue().Set("sheet", stable)
-              .Set("address", resolved->cells.first.Name() + ":" + resolved->cells.last.Name()));
+          auto target = NamedRangeTarget(*sheet, model_->DefinedRange(*sheet, *name));
+          return target ? base::Value(std::move(*target)) : base::Value();
         }
         if (model_->opening_viewport || (sheet && model_->sheet_locked[*sheet])) return Fail("Worksheet calculation is unavailable.");
         const auto generation = model_->calculation_generation();
@@ -1625,8 +2393,30 @@ class Session {
         recalculated_ |= !sheet_writes_.empty() || generation != model_->calculation_generation();
         return base::Value(true);
       }
-      if (*op == "tableUpdateByKey" || *op == "tableFilters" || *op == "tableSortState" || *op == "tableAppend" || *op == "tableFilter" || *op == "tableClearFilter" ||
-          *op == "tableSort" || *op == "tableReapplySort") return EditTable(req, *op);
+      if (*op == "tableUpdateByKey" || *op == "tableUpsertByKey" || *op == "tableFilters" || *op == "tableSortState" || *op == "tableAppend" || *op == "tableFilter" || *op == "tableClearFilter" ||
+          *op == "tableReapplyFilters" || *op == "tableColorFilter" || *op == "tableSort" || *op == "tableReapplySort") return EditTable(req, *op);
+      if (*op == "outlineGroups" || *op == "setOutline") {
+        // Materialize any earlier data edits before modifying the outline XML.
+        if (*op == "setOutline" && pending_outlines_.empty() && !FlushWorkbookTabs()) return {};
+        return WorksheetOutline(req, *op == "setOutline");
+      }
+      if (*op == "autoFitColumns") {
+        const auto sheet = req.FindInt("sheet");
+        const auto width = req.FindDouble("maxWidth");
+        const auto* address = req.FindString("address");
+        const auto range = address ? CellRange::Parse(*address) : std::nullopt;
+        auto display = [&](const Block& cell) {
+          if (model_->worksheet_styles[cell.section].show_formulas) {
+            auto formula = model_->FormulaTooltip(cell);
+            if (!formula.empty()) return formula;
+          }
+          return SheetDisplayText(*model_, cell, model_->CalculatedValue(cell));
+        };
+        if (!sheet || *sheet < 0 || !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet)) ||
+            !width || !range || !model_->AutoFitColumns(*sheet, *range, *width, display, result_.track_sizes))
+          return Fail("Cannot fit columns in this range.");
+        return base::Value(true);
+      }
       if (*op == "sizeTrack") return ResizeTracks(req);
       if (*op == "sheetAdd") {
         const auto* name = req.FindString("name");
@@ -1669,15 +2459,28 @@ class Session {
                    })) return Fail("Cannot determine worksheet extent.");
         return used ? base::Value(used->first.Name() + ":" + used->last.Name()) : base::Value();
       }
-      if (*op == "sheetMatrix" || *op == "sheetSummary" || *op == "sheetRead" || *op == "sheetValues" || *op == "sheetFormulas" || *op == "sheetFormat") return SheetRange(req, *op);
+      if (*op == "sheetMatrix" || *op == "sheetSummary" || *op == "sheetRead" || *op == "sheetReadPage" || *op == "sheetValues" || *op == "sheetFormulas" || *op == "sheetFormat" || *op == "sheetRowFormat" || *op == "sheetRowValues") return SheetRange(req, *op);
       return {};
     }
     if (model_->format == "pptx") {
       const auto section = req.FindInt("section");
+      if (*op == "slideCharts" || *op == "slideChartData" || *op == "slideChartValues")
+        return SlideChart(req, *op, section);
+      if (*op == "speakerNotes") {
+        if (!section || *section < 0 || size_t(*section) >= model_->sections.size()) return {};
+        base::ListValue paragraphs;
+        auto notes = model_->speaker_notes.find(*section);
+        if (notes != model_->speaker_notes.end())
+          for (const auto& block : *notes->second) paragraphs.Append(block.Text());
+        return base::Value(std::move(paragraphs));
+      }
       if (*op == "selectedShape")
-        return section == static_cast<int>(page_.section) && page_.selected_shape ? base::Value(*page_.selected_shape) : base::Value();
-      if (*op == "shapes") return ReadSlideShapes(section);
-      if (*op == "shapeFill" || *op == "shapeAlign") return EditSlideShape(req, *op == "shapeFill");
+        return section == static_cast<int>(page_.section) && page_.selected_shape
+            ? base::Value(base::DictValue().Set("id", *page_.selected_shape).Set("canMove", live_offsets_.contains(*page_.selected_shape))
+                .Set("canResize", model_->CanResizePicture(*page_.selected_shape))) : base::Value();
+      if (*op == "shapes" || *op == "titleShape") return ReadSlideShapes(section, *op == "titleShape");
+      if (*op == "setShapeText") return SetShapeText(req);
+      if (*op == "shapeFill" || *op == "shapeAlign" || *op == "shapeSize" || *op == "shapeMove") return EditSlideShape(req, *op);
       if (*op == "slideShapes") {
         base::ListValue ids;
         std::set<int> seen;
@@ -1710,7 +2513,17 @@ class Session {
       else result_.comment_resolutions[root.paragraph_id] = *resolved;
       return base::Value(true);
     }
+    if (*op == "formFields") return ReadFormFields();
+    if (*op == "setFormField") return SetFormField(req);
+    if (*op == "reviewRevision") return ReviewRevision(req);
+    if (*op == "revisions") return ReadRevisions();
     if (*op == "comments") return ReadComments(req);
+    if (*op == "bookmarks") {
+      base::ListValue names;
+      for (const auto& [name, start] : model_->bookmarks) names.Append(name);
+      return base::Value(std::move(names));
+    }
+    if (*op == "bookmarkRanges") return BookmarkRanges(req);
     if (*op == "paragraphStyles") {
       base::ListValue styles;
       for (const auto& [id, name] : model_->paragraph_style_names) {
@@ -1755,7 +2568,10 @@ class Session {
     if (*op == "readParagraphs") return ReadParagraphs(req);
     if (*op == "getPageSetup" || *op == "setPageSetup") return SectionPage(req, *op == "setPageSetup");
     if (*op == "tables" || *op == "currentTable") return Tables(*op == "currentTable");
+    if (*op == "appendWordRow" || *op == "appendWordColumn" || *op == "repeatWordHeaders")
+      return ResizeWordTable(req, *op);
     if (*op == "tableCells") return EditTableCells(req);
+    if (*op == "readWordMatrix") return ReadWordMatrix(req);
     if (*op == "findAll") return Search(req, nullptr);
     if (*op == "replaceAll") {
       const auto* replacement = req.FindString("replacement");
@@ -1864,7 +2680,7 @@ class Session {
       out.Set("version", versions_[*id]);
       return base::Value(std::move(out));
     }
-    if (*op != "read" && !block.editable) return Fail("This paragraph is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    if (*op != "read" && *op != "wordHyperlinks" && !block.editable) return Fail("This paragraph is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
     if (*op == "paragraphFormat") {
       const auto* dict = req.FindDict("format");
       ParagraphPatch patch;
@@ -1906,6 +2722,25 @@ class Session {
       return base::Value(true);
     }
     if (*op == "insertTable") return InsertTable(*id, req);
+    if (*op == "wordHyperlinks") {
+      base::ListValue links;
+      size_t offset = 0;
+      for (auto run = block.runs.begin(); run != block.runs.end() && offset < range.end();) {
+        const int index = run->bookmark_link;
+        const size_t first = offset;
+        do { offset += run->text.size(); ++run; } while (run != block.runs.end() && run->bookmark_link == index);
+        const size_t begin = std::max<size_t>(first, range.start()), stop = std::min<size_t>(offset, range.end());
+        if (begin >= stop || size_t(index) >= block.link_targets.size()) continue;
+        const auto& target = block.link_targets[index];
+        const bool external = target.starts_with(kExternalLink);
+        const auto tip = block.link_tips.find(index);
+        links.Append(base::DictValue().Set("start", static_cast<int>(begin)).Set("end", static_cast<int>(stop))
+            .Set("text", std::u16string_view(text).substr(begin, stop - begin))
+            .Set("type", external ? "external" : "bookmark").Set("target", std::string_view(target).substr(external ? 1 : 0))
+            .Set("tooltip", tip == block.link_tips.end() ? std::u16string() : tip->second));
+      }
+      return base::Value(std::move(links));
+    }
     if (*op == "read") {
       base::DictValue out;
       out.Set("text", std::u16string_view(text).substr(*start, range.length()));
@@ -1971,10 +2806,15 @@ class Session {
   std::map<size_t, Block> blocks_;
   std::unique_ptr<OfficeDocument> model_;
   const size_t initial_styles_ = model_->cell_styles.size();
+  std::map<std::string, std::unique_ptr<OfficeDocument>> chart_books_;
+  std::set<std::string> edited_chart_books_;
   std::unique_ptr<OfficeDocument> workbook_;
   std::vector<int> sheet_order_;
   bool recalculated_ = false;
+  std::vector<DocumentEdits::SheetAction> pending_outlines_;
   std::map<int, gfx::Vector2d> live_offsets_;
+  std::map<int, gfx::Size> initial_picture_sizes_;
+  std::map<int, size_t> single_text_paragraphs_;
   WordScriptPage page_;
   std::unique_ptr<gfx::FontList> default_font_;
   bool has_writes_ = false;
@@ -1983,6 +2823,7 @@ class Session {
   size_t next_id_;
   const size_t original_count_ = next_id_;
   std::map<size_t, std::vector<size_t>> inserted_;
+  std::vector<std::pair<size_t, size_t>> appended_cells_;
   std::set<std::pair<size_t, CellAddress>> sheet_writes_;
   std::map<std::string, std::vector<size_t>> story_ids_;
   std::map<size_t, std::pair<std::string, size_t>> story_by_id_;
@@ -2134,7 +2975,15 @@ void RunDocumentScript(DocumentScriptSource input, const OfficeDocument& documen
     model->format = document.format;
     model->sections = document.sections;
     model->slide_shapes = document.slide_shapes;
+    model->snapshot = document.snapshot;
+    for (const auto& [section, objects] : document.slide_geometry)
+      for (const auto& object : objects)
+        if (object.chart && model->slide_shapes.contains(object.shape))
+          page.charts.emplace(object.shape, object.chart);
     model->shape_offsets = document.shape_offsets;
+    model->picture_sizes = document.picture_sizes;
+    model->picture_edits = document.picture_edits;
+    if (!document.picture_edits.empty()) model->slide_transforms = document.slide_transforms;
     model->shape_fills = document.shape_fills;
     model->shape_parent_group = document.shape_parent_group;
     model->paper_width = document.paper_width;
@@ -2149,9 +2998,18 @@ void RunDocumentScript(DocumentScriptSource input, const OfficeDocument& documen
       bounds.Offset(-gfx::Vector2dF(document.SlideOffset(block.shape, document.shape_offsets)));
       model->slide_shapes.at(block.shape).bounds = bounds;
     }
+    for (const auto& [shape, size] : document.picture_sizes) {
+      const auto original = document.picture_edits.at(shape).original;
+      auto info = model->slide_shapes.find(shape);
+      if (size == original || info == model->slide_shapes.end()) continue;
+      auto bounds = document.PictureTransform(shape, 0).MapRect(gfx::RectF(gfx::SizeF(original)));
+      bounds.Offset(-gfx::Vector2dF(document.SlideOffset(shape, document.shape_offsets)));
+      info->second.bounds = bounds;
+    }
     model->can_manage_slides = document.can_manage_slides;
     model->hidden_slides = document.hidden_slides;
     model->slide_names = document.slide_names;
+    model->speaker_notes = document.speaker_notes;
     for (size_t i = 0; i < document.blocks.size(); ++i) {
       const auto& block = document.blocks[i];
       if (block.slide_fixed || block.shape < 0) continue;
@@ -2171,12 +3029,19 @@ void RunDocumentScript(DocumentScriptSource input, const OfficeDocument& documen
       copy.paragraph_patch = source.paragraph_patch;
       copy.position_tabs = source.position_tabs;
       copy.runs = source.runs;
+      copy.link_targets = source.link_targets;
+      copy.link_tips = source.link_tips;
       copy.body_paragraph = source.body_paragraph;
+      copy.floating_text = source.floating_text;
+      copy.shape = source.shape;
+      copy.endnote_paragraph = source.endnote_paragraph;
       copy.editable = source.editable;
       copy.section = source.section;
       copy.ends_section = source.ends_section;
       copy.source_index = source.source_index;
       copy.table_id = source.table_id;
+      copy.formula_table = source.formula_table;
+      copy.table_columns = source.table_columns;
       copy.inserted_table = source.inserted_table;
       copy.row = source.row;
       copy.column = source.column;
@@ -2187,6 +3052,21 @@ void RunDocumentScript(DocumentScriptSource input, const OfficeDocument& documen
     }
     model = std::make_unique<OfficeDocument>();
     model->format = document.format;
+    model->bookmark_columns = document.bookmark_columns;
+    for (const auto& [name, start] : document.bookmarks) {
+      const auto end = document.bookmark_ends.find(name);
+      if (end == document.bookmark_ends.end()) continue;
+      model->bookmarks.emplace(name, Bookmark{document.BookmarkBlock(start), start.first_run});
+      model->bookmark_ends.emplace(name, Bookmark{document.BookmarkBlock(end->second), end->second.first_run});
+    }
+    model->word_revisions = document.word_revisions;
+    for (auto& change : model->word_revisions)
+      if (change.block != SIZE_MAX) change.block = document.BookmarkBlock({change.block, change.first_run});
+    model->checkboxes = document.checkboxes;
+    for (auto& field : model->checkboxes) field.original = field.current;
+    model->filling_forms = document.filling_forms;
+    model->mapped_forms = document.mapped_forms;
+    model->opening_viewport = document.opening_viewport;
     model->word_comments = document.word_comments;
     model->original_preview = document.original_preview;
     model->comment_ranges = document.comment_ranges;
@@ -2210,6 +3090,7 @@ void RunDocumentScript(DocumentScriptSource input, const OfficeDocument& documen
     model->default_word_paragraph = document.default_word_paragraph;
     model->can_update_contents = document.can_update_contents;
     model->can_move_chapters = document.can_move_chapters;
+    model->track_revisions = document.track_revisions;
     model->paragraph_style_names = document.paragraph_style_names;
     model->paragraph_style_levels = document.paragraph_style_levels;
   }

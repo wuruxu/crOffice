@@ -18,17 +18,22 @@ struct DocumentScriptResult {
   std::optional<size_t> page_replacements;
   std::map<size_t, Block> paragraphs;
   ScriptWordEdits word_edits;
+  std::vector<WordRevisionDecision> revision_decisions;
+  std::vector<WordTableResize> word_table_resizes;
   std::map<size_t, std::string> paragraph_styles;
   std::map<std::string, std::map<size_t, std::string>> story_styles;
   std::optional<bool> refresh_toc;
   std::map<std::string, bool> comment_resolutions;
+  std::map<size_t, WordCheckboxValue> form_values;
   std::map<int, uint32_t> shape_fills;
   std::map<int, gfx::Vector2d> shape_offsets;
+  std::map<int, gfx::Size> picture_sizes;
   std::vector<WordChapterCut> chapter_moves;
   ScriptCells cells;
   std::map<SheetTrack, double> track_sizes;
   std::vector<DocumentEdits::TabAction> tab_actions;
   std::unique_ptr<OfficeDocument> workbook;
+  std::vector<DocumentEdits::ChartWorkbook> chart_workbooks;
   std::vector<std::u16string> added_sheets;
   std::map<int, std::string> number_formats;
   std::u16string sheet_summary;
@@ -51,11 +56,14 @@ struct WordScriptPage {
   std::optional<int> selected_shape;
   bool shape_fillable = false;
   bool shape_alignable = false;
+  bool shape_resizable = false;
   std::optional<size_t> title;
   gfx::Range line = gfx::Range::InvalidRange();
   std::vector<CellRange> sheet_selection_areas;
   std::optional<size_t> table_anchor;
   std::optional<DocumentEdits::WorkbookTabs> workbook_tabs;
+  bool form_fields_only = false;
+  std::map<int, std::shared_ptr<const OfficeChart>> charts;
 };
 
 std::u16string SheetDisplayText(const OfficeDocument& document, const Block& cell, const Calculation& calculated,

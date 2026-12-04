@@ -7,7 +7,6 @@
 #include "base/functional/bind.h"
 #include "base/i18n/number_formatting.h"
 #include "base/strings/utf_string_conversions.h"
-#include "ui/gfx/image/image_skia_operations.h"
 #include "ui/views/background.h"
 #include "ui/views/border.h"
 #include "crOffice/grit/croffice_strings.h"
@@ -69,7 +68,7 @@ SheetToolbar::SheetToolbar(base::RepeatingCallback<void(std::u16string_view)> ed
   auto add = [&](C command, int label) {
     auto* button = AddOfficeAction(formatting, label, base::BindRepeating(format_, command, CharacterFormat{}));
     button->GetViewAccessibility().SetRole(ax::mojom::Role::kToggleButton);
-    formats_[command] = button;
+    formats_.emplace(command, std::make_pair(label, button));
   };
   fonts_ = formatting->AddChildView(CreateToolbarFonts(base::BindRepeating(format_, C::kFont), 2, 818));
   AddToolbarDivider(formatting);
@@ -89,17 +88,14 @@ SheetToolbar::SheetToolbar(base::RepeatingCallback<void(std::u16string_view)> ed
       }
       toolbar->format_.Run(command, format);
     }, base::Unretained(this), command);
-    auto icon = OfficeToolImage(label);
-    // The source glyph includes a fixed colour strip. The split button paints
-    // the active colour itself.
-    if (command == C::kFontColor && !icon.isNull())
-      icon = gfx::ImageSkiaOperations::ExtractSubset(icon, gfx::Rect(0, 0, kOfficeIconSize, 18));
     return formatting->AddChildView(std::make_unique<libcr::ColorPaletteButton>(
-        ui::ImageModel::FromImageSkia(icon),
+        OfficeToolImage(label),
         ui::ImageModel::FromVectorIcon(vector_icons::kCaretDownOldIcon, ui::kColorIcon, 12),
         l10n_util::GetStringUTF16(label), libcr::PaletteReset{l10n_util::GetStringUTF16(reset),
             command == C::kFontColor ? std::optional<SkColor>(SK_ColorBLACK) : std::nullopt},
-        l10n_util::GetStringUTF16(IDS_CROFFICE_MORE_COLORS), initial, std::move(pick)));
+        l10n_util::GetStringUTF16(IDS_CROFFICE_MORE_COLORS), initial, std::move(pick),
+        OfficeToolImage(label, ui::kColorIconDisabled),
+        ui::ImageModel::FromVectorIcon(vector_icons::kCaretDownOldIcon, ui::kColorIconDisabled, 12)));
   };
   font_color_ = color(IDS_CROFFICE_FONT_COLOR, C::kFontColor, IDS_CROFFICE_AUTOMATIC_COLOR, libcr::PaletteColor{SK_ColorBLACK});
   fill_color_ = color(IDS_CROFFICE_CELL_BACKGROUND, C::kFill, IDS_CROFFICE_NO_FILL, libcr::PaletteColor{SK_ColorYELLOW});
@@ -129,7 +125,8 @@ SheetToolbar::SheetToolbar(base::RepeatingCallback<void(std::u16string_view)> ed
     button->SetHorizontalAlignment(gfx::ALIGN_CENTER);
     button->SetBorder(views::CreateEmptyBorder(gfx::Insets()));
     button->SetPreferredSize(gfx::Size(28, 28));
-    button->SetImageModel(views::Button::STATE_NORMAL, ui::ImageModel::FromImageSkia(OfficeToolImage(label)));
+    button->SetImageModel(views::Button::STATE_NORMAL, OfficeToolImage(label));
+    button->SetImageModel(views::Button::STATE_DISABLED, OfficeToolImage(label, ui::kColorIconDisabled));
     const auto name = l10n_util::GetStringUTF16(label);
     button->GetViewAccessibility().SetName(name);
     button->SetTooltipText(name);
@@ -230,10 +227,13 @@ void SheetToolbar::Update(size_t sheet, std::optional<CellAddress> address, std:
   format_button_->SetEnabled(style != nullptr);
   using C = CellFormatCommand;
   auto update = [&](C command, bool checked) {
-    auto* button = formats_.at(command).get();
+    const auto& [label, button] = formats_.at(command);
     button->SetEnabled(style != nullptr);
-    if (checked != (button->background() != nullptr))
+    if (checked != (button->background() != nullptr)) {
       button->SetBackground(checked ? views::CreatePillBackground(ui::kColorSysSecondaryContainer) : nullptr);
+      button->SetImageModel(views::Button::STATE_NORMAL, OfficeToolImage(label,
+          checked ? ui::kColorSysOnSecondaryContainer : ui::kColorIcon));
+    }
     button->GetViewAccessibility().SetCheckedState(checked ? ax::mojom::CheckedState::kTrue : ax::mojom::CheckedState::kFalse);
   };
   update(C::kBold, style && style->appearance.bold.value_or(false));

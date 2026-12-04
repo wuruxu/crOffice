@@ -13,7 +13,8 @@ constexpr int64_t kBudget = 32 * 1024 * 1024;
 constexpr int64_t kMaxBitmapPixels = 16 * 1024 * 1024;
 }
 
-PictureLoader::PictureLoader(std::shared_ptr<const PackageData> snapshot) : snapshot_(std::move(snapshot)) {}
+PictureLoader::PictureLoader(std::shared_ptr<const PackageData> snapshot, std::shared_ptr<const PackageData> imported)
+    : snapshot_(std::move(snapshot)), imported_(std::move(imported)) {}
 PictureLoader::~PictureLoader() = default;
 
 void PictureLoader::Request(const std::string& part, gfx::Size size, bool svg, Reply reply) {
@@ -98,8 +99,9 @@ void PictureLoader::StartNext() {
       continue;
     }
     in_flight_ = key;
+    auto source = imported_ && imported_->parts.contains(key.first) ? imported_ : snapshot_;
     base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::TaskPriority::USER_VISIBLE},
-        base::BindOnce(&DecodePackagePicture, snapshot_, key.first, entry.size, key.second, available),
+        base::BindOnce(&DecodePackagePicture, std::move(source), key.first, entry.size, key.second, available),
         base::BindOnce(&PictureLoader::Finished, weak_.GetWeakPtr(), key, available));
     return;
   }

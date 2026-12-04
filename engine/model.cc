@@ -6,6 +6,7 @@
 #include <cmath>
 #include <numbers>
 
+#include "base/numerics/safe_conversions.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
@@ -267,13 +268,13 @@ std::optional<SlideGeometry::Kind> PresetShape(std::string_view preset) {
   static constexpr std::pair<std::string_view, Kind> presets[] = {
       {"actionButtonForwardNext", Kind::kActionNext}, {"actionButtonBackPrevious", Kind::kActionPrevious},
       {"actionButtonHome", Kind::kActionHome}, {"sun", Kind::kSun}, {"star5", Kind::kStar5}, {"hexagon", Kind::kHexagon}, {"rect", Kind::kRectangle}, {"roundRect", Kind::kRoundedRectangle}, {"ellipse", Kind::kEllipse},
-      {"line", Kind::kLine}, {"straightConnector1", Kind::kLine}, {"bentConnector3", Kind::kLine}, {"triangle", Kind::kTriangle},
+      {"line", Kind::kLine}, {"straightConnector1", Kind::kLine}, {"bentConnector3", Kind::kLine}, {"bentConnector4", Kind::kLine}, {"curvedConnector3", Kind::kLine}, {"triangle", Kind::kTriangle},
       {"diamond", Kind::kDiamond}, {"rightArrow", Kind::kRightArrow}, {"chevron", Kind::kChevron},
       {"leftArrow", Kind::kLeftArrow}, {"upArrow", Kind::kUpArrow}, {"downArrow", Kind::kDownArrow},
       {"leftRightArrow", Kind::kLeftRightArrow}, {"parallelogram", Kind::kParallelogram},
       {"trapezoid", Kind::kTrapezoid}, {"flowChartProcess", Kind::kRectangle}, {"flowChartDecision", Kind::kDiamond},
       {"flowChartTerminator", Kind::kTerminator}, {"flowChartDocument", Kind::kFlowDocument},
-      {"flowChartInputOutput", Kind::kInputOutput}, {"flowChartExtract", Kind::kTriangle}, {"flowChartDelay", Kind::kDelay},
+      {"flowChartInputOutput", Kind::kInputOutput}, {"flowChartPredefinedProcess", Kind::kPredefinedProcess}, {"flowChartExtract", Kind::kTriangle}, {"flowChartDelay", Kind::kDelay},
       {"wedgeRoundRectCallout", Kind::kCallout}, {"pie", Kind::kPie}};
   auto match = std::ranges::find_if(presets, [&](const auto& entry) { return entry.first == preset; });
   if (match == std::end(presets)) return {};
@@ -283,6 +284,9 @@ std::optional<SlideGeometry::Kind> PresetShape(std::string_view preset) {
 void ApplyPresetAdjustments(Node* preset, SlideGeometry& shape) {
   using Kind = SlideGeometry::Kind;
   const Kind kind = shape.kind;
+  const auto type = Attr(preset, "prst");
+  if (type == "bentConnector4") shape.route = SlideGeometry::ConnectorRoute::kBent4;
+  if (type == "curvedConnector3") shape.route = SlideGeometry::ConnectorRoute::kCurved3;
   shape.adjustment = kind == Kind::kStar5 ? .19098f : .5f;
   if (kind == Kind::kRoundedRectangle) shape.adjustment = 16667.f / 100000;
   if (kind == Kind::kTrapezoid || kind == Kind::kParallelogram || kind == Kind::kHexagon || kind == Kind::kSun) shape.adjustment = .25f;
@@ -302,6 +306,13 @@ void ApplyPresetAdjustments(Node* preset, SlideGeometry& shape) {
       if (name == "adj3" && kind == Kind::kCallout) shape.corner = guide_value;
     }
   }
+}
+
+gfx::Vector2d DrawingLightDirection(Node* properties) {
+  const auto dir = Attr(First(First(properties, A, "scene3d"), A, "lightRig"), "dir");
+  if (dir.empty()) return {0, -1};
+  return {dir.contains('l') ? -1 : dir.contains('r') ? 1 : 0,
+          dir.contains('t') ? -1 : dir.contains('b') ? 1 : 0};
 }
 
 float ReadSoftEdge(Node* effects) {
@@ -355,7 +366,13 @@ uint32_t ApplyDrawingColorTransforms(Node* source, uint32_t color) {
   color_utils::HSL hsl;
   color_utils::SkColorToHSL(color | SK_ColorBLACK, &hsl);
   for (const auto& child : source->children) {
-    if (child->Is(A, "lumMod")) hsl.l *= DrawingPercent(child->Attr("val"), 1, 0, 1000);
+    if (child->Is(A, "hue")) {
+      int angle;
+      if (base::StringToInt(child->Attr("val"), &angle) && angle >= 0 && angle < 21600000)
+        hsl.h = angle / 21600000.;
+    } else if (child->Is(A, "sat")) hsl.s = DrawingPercent(child->Attr("val"), hsl.s, 0, 1);
+    else if (child->Is(A, "lum")) hsl.l = DrawingPercent(child->Attr("val"), hsl.l, 0, 1);
+    else if (child->Is(A, "lumMod")) hsl.l *= DrawingPercent(child->Attr("val"), 1, 0, 1000);
     else if (child->Is(A, "lumOff")) hsl.l += DrawingPercent(child->Attr("val"), 0, -1, 1);
     else if (child->Is(A, "hueMod")) hsl.h = std::fmod(hsl.h * DrawingPercent(child->Attr("val"), 1, 0, 1000), 1.);
     else if (child->Is(A, "hueOff")) {
@@ -611,6 +628,31 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
       if (runs.size() != block.original.size() || !model.UpdateCell(binding, block, runs)) return false;
     } else {
       if (!std::ranges::is_sorted(runs, {}, &Run::origin)) return false;
+      // Generated values (notably the current time) can change between the
+      // editor and the save reader. Verify the field's origin, then retain XML.
+      size_t pos = 0;
+      for (size_t origin = 0; origin < block.original.size(); ++origin) {
+        size_t first = pos;
+        while (pos < runs.size() && runs[pos].origin == origin) {
+          if (runs[pos].slide_field != block.original[origin].slide_field) return false;
+          ++pos;
+        }
+        if (block.original[origin].slide_field && pos != first + 1) return false;
+      }
+      if (edit.slide_font_scale) {
+        auto* props = First(binding.container->parent.get(), A, "bodyPr");
+        if (!block.normal_autofit_scale || !props || *edit.slide_font_scale < 1000 || *edit.slide_font_scale > 100000) return false;
+        auto* fit = props->First(A, "normAutofit");
+        if (!fit) {
+          Node* before = nullptr;
+          for (const auto& child : props->children)
+            if (child->Is(A, "scene3d") || child->Is(A, "sp3d") || child->Is(A, "flatTx") || child->Is(A, "extLst")) { before = child.get(); break; }
+          fit = props->Add("normAutofit", before);
+          if (block.slide_line_reduction)
+            fit->SetAttr("lnSpcReduction", base::NumberToString(base::ClampRound(block.slide_line_reduction * 100000)));
+        }
+        fit->SetAttr("fontScale", base::NumberToString(*edit.slide_font_scale));
+      }
       if (edit.slide_size && !model.ResizeSlideShape(binding, block, *edit.slide_size)) return false;
       if (auto data = model.diagram_data_bindings.find(index); data != model.diagram_data_bindings.end()) {
         // Several slide frames may reference the same diagram part.
@@ -631,14 +673,21 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
   }
   if (model.saving && !model.rich_controls.empty() && !model.WriteRichBindings()) return false;
   if (edits.sheet_action && (doc.format != "xlsx" || !model.WriteSheetAction(root, *edits.sheet_action))) return false;
+  for (const auto& outline : edits.outline_actions) {
+    using Kind = DocumentEdits::SheetAction::Kind;
+    if (doc.format != "xlsx" || (outline.kind != Kind::kRowOutline && outline.kind != Kind::kColumnOutline) ||
+        !model.WriteSheetAction(root, outline)) return false;
+  }
   if (edits.slide_action && (doc.format != "pptx" || !model.WriteSlideAction(root, *edits.slide_action))) return false;
+  for (const auto& [shape, size] : edits.picture_sizes)
+    if (doc.format != "pptx" || !model.WritePictureSize(shape, size)) return false;
   for (const auto& [shape, offset] : edits.shape_offsets)
     if (doc.format != "pptx" || !model.WriteShapeOffset(shape, offset)) return false;
   for (const auto& [shape, bend] : edits.connector_bends) {
     if (doc.format != "pptx" || !model.WriteConnectorBend(shape, bend)) return false;
     doc.connector_bends.at(shape) = bend;
   }
-  if ((!edits.shape_offsets.empty() || !doc.fitted_slide_sizes.empty() || !edits.connector_bends.empty()) &&
+  if ((!edits.shape_offsets.empty() || !edits.picture_sizes.empty() || !doc.fitted_slide_sizes.empty() || !edits.connector_bends.empty()) &&
       !model.WriteSlideConnections(edits.shape_offsets)) return false;
   for (const auto& [shape, rgb] : edits.shape_fills)
     if (doc.format != "pptx" || !model.WriteShapeFill(shape, rgb)) return false;
@@ -674,7 +723,8 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
       !edits.lookup_arrays.empty() || package_recalculation) &&
       !model.FinishWorkbook(edits.save_completed_calculation && !package_recalculation)) return false;
   if (doc.format == "xlsx" && !model.WriteChartCaches(edits)) return false;
-  if (edits.chart_workbook && (doc.format != "pptx" || !WriteChartWorkbook(package, *edits.chart_workbook, replacements))) return false;
+  for (const auto& workbook : edits.chart_workbooks)
+    if (doc.format != "pptx" || !WriteChartWorkbook(package, workbook, replacements)) return false;
   for (const auto& path : model.modified)
     replacements.emplace(path, package.xml.at(path)->Serialize());
   return true;

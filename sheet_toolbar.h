@@ -61,7 +61,7 @@ class SheetToolbar : public views::View, public views::TextfieldController,
   raw_ptr<views::Label> address_;
   raw_ptr<views::Textfield> input_;
   raw_ptr<views::ImageButton> recalculate_, accept_, cancel_;
-  std::map<CellFormatCommand, raw_ptr<views::ImageButton>> formats_;
+  std::map<CellFormatCommand, std::pair<int, raw_ptr<views::ImageButton>>> formats_;
   raw_ptr<views::MenuButton> row_button_, column_button_;
   std::optional<SheetTrack> row_, column_, menu_track_;
   ui::SimpleMenuModel sizes_{this};

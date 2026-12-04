@@ -20,7 +20,7 @@ namespace croffice {
 // live on the UI sequence. Only the immutable package is read by the worker.
 class PictureLoader {
  public:
-  explicit PictureLoader(std::shared_ptr<const PackageData> snapshot);
+  explicit PictureLoader(std::shared_ptr<const PackageData> snapshot, std::shared_ptr<const PackageData> imported);
   ~PictureLoader();
   using Result = std::shared_ptr<const DecodedPicture>;
   using Reply = base::OnceCallback<void(Result)>;
@@ -41,7 +41,7 @@ class PictureLoader {
   void Finished(const Key& key, int64_t available, DecodedPicture picture);
   int64_t Available(bool svg, bool prefetch);
 
-  std::shared_ptr<const PackageData> snapshot_;
+  std::shared_ptr<const PackageData> snapshot_, imported_;
   std::map<Key, Entry> entries_;
   std::deque<Key> visible_, prefetch_;
   std::optional<Key> in_flight_;

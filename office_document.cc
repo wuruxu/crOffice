@@ -382,6 +382,19 @@ std::u16string Block::Text() const {
   return text;
 }
 
+bool Block::PreservesFieldRuns(base::span<const Run> updated) const {
+  size_t index = 0;
+  for (const auto& run : runs) {
+    if (!run.IsProtectedField()) continue;
+    while (index < updated.size() && !updated[index].IsProtectedField()) {
+      if (updated[index].origin == run.origin) return false;
+      ++index;
+    }
+    if (index == updated.size() || updated[index++] != run) return false;
+  }
+  return std::ranges::none_of(updated.subspan(index), &Run::IsProtectedField);
+}
+
 const Run& Block::TypingAt(size_t offset) const {
   const Run* last = mark.properties == Run::Properties::kLeaf && !runs.empty() ? &runs.front() : &mark;
   for (const auto& run : runs) {
@@ -430,6 +443,7 @@ std::vector<Run> Block::RunsWithText(gfx::Range before, gfx::Range after, std::u
   std::vector<Run> next;
   next.reserve(runs.size());
   const auto insertion = text.substr(start, next_end - start);
+  if (permission_text_only) typing = nullptr;
   size_t offset = 0;
   bool inserted = false;
   for (const auto& source : runs) {
@@ -438,7 +452,9 @@ std::vector<Run> Block::RunsWithText(gfx::Range before, gfx::Range after, std::u
     size_t left = std::clamp(start, offset, offset + length) - offset;
     size_t right = std::clamp(end, offset, offset + length) - offset;
     // At a boundary, a replacement belongs to the first selected run.
-    const bool owner = !inserted && start >= offset &&
+    if (source.permission_locked && before.GetMin() < offset + length && before.GetMax() > offset) return runs;
+    if (source.IsProtectedField() && (right != left || (start > offset && start < offset + length && !insertion.empty()))) return runs;
+    const bool owner = !source.IsProtectedField() && !inserted && start >= offset &&
         (start < offset + length || (start == old.size() && &source == &runs.back()) ||
          (start == end && start == offset + length && length));
     const bool use_mark = old.empty() && mark.properties != Run::Properties::kLeaf;
@@ -470,6 +486,7 @@ std::vector<Run> Block::RunsWithText(gfx::Range before, gfx::Range after, std::u
     inserted |= owner;
     offset += length;
   }
+  if (!inserted && !insertion.empty() && std::ranges::any_of(runs, &Run::IsProtectedField)) return runs;
   if (!next.empty() && !runs.front().phonetics.empty()) {
     auto& spans = next.front().phonetics;
     std::erase_if(spans, [&](const PhoneticSpan& span) { return span.end > start && span.start < end; });
@@ -561,7 +578,7 @@ void OfficeDocument::Edit(Cursor before, gfx::Range after, std::u16string_view t
 
 void OfficeDocument::SetAlignment(Cursor cursor, std::string alignment) {
   Block& block = blocks.at(cursor.block);
-  if ((format != "docx" && format != "pptx") || !block.editable || block.DisplayAlignment() == alignment) return;
+  if ((format != "docx" && format != "pptx") || !block.editable || block.permission_range || block.DisplayAlignment() == alignment) return;
   if (format == "docx") alignment = block.WordAlignment(alignment);
   else if (alignment == "justified") alignment = "both";
   else if (alignment != "left" && alignment != "right" && alignment != "center") return;
@@ -580,7 +597,7 @@ void OfficeDocument::ApplyFormat(Cursor cursor, const CharacterFormat& propertie
 void OfficeDocument::ApplyFormat(Cursor cursor, const CharacterFormat& properties,
                                  base::span<const gfx::Range> ranges) {
   Block& block = blocks.at(cursor.block);
-  if ((format != "docx" && format != "pptx") || !block.editable || ranges.empty()) return;
+  if ((format != "docx" && format != "pptx") || !block.editable || block.permission_text_only || ranges.empty()) return;
   Change change{cursor, cursor, block.runs, {}};
   RewriteRanges(block, ranges, {}, &properties);
   if (change.previous == block.runs) return;
@@ -877,6 +894,34 @@ void OfficeDocument::UpdateWordFields(bool layout_results_changed, bool clocks_o
                op == "<=" ? cmp <= 0 : op == ">" ? cmp > 0 : cmp >= 0;
     return yes ? condition.yes : condition.no;
   };
+  std::optional<std::u16string> word_count;
+  auto count_words = [&] {
+    size_t total = 0;
+    for (const auto& paragraph : blocks) {
+      if (paragraph.endnote_paragraph || paragraph.merge_anchor) continue;
+      std::u16string text;
+      for (const auto& run : paragraph.runs) {
+        if (run.hidden) continue;
+        if (run.property_result && run.property_result->word_count) {
+          if (run.field_code == "NUMWORDS") text += u"0";
+        } else text += run.sequence_result.value_or(run.text);
+      }
+      base::i18n::BreakIterator words(text, base::i18n::BreakIterator::BREAK_WORD);
+      if (!words.Init()) continue;
+      while (words.Advance()) {
+        if (!words.IsWord()) continue;
+        const auto token = words.GetString();
+        size_t east_asian = 0;
+        for (int32_t i = 0; i < static_cast<int32_t>(token.size());) {
+          UChar32 cp;
+          U16_NEXT(token, i, static_cast<int32_t>(token.size()), cp);
+          if (u_hasBinaryProperty(cp, UCHAR_IDEOGRAPHIC) || (cp >= 0x3041 && cp <= 0x30ff)) ++east_asian;
+        }
+        total += std::max<size_t>(1, east_asian);
+      }
+    }
+    return base::NumberToString16(total);
+  };
   bool result_changed = false;
   auto refresh = [&](auto& story) {
     for (auto& block : story) for (auto& run : block.runs) {
@@ -884,7 +929,11 @@ void OfficeDocument::UpdateWordFields(bool layout_results_changed, bool clocks_o
       const auto& field = *run.property_result;
       if (filling_forms && !field.form_clock) continue;
       const auto* text = field.value.get();
-      if (field.clock != WordPropertyField::Clock::kNone || field.condition) {
+      if (field.word_count) {
+        if (clocks_only) continue;
+        if (!word_count) word_count = count_words();
+        text = &*word_count;
+      } else if (field.clock != WordPropertyField::Clock::kNone || field.condition) {
         if (clocks_only && field.condition) continue;
         if (field.metadata_time.is_null() && (field.clock == WordPropertyField::Clock::kCreated ||
             (field.clock == WordPropertyField::Clock::kSaved && last_word_save.is_null()))) continue;
@@ -1337,7 +1386,8 @@ Cursor OfficeDocument::Split(Cursor cursor, std::u16string_view pasted, const Ch
   if (!boundaries || boundaries > kMaxDocumentBlocks - blocks.size() ||
       (!roles.empty() && roles.size() != boundaries + 1)) return cursor;
   const auto& source = blocks.at(cursor.block);
-  if ((format != "docx" && format != "pptx") || !source.editable) return cursor;
+  if ((format != "docx" && format != "pptx") || !source.editable || source.permission_range ||
+      std::ranges::any_of(source.runs, &Run::IsProtectedField)) return cursor;
   Block left = source, right = source;
   left.ends_section = false;
   left.runs.clear();
@@ -1426,7 +1476,7 @@ bool Block::SameParagraphSource(const Block& other) const {
 
 namespace {
 bool TableFits(const Block& anchor, size_t block_count, size_t sections, int rows, int columns) {
-  return anchor.editable && anchor.body_paragraph && rows > 0 && columns > 0 && columns <= 63 &&
+  return anchor.editable && !anchor.permission_range && anchor.body_paragraph && rows > 0 && columns > 0 && columns <= 63 &&
       block_count < kMaxDocumentBlocks && size_t(rows) <= (kMaxDocumentBlocks - block_count) / columns &&
       anchor.section + anchor.ends_section < sections;
 }
@@ -1480,7 +1530,8 @@ std::vector<Block> OfficeDocument::TableCells(const Block& anchor, size_t block_
 
 Cursor OfficeDocument::Join(Cursor cursor, size_t right) {
   if ((format != "docx" && format != "pptx") || !right || right >= blocks.size() || !blocks[right - 1].editable ||
-      !blocks[right].editable || !blocks[right - 1].SameParagraphSource(blocks[right])) return cursor;
+      !blocks[right].editable || blocks[right].permission_range || blocks[right-1].permission_range || std::ranges::any_of(blocks[right].runs, &Run::IsProtectedField) ||
+      std::ranges::any_of(blocks[right - 1].runs, &Run::IsProtectedField) || !blocks[right - 1].SameParagraphSource(blocks[right])) return cursor;
   const auto& left = blocks[right - 1];
   Cursor after{right - 1, gfx::Range(left.Text().size())};
   Change change{cursor, after, {}, {}};
@@ -1536,6 +1587,12 @@ std::string OfficeDocument::StoryHistory(bool redo) const {
 void OfficeDocument::RewriteRanges(Block& block, base::span<const gfx::Range> matches,
                                    std::u16string_view replacement, const CharacterFormat* format) {
   if (matches.empty()) return;
+  size_t field_offset = 0;
+  for (const auto& run : block.runs) {
+    if (run.IsProtectedField()) for (const auto& range : matches)
+      if (range.GetMin() < field_offset + run.text.size() && range.GetMax() > field_offset) return;
+    field_offset += run.text.size();
+  }
   // Each source leaf retains at least one run, even after deleting all of its
   // text. The writer uses those origins to preserve surrounding XML.
   auto match = matches.begin();
@@ -1763,7 +1820,7 @@ void OfficeDocument::ApplyParagraphPatch(Block& updated, const ParagraphPatch& p
 
 void OfficeDocument::FormatParagraph(Cursor cursor, const ParagraphPatch& patch) {
   const auto& source = blocks.at(cursor.block);
-  if (format != "docx" || !source.editable || patch.empty()) return;
+  if (format != "docx" || !source.editable || source.permission_range || patch.empty()) return;
   Block updated = source;
   ApplyParagraphPatch(updated, patch);
   if (source.paragraph_patch == updated.paragraph_patch) return;
@@ -1934,7 +1991,7 @@ bool OfficeDocument::CommitSlideText(const std::map<size_t, Block>& paragraphs) 
   for (const auto& [id, edited] : paragraphs) {
     if (id >= blocks.size()) return false;
     const auto& source = blocks[id];
-    if (source.section != edited.section || source.slide_fixed || !source.editable || edited.shape != source.shape) return false;
+    if (source.section != edited.section || source.slide_fixed || !source.editable || edited.shape != source.shape || !source.PreservesFieldRuns(edited.runs)) return false;
     if (source.runs != edited.runs)
       change.script.emplace(id, ScriptParagraph{edited.runs, source, source.paragraph_patch, source.position_tabs});
   }
@@ -1982,7 +2039,11 @@ bool OfficeDocument::CommitScriptEdits(Cursor before, Cursor after, std::map<siz
   });
   change.script_stories = std::move(stories);
   for (auto& [index, updated] : paragraphs) {
-    if (index >= blocks.size() || !blocks[index].editable) return false;
+    if (index >= blocks.size() || !blocks[index].editable || !blocks[index].PreservesFieldRuns(updated.runs)) return false;
+    const auto& source = blocks[index];
+    if (source.permission_range && (source.cell_mark_format != updated.cell_mark_format ||
+        source.edited_cell_fill != updated.edited_cell_fill || source.alignment != updated.alignment ||
+        source.position_tabs != updated.position_tabs || source.paragraph_patch != updated.paragraph_patch)) return false;
     if (!same(blocks[index], updated))
       change.script.emplace(index, ScriptParagraph{std::move(updated.runs), std::move(static_cast<ParagraphFormat&>(updated)),
                                                   std::move(updated.paragraph_patch),
@@ -1994,7 +2055,7 @@ bool OfficeDocument::CommitScriptEdits(Cursor before, Cursor after, std::map<siz
   }
   change.inserted = std::move(edits.inserted);
   for (auto& [anchor, cells] : change.inserted) {
-    if (anchor >= blocks.size() || !blocks[anchor].body_paragraph || !blocks[anchor].editable) return false;
+    if (anchor >= blocks.size() || !blocks[anchor].body_paragraph || !blocks[anchor].editable || blocks[anchor].permission_range) return false;
     uint64_t previous = 0;
     for (auto& cell : cells) {
       if (previous != cell.inserted_table) {
@@ -2475,12 +2536,15 @@ gfx::Vector2dF OfficeDocument::SlideResizeShift(const Block& block, gfx::Size fi
 
 gfx::PointF OfficeDocument::SlideEndpoint(const SlideConnection& connection, bool start) const {
   int shape = start ? connection.start_shape : connection.end_shape;
-  auto size = fitted_slide_sizes.find(shape);
+  gfx::Size size;
+  if (auto it = fitted_slide_sizes.find(shape); it != fitted_slide_sizes.end()) size = it->second;
+  if (auto it = picture_edits.find(shape); it != picture_edits.end() && picture_sizes.at(shape) != it->second.original)
+    size = picture_sizes.at(shape);
   auto resolver = slide_sites.find(shape);
   auto bend = connector_bends.find(shape);
-  if (resolver != slide_sites.end() && (size != fitted_slide_sizes.end() || (bend != connector_bends.end() && !bend->second.empty()))) {
+  if (resolver != slide_sites.end() && (!size.IsEmpty() || (bend != connector_bends.end() && !bend->second.empty()))) {
     auto point = resolver->second(start ? connection.start_site : connection.end_site,
-                                  size == fitted_slide_sizes.end() ? gfx::Size() : size->second,
+                                  size,
                                   bend == connector_bends.end() ? SlideAdjustments{} : bend->second);
     if (point) return *point;
   }
@@ -2502,6 +2566,33 @@ void OfficeDocument::SwapShapeOffset(Change& change) {
   for (int id = first; id <= shape; ++id)
     slide_transforms.at(id).PostTranslate(delta.x(), delta.y());
   std::swap(current, offset);
+}
+
+bool OfficeDocument::PictureEdit::Allows(gfx::Size size) const {
+  if (!resize || size.IsEmpty() || size.width() > 100000 || size.height() > 100000) return false;
+  return !lock_aspect || std::abs(int64_t(size.width()) * original.height() - int64_t(size.height()) * original.width())
+                            <= std::max(original.width(), original.height()) / 2;
+}
+
+void OfficeDocument::SetPictureSize(int shape, gfx::Size size) {
+  auto it = picture_edits.find(shape);
+  if (it == picture_edits.end() || !it->second.Allows(size) || picture_sizes.at(shape) == size) return;
+  Change change{};
+  change.picture_size.emplace(shape, std::exchange(picture_sizes.at(shape), size));
+  Record(std::move(change));
+}
+
+gfx::Transform OfficeDocument::PictureTransform(int shape, int padding) const {
+  auto matrix = slide_transforms.at(shape);
+  if (auto it = picture_edits.find(shape); it != picture_edits.end()) {
+    const auto& edit = it->second;
+    const auto size = picture_sizes.at(shape);
+    const int dw = size.width() - edit.original.width(), dh = size.height() - edit.original.height();
+    matrix.PostTranslate(dw * edit.shift_x.x() + dh * edit.shift_y.x(), dw * edit.shift_x.y() + dh * edit.shift_y.y());
+    matrix.Scale(double(size.width()) / edit.original.width(), double(size.height()) / edit.original.height());
+  }
+  matrix.Translate(-padding, -padding);
+  return matrix;
 }
 
 void OfficeDocument::SetShapeOffset(int shape, gfx::Vector2d offset) {
@@ -2660,21 +2751,72 @@ void OfficeDocument::FitCellTrack(const Block& cell, Change& change) {
   if (height != previous) change.previous_auto_sizes.emplace(track, previous);
 }
 
+namespace {
+
+int SheetDigitWidth(const OfficeDocument& doc) {
+  const int normal = std::max(1, base::ClampRound(doc.normal_font_points * 4 / 3));
+  gfx::FontList font({doc.normal_font}, gfx::Font::NORMAL, normal, gfx::Font::Weight::NORMAL);
+  int digit = 1;
+  for (char16_t ch : std::u16string_view(u"0123456789"))
+    digit = std::max(digit, gfx::GetStringWidth(std::u16string_view(&ch, 1), font));
+  return digit;
+}
+
+gfx::FontList SheetCellFont(const OfficeDocument& doc, size_t id) {
+  const auto& style = doc.cell_styles.at(id);
+  const int normal = std::max(1, base::ClampRound(doc.normal_font_points * 4 / 3));
+  return gfx::FontList({style.font_name.empty() ? doc.normal_font : style.font_name},
+      style.appearance.italic.value_or(false) ? gfx::Font::ITALIC : gfx::Font::NORMAL,
+      style.font_size ? style.font_size : normal,
+      style.appearance.bold.value_or(false) ? gfx::Font::Weight::BOLD : gfx::Font::Weight::NORMAL);
+}
+
+double ColumnWidthForText(std::u16string_view text, const gfx::FontList& font, int digit) {
+  int pixels = 0;
+  for (;;) {
+    const size_t end = text.find_first_of(u"\r\n");
+    pixels = std::max(pixels, gfx::GetStringWidth(text.substr(0, end), font));
+    if (end == text.npos) break;
+    text.remove_prefix(end + 1);
+  }
+  return std::ceil((pixels + 5.) * 256 / digit) / 256;
+}
+
+}  // namespace
+
+bool OfficeDocument::AutoFitColumns(size_t sheet, CellRange range, double maximum,
+                                    base::FunctionRef<std::u16string(const Block&)> display,
+                                    std::map<SheetTrack, double>& sizes) const {
+  if (opening_viewport || !range.IsValid() || !std::isfinite(maximum) || maximum <= 0 || maximum > 255 ||
+      !CanResizeTrack({sheet, SheetAxis::kColumn, range.first.column})) return false;
+  const auto& styles = worksheet_styles.at(sheet);
+  const int digit = SheetDigitWidth(*this);
+  std::map<size_t, gfx::FontList> fonts;
+  std::map<int, double> widths;
+  if (!VisitStoredSheetCells(sheet, range, [&](const Block& cell) {
+        const CellAddress at{cell.row, cell.column};
+        if (styles.Hidden(at) || styles.MergeAt(at)) return true;
+        auto width = widths.find(cell.column);
+        if (width != widths.end() && width->second >= maximum) return true;
+        const auto text = display(cell);
+        if (text.empty()) return true;
+        auto font = fonts.find(cell.cell_style);
+        if (font == fonts.end()) font = fonts.emplace(cell.cell_style, SheetCellFont(*this, cell.cell_style)).first;
+        auto& widest = widths[cell.column];
+        widest = std::max(widest, std::min(maximum, ColumnWidthForText(text, font->second, digit)));
+        return true;
+      })) return false;
+  for (const auto& [column, width] : widths) sizes[{sheet, SheetAxis::kColumn, column}] = width;
+  return true;
+}
+
 void OfficeDocument::GrowBestFitColumn(const Block& cell, Change& change) {
   auto& styles = worksheet_styles[cell.section];
   const SheetTrack track{cell.section, SheetAxis::kColumn, cell.column};
   if (!styles.IsBestFit(cell.column) || !CanResizeTrack(track) || cell.grid_span > 1 ||
       !CellNumber(cell) || styles.Hidden({cell.row, cell.column})) return;
-  const int normal = std::max(1, base::ClampRound(normal_font_points * 4 / 3));
-  gfx::FontList base_font({normal_font}, gfx::Font::NORMAL, normal, gfx::Font::Weight::NORMAL);
-  int digit = 1;
-  for (char16_t ch : std::u16string_view(u"0123456789"))
-    digit = std::max(digit, gfx::GetStringWidth(std::u16string_view(&ch, 1), base_font));
-  const auto& style = cell_styles[cell.cell_style];
-  gfx::FontList font({style.font_name.empty() ? normal_font : style.font_name},
-      style.appearance.italic.value_or(false) ? gfx::Font::ITALIC : gfx::Font::NORMAL, style.font_size ? style.font_size : normal,
-      style.appearance.bold.value_or(false) ? gfx::Font::Weight::BOLD : gfx::Font::Weight::NORMAL);
-  const double required = std::min(255., std::ceil((gfx::GetStringWidth(CellDisplay(cell), font) + 5.) * 256 / digit) / 256);
+  const int digit = SheetDigitWidth(*this);
+  const double required = std::min(255., ColumnWidthForText(CellDisplay(cell), SheetCellFont(*this, cell.cell_style), digit));
   auto range = styles.column_widths.lower_bound(cell.column);
   const auto original = range != styles.column_widths.end() && range->second.first <= cell.column ?
       range->second.second : styles.default_column_width.value_or(styles.base_column_width + 5. / digit);
@@ -2732,6 +2874,10 @@ std::optional<Cursor> OfficeDocument::Undo() {
   SwapAutoSizes(edit);
   if (edit.shape_offset) {
     SwapShapeOffset(edit);
+    return {};
+  }
+  if (edit.picture_size) {
+    std::swap(picture_sizes.at(edit.picture_size->first), edit.picture_size->second);
     return {};
   }
   if (edit.connector_bend) {
@@ -2814,6 +2960,10 @@ std::optional<Cursor> OfficeDocument::Redo() {
     SwapShapeOffset(edit);
     return {};
   }
+  if (edit.picture_size) {
+    std::swap(picture_sizes.at(edit.picture_size->first), edit.picture_size->second);
+    return {};
+  }
   if (edit.connector_bend) {
     std::swap(connector_bends.at(edit.connector_bend->first), edit.connector_bend->second);
     return {};
@@ -2869,10 +3019,31 @@ std::optional<Cursor> OfficeDocument::Redo() {
   return edit.after;
 }
 
+DocumentEdits DocumentEdits::ReviewRevision(const WordRevisionDecision& decision) {
+  DocumentEdits action;
+  action.review_id = decision.id;
+  action.review_kind = decision.kind;
+  switch (decision.kind) {
+    case WordRevision::kSectionFormat: action.accept_section_formatting = decision.accept; break;
+    case WordRevision::kCellMerge: action.accept_cell_merge = decision.accept; break;
+    case WordRevision::kInsertCell:
+    case WordRevision::kInsertRow:
+    case WordRevision::kInsert: action.accept_insertions = decision.accept; break;
+    case WordRevision::kDeleteCell:
+    case WordRevision::kDeleteRow:
+    case WordRevision::kDelete: action.accept_deletions = decision.accept; break;
+    case WordRevision::kRunFormat: action.accept_run_formatting = decision.accept; break;
+    case WordRevision::kParagraphFormat: action.accept_paragraph_formatting = decision.accept; break;
+  }
+  return action;
+}
+
 DocumentEdits OfficeDocument::Changes(const std::map<size_t, Block>* slide_text) const {
   DocumentEdits changes;
   for (const auto& [shape, offset] : shape_offsets)
     if (!offset.IsZero()) changes.shape_offsets.emplace(shape, offset);
+  for (const auto& [shape, size] : picture_sizes)
+    if (size != picture_edits.at(shape).original) changes.picture_sizes.emplace(shape, size);
   for (const auto& [shape, bend] : connector_bends)
     if (!bend.empty()) changes.connector_bends.emplace(shape, bend);
   for (const auto& [shape, rgb] : shape_fills)

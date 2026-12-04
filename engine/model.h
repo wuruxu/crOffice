@@ -21,8 +21,10 @@ void ReadPictureEffects(InlinePicture& picture, Node* blip,
 std::optional<DrawingShadow> ReadDrawingShadow(Node* node, std::optional<uint32_t> color);
 std::map<std::string, std::string> ShapeStyle(Node* shape);
 double ShapeUnit(std::string_view value, double fallback = 0);
+std::vector<SlideGeometry::Path> CustomShapePaths(Node* geometry, gfx::SizeF size);
 std::optional<SlideGeometry::Kind> PresetShape(std::string_view preset);
 void ApplyPresetAdjustments(Node* preset, SlideGeometry& shape);
+gfx::Vector2d DrawingLightDirection(Node* properties);
 float ReadSoftEdge(Node* effects);
 void ReadLineDash(Node* line, DrawingLinePattern& pattern);
 
@@ -53,6 +55,7 @@ class Model {
     std::string instruction;
   };
   std::vector<std::unique_ptr<Node>> imported_word_content;
+  std::map<Node*, InlinePicture> imported_word_pictures;
   size_t imported_word_bytes = 0, imported_word_nodes = 0;
   std::vector<std::unique_ptr<Node>> removed_toc_nodes;
   // Keep projected SmartArt shapes alive for the existing paragraph bindings.
@@ -101,6 +104,9 @@ class Model {
   std::vector<std::unique_ptr<Node>> removed_form_controls;
   std::vector<FormBinding> form_bindings;
   bool bind_form_fields = false;
+  bool permission_text_only = false;
+  std::set<Node*> permission_text;
+  std::map<Node*, std::map<std::string, Node*>> vml_templates;
   bool page_story = false;
   size_t word_section = 0, word_table_serial = 0;
   bool has_footnotes = false;
@@ -122,6 +128,7 @@ class Model {
   bool WriteSheetAction(Node* root, const DocumentEdits::SheetAction& action);
   bool WriteSlideAction(Node* root, const DocumentEdits::SlideAction& action);
   std::shared_ptr<const OfficeDocument> ReadWordDiagram(Node* ids, Node* theme, gfx::Size size);
+  bool WritePictureSize(int shape, gfx::Size size);
   bool WriteShapeOffset(int shape, gfx::Vector2d delta);
   bool WriteShapeFill(int shape, uint32_t rgb);
   struct SlidePlacementBinding { Binding properties; gfx::Transform parent; };
@@ -188,6 +195,7 @@ class Model {
 bool WriteCategoryLevels(Node* ref, const SheetCommand::RangeArgument& source, const OfficeDocument& workbook,
                          const std::map<CellAddress, std::u16string>& current, bool& changed,
                          const std::map<CellAddress, std::u16string>* prior = nullptr);
+OfficeChart::Reference ChartSourceRange(std::string_view formula, const OfficeDocument& doc, size_t sheet, bool multilevel = false);
 OfficeChart::Reference ChartSourceRange(Node* ref, const OfficeDocument& doc, size_t sheet);
 bool ResolveCellLink(std::string_view ref, const OfficeDocument& doc, size_t section, WorksheetStyles::Hyperlink& link);
 bool ResolveSheetQualifier(std::string_view& ref, const OfficeDocument& doc, size_t& sheet);

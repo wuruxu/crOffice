@@ -44,6 +44,8 @@ class GifPlayback {
   int frame_ = 0, count_ = 0, repetitions_ = 0;
 };
 
+gfx::Size EncodedPictureSize(const std::string& bytes);
+
 struct DecodedPicture {
   SkBitmap bitmap;
   sk_sp<SkPicture> vector;

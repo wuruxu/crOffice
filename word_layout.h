@@ -98,6 +98,14 @@ struct BlockPage {
   std::vector<Picture> pictures;
   bool has_nonoverlapping_picture = false;
   std::vector<gfx::Rect> floating_table_exclusions;
+  struct PlacedTable {
+    gfx::Rect bounds;
+    bool allow_overlap;
+    size_t end_block;
+    bool operator==(const PlacedTable&) const = default;
+  };
+  bool has_nonoverlapping_table = false;
+  std::vector<PlacedTable> placed_tables;
   std::vector<gfx::Rect> frame_exclusions;  // Column coordinates, relative to the body top.
   int footnote_height = 0;
   int beneath_note_height = 0;
@@ -145,6 +153,7 @@ class WordFieldLayout {
   bool fit_cell_;
   float grid_pitch_;
   std::unique_ptr<gfx::RenderText> left_, right_;
+  std::unique_ptr<Block> leading_left_, leading_right_;
 };
 
 using TabLeaders = std::map<size_t, ParagraphFormat::TabStop::Leader>;
@@ -260,6 +269,7 @@ class WordPagination {
     size_t end;
     int left, width, shift, column, column_top;
     gfx::Insets distance;
+    bool allow_overlap;
   };
   std::optional<FloatingTable> floating_table_;
   gfx::Range autofit_blocks_;
@@ -300,6 +310,7 @@ int WordMirrorOffset(const Block& block, size_t page);
 int WordGridTextWidth(int width, float pitch);
 int WordSideIndent(const Block& block, bool right, const gfx::FontList* fallback = nullptr);
 char16_t WordEmphasisGlyph(const Run& run);
+bool WordCompressiblePunctuation(int32_t cp);
 std::u16string_view WordHangingPunctuation(const Run& run);
 std::vector<gfx::Range> WordRtlRanges(const Run& run, std::u16string_view text, int32_t before, int32_t after);
 float WordUnderlineDescent(const Block& block, const Run& run, int32_t cp, int pixels);

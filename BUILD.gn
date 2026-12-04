@@ -9,12 +9,21 @@ import("//tools/grit/repack.gni")
 assert(is_linux, "The crOffice desktop host currently supports Linux.")
 croffice_locales = libcr_supported_locales + [ "ja", "ko" ]
 
+declare_args() {
+  # Import MIME-encapsulated HTML chunks in Word documents using Camel.
+  # Requires camel-1.2 in the target sysroot.
+  croffice_enable_mhtml_import = false
+}
+
 pkg_config("excel_regex_config") {
   packages = [ "libpcre2-8" ]
 }
 
 pkg_config("word_html_config") {
   packages = [ "libxml-2.0" ]
+  if (croffice_enable_mhtml_import) {
+    packages += [ "camel-1.2" ]
+  }
 }
 
 pkg_config("word_fonts_config") {
@@ -208,6 +217,9 @@ process_version("croffice_version") {
 
 source_set("ooxml_engine") {
   sources = croffice_engine_sources
+  if (croffice_enable_mhtml_import) {
+    defines = [ "CROFFICE_ENABLE_MHTML_IMPORT" ]
+  }
   configs += [
     ":excel_regex_config",
     ":word_html_config",

@@ -11,7 +11,6 @@
 #include "base/strings/string_split.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
-#include "components/vector_icons/vector_icons.h"
 #include "crOffice/grit/croffice_strings.h"
 #include "crOffice/toolbar_controls.h"
 #include "crOffice/word_layout.h"
@@ -99,8 +98,7 @@ class FormatPicker : public views::View, public views::TextfieldController,
     arrow_->SetPreferredSize(gfx::Size(23, 26));
     arrow_->GetViewAccessibility().SetName(name);
     arrow_->SetTooltipText(name);
-    arrow_->SetImageModel(views::Button::STATE_NORMAL,
-        ui::ImageModel::FromVectorIcon(vector_icons::kCaretDownOldIcon, ui::kColorIcon, 14));
+    SetToolbarMenuArrowImages(arrow_, 14);
     SetBorder(views::CreateRoundedRectBorder(1, 3, ui::kColorSysNeutralOutline));
   }
   ~FormatPicker() override { entry_->RemoveObserver(this); }

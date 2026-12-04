@@ -15,9 +15,10 @@ inline constexpr int kOfficeIconSize = 24;
 ui::ColorId OfficeToolbarBackgroundColor(const views::View& view);
 void SetOfficeToolbarBackground(views::View* row);
 void ConfigureOfficeToolbarButton(views::Button* button, bool circular = true);
-gfx::ImageSkia OfficeToolImage(int label);
+ui::ImageModel OfficeToolImage(int label, ui::ColorId ink = ui::kColorIcon);
 views::ImageButton* AddOfficeAction(views::View* row, int label, views::Button::PressedCallback callback);
 
+void SetToolbarMenuArrowImages(views::MenuButton* button, int size = 12);
 views::MenuButton* AddToolbarMenuArrow(views::View* row, int label, views::Button::PressedCallback callback);
 views::MenuButton* AddSlideAlignmentMenu(views::View* row, base::RepeatingCallback<void(int)> align);
 views::MenuButton* AddToolbarPalette(views::View* row, int label, int clear_label,

@@ -37,6 +37,14 @@ bool ResolveSheetQualifier(std::string_view& ref, const OfficeDocument& doc, siz
 }
 
 namespace {
+std::optional<CellValidation::ListSource> ReferenceRange(std::string_view ref, size_t sheet) {
+  auto colon = ref.find(':');
+  auto first = CellBoundReference::Parse(ref.substr(0, colon));
+  auto last = colon == ref.npos ? first : CellBoundReference::Parse(ref.substr(colon + 1));
+  if (!first || !last) return {};
+  return CellValidation::ListSource{sheet, *first, *last};
+}
+
 std::vector<Node*> RichLeaves(Node* rich) {
   std::vector<Node*> leaves;
   if (rich) {
@@ -548,6 +556,7 @@ void ReadSheetNotes(Package& package, const Relationships& links, Node* workshee
       if (data->uri != "urn:schemas-microsoft-com:office:excel" || data->Local() != "ClientData" ||
           data->Attr("ObjectType") != "Note") continue;
       int row = -1, col = -1;
+      std::string horizontal, vertical;
       bool shown = false;
       const auto style = shape->Attr("style");
       for (auto item : base::SplitStringPiece(style, ";", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
@@ -561,6 +570,8 @@ void ReadSheetNotes(Package& package, const Relationships& links, Node* workshee
         auto value = node->Value();
         if (node->Local() == "Row") base::StringToInt(value, &row);
         if (node->Local() == "Column") base::StringToInt(value, &col);
+        if (node->Local() == "TextHAlign") horizontal = base::ToLowerASCII(value);
+        if (node->Local() == "TextVAlign") vertical = base::ToLowerASCII(value);
         if (node->Local() == "Visible") shown = value.empty() || value == "1" || base::EqualsCaseInsensitiveASCII(value, "true");
         if (node->Local() == "Anchor") {
           auto fields = base::SplitStringPiece(value, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL);
@@ -576,6 +587,8 @@ void ReadSheetNotes(Package& package, const Relationships& links, Node* workshee
       if (auto it = styles.notes.find({row + 1, col}); it != styles.notes.end()) {
         it->second.visible = shown;
         it->second.anchor = anchor;
+        it->second.horizontal_alignment = std::move(horizontal);
+        it->second.vertical_alignment = std::move(vertical);
       }
     }
   }
@@ -922,6 +935,102 @@ void ReadTableAppearance(Model& model, Node* table, WorksheetStyles& styles, con
   }
 }
 
+using FillBrushCache = std::map<Node*, std::shared_ptr<const CellBrush>>;
+
+std::shared_ptr<const CellBrush> ReadFillBrush(Node* fill, const SheetColors& rgb, FillBrushCache& fill_brushes) {
+  if (!fill) return {};
+  if (auto it = fill_brushes.find(fill); it != fill_brushes.end()) return it->second;
+  auto& cached = fill_brushes[fill];
+  if (auto* gradient = fill->First(S, "gradientFill")) {
+    auto brush = std::make_shared<CellBrush>();
+    auto& g = brush->gradient;
+    for (auto* stop : gradient->All(S, "stop")) {
+      auto pos = ParseSheetNumber(stop->Attr("position"));
+      auto color = rgb(First(stop, S, "color"));
+      if (pos && color && *pos >= 0 && *pos <= 1) g.stops.emplace_back(*pos, SK_ColorBLACK | *color);
+    }
+    if (g.stops.empty()) return {};
+    std::stable_sort(g.stops.begin(), g.stops.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (g.stops.size() == 1) g.stops.emplace_back(1, g.stops.front().second);
+    if (gradient->Attr("type") == "path") {
+      auto inset = [&](const char* name) { return std::clamp(ParseSheetNumber(gradient->Attr(name)).value_or(0), 0., 1.); };
+      const double left = inset("left"), top = inset("top");
+      g.path = SlideGradient::Path::kRectangle;
+      // SpreadsheetML positions are measured from the left and top edges.
+      g.focus = gfx::RectF(left, top, std::max(0., inset("right") - left), std::max(0., inset("bottom") - top));
+    } else g.angle = ParseSheetNumber(gradient->Attr("degree")).value_or(0);
+    cached = std::move(brush);
+  } else if (auto* pattern = fill->First(S, "patternFill")) {
+    const auto type = pattern->Attr("patternType");
+    WordShading ink;
+    ink.coverage = type.starts_with("dark") ? 3 : 1;
+    ink.foreground = rgb(First(pattern, S, "fgColor")).value_or(0);
+    ink.background = rgb(First(pattern, S, "bgColor")).value_or(0xffffff);
+    if (type == "mediumGray" || type == "darkGray" || type == "lightGray" || type == "gray125" || type == "gray0625") {
+      ink.pattern = WordShading::kPercent;
+      ink.coverage = type == "darkGray" ? 75 : type == "mediumGray" ? 50 : type == "lightGray" ? 25 : type == "gray125" ? 12 : 6;
+    } else if (type.ends_with("Horizontal")) ink.pattern = WordShading::kHorizontal;
+    else if (type.ends_with("Vertical")) ink.pattern = WordShading::kVertical;
+    else if (type.ends_with("Down")) ink.pattern = WordShading::kDown;
+    else if (type.ends_with("Up")) ink.pattern = WordShading::kUp;
+    else if (type.ends_with("Grid")) ink.pattern = WordShading::kCross;
+    else if (type.ends_with("Trellis")) ink.pattern = WordShading::kDiagonalCross;
+    else return {};
+    auto brush = std::make_shared<CellBrush>();
+    brush->pattern = ink;
+    cached = std::move(brush);
+  }
+  return cached;
+}
+
+DifferentialStyle ReadCellAppearance(Node* font, Node* fill, bool differential, const SheetColors& rgb, FillBrushCache& brushes) {
+  DifferentialStyle result;
+  result.foreground = rgb(First(font, S, "color"));
+  if (auto* b = First(font, S, "b")) result.bold = SheetFlag(b, "val", true);
+  if (auto* i = First(font, S, "i")) result.italic = SheetFlag(i, "val", true);
+  result.brush = ReadFillBrush(fill, rgb, brushes);
+  if (result.brush) result.fill = result.brush->pattern ? result.brush->pattern->background :
+      (result.brush->gradient.stops.front().second & 0xffffff);
+  auto* pattern = First(fill, S, "patternFill");
+  if (Attr(pattern, "patternType") == "solid" || (differential && pattern && Attr(pattern, "patternType").empty())) {
+    result.fill = rgb(First(pattern, S, "fgColor"));
+    if (!result.fill) result.fill = rgb(First(pattern, S, "bgColor"));
+  }
+  return result;
+}
+
+DifferentialStyle ReadDifferentialStyle(Node* item, const SheetColors& rgb, FillBrushCache& brushes) {
+  auto style = ReadCellAppearance(item->First(S, "font"), item->First(S, "fill"), true, rgb, brushes);
+  if (auto* format = item->First(S, "numFmt")) {
+    int id = 0;
+    auto code = format->Attr("formatCode");
+    if (base::StringToInt(format->Attr("numFmtId"), &id) || !code.empty())
+      style.number_format = DifferentialStyle::NumberFormat{id, std::move(code)};
+  }
+  if (auto* font = item->First(S, "font")) {
+    style.font_family = Attr(font->First(S, "name"), "val");
+    if (auto pt = ParseSheetNumber(Attr(font->First(S, "sz"), "val")))
+      style.font_size = static_cast<int>(std::clamp(*pt, 1., 409.) * 4 / 3 + .5);
+    if (auto* u = font->First(S, "u")) style.underline = ReadUnderline(u);
+    if (auto* strike = font->First(S, "strike")) style.strike = SheetFlag(strike, "val", true);
+  }
+  if (auto* align = item->First(S, "alignment")) {
+    style.horizontal = align->Attr("horizontal");
+    style.vertical = align->Attr("vertical");
+    if (!align->Attr("wrapText").empty()) style.wrap = SheetFlag(align, "wrapText");
+  }
+  if (auto* border = item->First(S, "border")) {
+    style.diagonal = ReadSheetDiagonal(border, rgb);
+    constexpr std::array sides{"left", "right", "top", "bottom"};
+    for (size_t side = 0; side < sides.size(); ++side) {
+      auto* line = border->First(S, sides[side]);
+      style.edges[side] = ReadSheetBorder(line, rgb);
+      if (Attr(line, "style") == "none") style.edges[side].kind = CellBorder::kNil;
+    }
+  }
+  return style;
+}
+
 bool ReadCellStyles(Model& model, const SheetColors& rgb) {
   auto& doc = *model.doc;
   if (auto* link = Related(model.links, "styles")) {
@@ -954,99 +1063,10 @@ bool ReadCellStyles(Model& model, const SheetColors& rgb) {
           doc.normal_font_points = std::clamp(*pt, 1., 409.);
       }
     }
-    std::map<Node*, std::shared_ptr<const CellBrush>> fill_brushes;
-    auto read_brush = [&](Node* fill) -> std::shared_ptr<const CellBrush> {
-      if (!fill) return {};
-      if (auto it = fill_brushes.find(fill); it != fill_brushes.end()) return it->second;
-      auto& cached = fill_brushes[fill];
-      if (auto* gradient = fill->First(S, "gradientFill")) {
-        auto brush = std::make_shared<CellBrush>();
-        auto& g = brush->gradient;
-        for (auto* stop : gradient->All(S, "stop")) {
-          auto pos = ParseSheetNumber(stop->Attr("position"));
-          auto color = rgb(First(stop, S, "color"));
-          if (pos && color && *pos >= 0 && *pos <= 1) g.stops.emplace_back(*pos, SK_ColorBLACK | *color);
-        }
-        if (g.stops.empty()) return {};
-        std::stable_sort(g.stops.begin(), g.stops.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        if (g.stops.size() == 1) g.stops.emplace_back(1, g.stops.front().second);
-        if (gradient->Attr("type") == "path") {
-          auto inset = [&](const char* name) { return std::clamp(ParseSheetNumber(gradient->Attr(name)).value_or(0), 0., 1.); };
-          const double left = inset("left"), top = inset("top");
-          g.path = SlideGradient::Path::kRectangle;
-          // SpreadsheetML positions are measured from the left and top edges.
-          g.focus = gfx::RectF(left, top, std::max(0., inset("right") - left), std::max(0., inset("bottom") - top));
-        } else g.angle = ParseSheetNumber(gradient->Attr("degree")).value_or(0);
-        cached = std::move(brush);
-      } else if (auto* pattern = fill->First(S, "patternFill")) {
-        const auto type = pattern->Attr("patternType");
-        WordShading ink;
-        ink.coverage = type.starts_with("dark") ? 3 : 1;
-        ink.foreground = rgb(First(pattern, S, "fgColor")).value_or(0);
-        ink.background = rgb(First(pattern, S, "bgColor")).value_or(0xffffff);
-        if (type == "mediumGray" || type == "darkGray" || type == "lightGray" || type == "gray125" || type == "gray0625") {
-          ink.pattern = WordShading::kPercent;
-          ink.coverage = type == "darkGray" ? 75 : type == "mediumGray" ? 50 : type == "lightGray" ? 25 : type == "gray125" ? 12 : 6;
-        } else if (type.ends_with("Horizontal")) ink.pattern = WordShading::kHorizontal;
-        else if (type.ends_with("Vertical")) ink.pattern = WordShading::kVertical;
-        else if (type.ends_with("Down")) ink.pattern = WordShading::kDown;
-        else if (type.ends_with("Up")) ink.pattern = WordShading::kUp;
-        else if (type.ends_with("Grid")) ink.pattern = WordShading::kCross;
-        else if (type.ends_with("Trellis")) ink.pattern = WordShading::kDiagonalCross;
-        else return {};
-        auto brush = std::make_shared<CellBrush>();
-        brush->pattern = ink;
-        cached = std::move(brush);
-      }
-      return cached;
-    };
-    auto appearance = [&](Node* font, Node* fill, bool differential) {
-      DifferentialStyle result;
-      result.foreground = rgb(First(font, S, "color"));
-      if (auto* b = First(font, S, "b")) result.bold = SheetFlag(b, "val", true);
-      if (auto* i = First(font, S, "i")) result.italic = SheetFlag(i, "val", true);
-      result.brush = read_brush(fill);
-      if (result.brush) result.fill = result.brush->pattern ? result.brush->pattern->background :
-          (result.brush->gradient.stops.front().second & 0xffffff);
-      auto* pattern = First(fill, S, "patternFill");
-      if (Attr(pattern, "patternType") == "solid" || (differential && pattern && Attr(pattern, "patternType").empty())) {
-        result.fill = rgb(First(pattern, S, "fgColor"));
-        if (!result.fill) result.fill = rgb(First(pattern, S, "bgColor"));
-      }
-      return result;
-    };
+    FillBrushCache brushes;
     if (auto* dxfs = styles->First(S, "dxfs"))
-      for (auto* item : dxfs->All(S, "dxf")) {
-        auto style = appearance(item->First(S, "font"), item->First(S, "fill"), true);
-        if (auto* format = item->First(S, "numFmt")) {
-          int id = 0;
-          auto code = format->Attr("formatCode");
-          if (base::StringToInt(format->Attr("numFmtId"), &id) || !code.empty())
-            style.number_format = DifferentialStyle::NumberFormat{id, std::move(code)};
-        }
-        if (auto* font = item->First(S, "font")) {
-          style.font_family = Attr(font->First(S, "name"), "val");
-          if (auto pt = ParseSheetNumber(Attr(font->First(S, "sz"), "val")))
-            style.font_size = static_cast<int>(std::clamp(*pt, 1., 409.) * 4 / 3 + .5);
-          if (auto* u = font->First(S, "u")) style.underline = ReadUnderline(u);
-          if (auto* strike = font->First(S, "strike")) style.strike = SheetFlag(strike, "val", true);
-        }
-        if (auto* align = item->First(S, "alignment")) {
-          style.horizontal = align->Attr("horizontal");
-          style.vertical = align->Attr("vertical");
-          if (!align->Attr("wrapText").empty()) style.wrap = SheetFlag(align, "wrapText");
-        }
-        if (auto* border = item->First(S, "border")) {
-          style.diagonal = ReadSheetDiagonal(border, rgb);
-          constexpr std::array sides{"left", "right", "top", "bottom"};
-          for (size_t side = 0; side < sides.size(); ++side) {
-            auto* line = border->First(S, sides[side]);
-            style.edges[side] = ReadSheetBorder(line, rgb);
-            if (Attr(line, "style") == "none") style.edges[side].kind = CellBorder::kNil;
-          }
-        }
-        doc.differential_styles.push_back(std::move(style));
-      }
+      for (auto* item : dxfs->All(S, "dxf"))
+        doc.differential_styles.push_back(ReadDifferentialStyle(item, rgb, brushes));
     auto* font_list = styles->First(S, "fonts");
     auto* border_list = styles->First(S, "borders");
     auto borders = border_list ? border_list->All(S, "border") : std::vector<Node*>();
@@ -1097,7 +1117,7 @@ bool ReadCellStyles(Model& model, const SheetColors& rgb) {
       auto* fill = part(fills, "fillId", "applyFill");
       auto* pattern = First(fill, S, "patternFill");
       auto* fg = First(pattern, S, "fgColor");
-      style.appearance = appearance(font, fill, false);
+      style.appearance = ReadCellAppearance(font, fill, false, rgb, brushes);
       style.appearance.diagonal = ReadSheetDiagonal(border, rgb);
       style.has_fill = First(fill, S, "gradientFill") || (pattern && pattern->Attr("patternType") != "none" && !pattern->Attr("patternType").empty());
       style.font_theme = SheetColors::Reference(First(font, S, "color"));
@@ -1321,10 +1341,25 @@ void ReadSheetDrawings(Model& model, Node* worksheet, const std::string& path, s
       } else {
         auto* preset = First(props, A, "prstGeom");
         auto shape_kind = PresetShape(connector && !preset ? "line" : Attr(preset, "prst"));
-        if (!shape_kind) continue;
         auto geometry = std::make_shared<SlideGeometry>();
-        geometry->kind = *shape_kind;
-        ApplyPresetAdjustments(preset, *geometry);
+        if (auto* custom = First(props, A, "custGeom")) {
+          geometry->kind = SlideGeometry::Kind::kRectangle;
+          geometry->local_size = gfx::SizeF(d.group_member ? d.group_member->size : d.extent);
+          if (geometry->local_size.IsEmpty()) {
+            // Two-cell anchors may omit the shape transform.
+            const auto size = [&](const char* dimension) {
+              auto* path = First(First(custom, A, "pathLst"), A, "path");
+              return Units(Attr(path, dimension), 1, 100, 1, 1000000);
+            };
+            geometry->local_size = gfx::SizeF(size("w"), size("h"));
+          }
+          geometry->paths = CustomShapePaths(custom, geometry->local_size);
+          if (geometry->paths.empty()) continue;
+        } else {
+          if (!shape_kind) continue;
+          geometry->kind = *shape_kind;
+          ApplyPresetAdjustments(preset, *geometry);
+        }
 
         auto* style = child(shape, "style");
         auto color = [&](Node* pr, const char* ref) {
@@ -1333,6 +1368,7 @@ void ReadSheetDrawings(Model& model, Node* worksheet, const std::string& path, s
           return paint(direct ? direct : !First(pr, A, "noFill") && Attr(theme, "idx") != "0" ? theme : nullptr);
         };
         d.fill = color(props, "fillRef");
+        d.light_direction = DrawingLightDirection(props);
         auto* bevel = First(First(props, A, "sp3d"), A, "bevelT");
         if (Attr(bevel, "prst") == "coolSlant")
           d.bevel = {Units(Attr(bevel, "w"), 9525, 8, 0, 4096), Units(Attr(bevel, "h"), 9525, 8, 0, 4096)};
@@ -1342,6 +1378,13 @@ void ReadSheetDrawings(Model& model, Node* worksheet, const std::string& path, s
         d.stroke = color(line, "lnRef");
         d.stroke_width = Units(Attr(line, "w"), 9525, 1, 1, 512);
         auto* body = child(shape, "txBody");
+        const auto formula = shape->Attr("textlink");
+        std::string_view ref = formula;
+        size_t source_sheet = section;
+        if (body && !ref.empty() && ResolveSheetQualifier(ref, *model.doc, source_sheet)) {
+          if (auto range = ReferenceRange(ref, source_sheet))
+            d.text_link = std::pair{source_sheet, range->first.address};
+        }
         auto* bp = First(body, A, "bodyPr");
         auto inset = [&](const char* key, int fallback) { return Units(Attr(bp, key), 9525, fallback, 0, 32768); };
         d.insets = gfx::Insets::TLBR(inset("tIns", 5), inset("lIns", 10), inset("bIns", 5), inset("rIns", 10));
@@ -1480,6 +1523,10 @@ void ReadPrintPage(Package& package, const std::string& path, Node* worksheet, c
                    WorksheetStyles::PrintPage& page) {
   auto* setup = worksheet->First(S, "pageSetup");
   auto* options = worksheet->First(S, "printOptions");
+  const auto comments = Attr(setup, "cellComments");
+  using Comments = WorksheetStyles::PrintPage::Comments;
+  if (comments == "asDisplayed") page.comments = Comments::kAsDisplayed;
+  else if (comments == "atEnd") page.comments = Comments::kAtEnd;
   const auto errors = Attr(setup, "errors");
   using Errors = WorksheetStyles::PrintPage::Errors;
   if (errors == "blank") page.errors = Errors::kBlank;
@@ -1637,13 +1684,6 @@ void ReadPrintPage(Package& package, const std::string& path, Node* worksheet, c
   page.scale = Units(Attr(setup, "scale"), 1, 100, 10, 400);
 }
 
-std::optional<CellValidation::ListSource> ReferenceRange(std::string_view ref, size_t sheet) {
-  auto colon = ref.find(':');
-  auto first = CellBoundReference::Parse(ref.substr(0, colon));
-  auto last = colon == ref.npos ? first : CellBoundReference::Parse(ref.substr(colon + 1));
-  if (!first || !last) return {};
-  return CellValidation::ListSource{sheet, *first, *last};
-}
 
 std::optional<SheetCommand::RangeArgument> FixedRange(std::string_view ref, size_t sheet) {
   auto source = ReferenceRange(ref, sheet);
@@ -1905,6 +1945,8 @@ void ReadValidations(Node* worksheet, WorksheetStyles& styles, const OfficeDocum
   append(worksheet->First(S, "dataValidations"), S);
   for (auto* item : items) {
     CellValidation rule;
+    rule.type_name = item->Attr("type");
+    if (rule.type_name.empty() || rule.type_name == "none") rule.type_name = "any";
     rule.show_error = SheetFlag(item, "showErrorMessage");
     if (!disable_prompts && SheetFlag(item, "showInputMessage")) {
       rule.prompt = DecodeSheetString(item->Attr("promptTitle"));
@@ -1919,12 +1961,12 @@ void ReadValidations(Node* worksheet, WorksheetStyles& styles, const OfficeDocum
       if (auto range = CellRange::Parse(ref)) rule.ranges.push_back(*range);
     if (rule.ranges.empty()) continue;
     if (!ReadValidationCriteria(item, doc, sheet, rule)) {
-      if (rule.prompt.empty()) continue;
+      constexpr std::string_view types[] = {"any", "list", "whole", "decimal", "textLength", "date", "time", "custom"};
+      if (!std::ranges::contains(types, rule.type_name)) rule.type_name = "unknown";
       rule.type = CellValidation::Type::kAny;
       rule.show_error = false;
     }
     rule.show_list = rule.type == CellValidation::Type::kList && !SheetFlag(item, "showDropDown");
-    if (!rule.show_error && !rule.show_list && rule.prompt.empty() && !rule.broken_list_source) continue;
     auto alert = item->Attr("errorStyle");
     if (alert == "warning") rule.alert = CellValidation::Alert::kWarning;
     if (alert == "information") rule.alert = CellValidation::Alert::kInformation;
@@ -1936,6 +1978,7 @@ void ReadValidations(Node* worksheet, WorksheetStyles& styles, const OfficeDocum
 }
 
 void ReadConditionalFormats(Node* worksheet, WorksheetStyles& styles, const OfficeDocument& doc, size_t sheet, const SheetColors& rgb) {
+  FillBrushCache brushes;
   const size_t style_count = doc.differential_styles.size();
   constexpr auto x14 = Ns::kSheet2010;
   constexpr auto xm = Ns::kExcel2006;
@@ -1953,12 +1996,12 @@ void ReadConditionalFormats(Node* worksheet, WorksheetStyles& styles, const Offi
       bool standalone = false;
       for (auto* rule : group->All(x14, "cfRule")) {
         const auto type = rule->Attr("type");
+        const auto id = base::ToLowerASCII(rule->Attr("id"));
+        standalone |= !rule->Attr("priority").empty();
         if (type != "dataBar" && type != "iconSet" && type != "colorScale") continue;
         auto* options = rule->First(x14, type);
         if (!options) continue;
-        const auto id = base::ToLowerASCII(rule->Attr("id"));
         if (type != "colorScale" && linked_ids.contains(id)) extensions.emplace(id, options);
-        else if (!rule->Attr("priority").empty()) standalone = true;
       }
       if (standalone) groups.push_back(group);
     }
@@ -1975,14 +2018,32 @@ void ReadConditionalFormats(Node* worksheet, WorksheetStyles& styles, const Offi
     size_t group_index = styles.conditional_ranges.size();
     styles.conditional_ranges.emplace_back(std::move(ranges));
     for (auto* rule : group->All(extension ? x14 : S, "cfRule")) {
-      if (extension && rule->Attr("type") != "colorScale" &&
-          ((rule->Attr("type") != "dataBar" && rule->Attr("type") != "iconSet") ||
-           linked_ids.contains(base::ToLowerASCII(rule->Attr("id"))))) continue;
+      const auto type = rule->Attr("type");
+      const bool linked = extension && linked_ids.contains(base::ToLowerASCII(rule->Attr("id")));
       ConditionalCellRule condition{};
       if (!base::StringToInt(rule->Attr("priority"), &condition.priority) || condition.priority < 1) continue;
       size_t id;
-      if (base::StringToSizeT(rule->Attr("dxfId"), &id) && id < style_count) condition.style = id;
+      if (extension) {
+        if (auto* dxf = rule->First(x14, "dxf"))
+          condition.inline_style = std::make_shared<DifferentialStyle>(ReadDifferentialStyle(dxf, rgb, brushes));
+      } else if (base::StringToSizeT(rule->Attr("dxfId"), &id) && id < style_count) condition.style = id;
       auto formulas = rule->All(extension ? xm : S, extension ? "f" : "formula");
+      const bool explainable = type == "expression" || type == "cellIs" || type == "duplicateValues" || type == "uniqueValues";
+      const bool stop_if_true = SheetFlag(rule, "stopIfTrue");
+      if (!linked) {
+        auto& info = styles.conditional_formats.emplace_back(WorksheetStyles::ConditionalFormatInfo{
+            group_index, condition.priority, stop_if_true, false, type, rule->Attr("operator")});
+        const auto* style = condition.inline_style.get();
+        if (!style && condition.style) style = &doc.differential_styles[*condition.style];
+        if (style) {
+          info.fill = style->fill;
+          info.color = style->foreground;
+        }
+        if (explainable)
+          for (const auto* node : formulas) info.formulas.push_back(node->Value());
+      }
+      if (extension && type != "expression" && type != "cellIs" && type != "colorScale" &&
+          ((type != "dataBar" && type != "iconSet") || linked)) continue;
       auto formula = [&](size_t i, std::string& out, Calculation* literal = nullptr) {
         if (i >= formulas.size()) return false;
         auto raw = formulas[i]->Value();
@@ -2003,7 +2064,6 @@ void ReadConditionalFormats(Node* worksheet, WorksheetStyles& styles, const Offi
         out = expr;
         return true;
       };
-      const auto type = rule->Attr("type");
       if (type == "timePeriod") {
         constexpr std::array<std::string_view, 10> periods{"today", "yesterday", "tomorrow", "last7Days", "lastWeek",
             "thisWeek", "nextWeek", "lastMonth", "thisMonth", "nextMonth"};
@@ -2138,11 +2198,14 @@ void ReadConditionalFormats(Node* worksheet, WorksheetStyles& styles, const Offi
         }
         if (condition.scale.size() != limits.size()) continue;
       } else continue;
-      condition.stop = SheetFlag(rule, "stopIfTrue");
+      if (!linked) styles.conditional_formats.back().supported = explainable;
+      condition.stop = stop_if_true;
       condition.range_group = group_index;
       styles.conditions.push_back(std::move(condition));
     }
   }
+  std::stable_sort(styles.conditional_formats.begin(), styles.conditional_formats.end(),
+      [](const auto& a, const auto& b) { return a.priority < b.priority; });
   std::stable_sort(styles.conditions.begin(), styles.conditions.end(),
       [](const auto& a, const auto& b) { return a.priority < b.priority; });
 }
@@ -2317,6 +2380,92 @@ bool ResolveCellLink(std::string_view ref, const OfficeDocument& doc, size_t sec
   return true;
 }
 
+namespace {
+// Resolve the value metadata index on a cell through its rich-value record,
+// structure key and relationship. Each of these indexes has a different domain.
+std::map<size_t, std::string> ReadLocalImages(Package& package, const Relationships& workbook,
+                                              const std::string& metadata_path, Node* metadata) {
+  constexpr std::string_view rich = "http://schemas.microsoft.com/office/spreadsheetml/2017/richdata";
+  constexpr std::string_view rel_ns = "http://schemas.microsoft.com/office/spreadsheetml/2022/richvaluerel";
+  auto* vm = First(metadata, S, "valueMetadata");
+  auto* types = First(metadata, S, "metadataTypes");
+  if (!vm || !types) return {};
+  auto defs = types->All(S, "metadataType");
+  auto def = std::ranges::find_if(defs, [](Node* n) { return n->Attr("name") == "XLRICHVALUE"; });
+  if (def == defs.end()) return {};
+  const size_t type_id = def - defs.begin() + 1;
+  Relationships metadata_links, data_links, images;
+  if (!package.ReadLinks(metadata_path, metadata_links)) return {};
+  auto target = [&](const Relationships& owner, std::string_view type) -> std::string {
+    for (const auto* links : {&owner, &workbook})
+      for (const auto& [id, link] : *links)
+        if (!link.external && link.type == type) return link.target;
+    return {};
+  };
+  auto data_path = target(metadata_links, "http://schemas.microsoft.com/office/2017/06/relationships/rdRichValue");
+  if (data_path.empty() || !package.ReadLinks(data_path, data_links)) return {};
+  auto structure_path = target(data_links, "http://schemas.microsoft.com/office/2017/06/relationships/rdRichValueStructure");
+  auto rel_path = target(data_links, "http://schemas.microsoft.com/office/2022/10/relationships/richValueRel");
+  if (structure_path.empty() || rel_path.empty() || !package.ReadLinks(rel_path, images)) return {};
+  auto* data = package.Part(data_path);
+  auto* structures = package.Part(structure_path);
+  auto* relations = package.Part(rel_path);
+  if (!data || data->uri != rich || data->Local() != "rvData" ||
+      !structures || structures->uri != rich || structures->Local() != "rvStructures" ||
+      !relations || relations->uri != rel_ns || relations->Local() != "richValueRels") return {};
+  std::vector<std::string> paths;
+  for (const auto& n : relations->children) if (n->uri == rel_ns && n->Local() == "rel") {
+    auto found = images.find(n->Attr("id", Ns::kOfficeRel));
+    paths.push_back(found != images.end() && found->second.Is("image") ? found->second.target : "");
+  }
+  std::vector<size_t> keys;
+  for (const auto& s : structures->children) if (s->uri == rich && s->Local() == "s") {
+    auto& key = keys.emplace_back(SIZE_MAX);
+    if (s->Attr("t") != "_localImage") continue;
+    size_t index = 0;
+    for (const auto& k : s->children) if (k->uri == rich && k->Local() == "k") {
+      if (k->Attr("n") == "_rvRel:LocalImageIdentifier" && k->Attr("t") == "i") key = index;
+      ++index;
+    }
+  }
+  std::vector<size_t> values;
+  for (const auto& rv : data->children) if (rv->uri == rich && rv->Local() == "rv") {
+    auto& image = values.emplace_back(SIZE_MAX);
+    size_t s;
+    if (!base::StringToSizeT(rv->Attr("s"), &s) || s >= keys.size() || keys[s] == SIZE_MAX) continue;
+    size_t index = 0;
+    for (const auto& v : rv->children) if (v->uri == rich && v->Local() == "v" && index++ == keys[s]) {
+      size_t n;
+      if (base::StringToSizeT(v->Value(), &n) && n < paths.size()) image = n;
+      break;
+    }
+  }
+  std::vector<size_t> future;
+  for (auto* group : metadata->All(S, "futureMetadata")) if (group->Attr("name") == "XLRICHVALUE") {
+    for (auto* bk : group->All(S, "bk")) {
+      auto& value = future.emplace_back(SIZE_MAX);
+      if (auto* list = bk->First(S, "extLst")) for (auto* ext : list->All(S, "ext"))
+        for (const auto& rvb : ext->children) if (rvb->uri == rich && rvb->Local() == "rvb") {
+          size_t n;
+          if (base::StringToSizeT(rvb->Attr("i"), &n) && n < values.size()) value = values[n];
+        }
+    }
+  }
+  std::map<size_t, std::string> result;
+  size_t index = 0;
+  for (auto* bk : vm->All(S, "bk")) {
+    ++index;  // c/@vm uses one-based indexes.
+    for (auto* rc : bk->All(S, "rc")) {
+      size_t type, n;
+      if (base::StringToSizeT(rc->Attr("t"), &type) && type == type_id &&
+          base::StringToSizeT(rc->Attr("v"), &n) && n < future.size() && future[n] < paths.size() &&
+          !paths[future[n]].empty()) result.emplace(index, paths[future[n]]);
+    }
+  }
+  return result;
+}
+}  // namespace
+
 bool Model::Workbook(Node* root) {
   std::map<unsigned, std::u16string> connection_names;
   if (!doc->opening_viewport) {
@@ -2331,8 +2480,10 @@ bool Model::Workbook(Node* root) {
       }
     }
   }
+  std::map<size_t, std::string> local_images;
   if (auto* rel = Related(links, "sheetMetadata")) {
     auto* metadata = package->Part(rel->target);
+    local_images = ReadLocalImages(*package, links, rel->target, metadata);
     auto* types = First(metadata, S, "metadataTypes");
     auto* cells = First(metadata, S, "cellMetadata");
     if (types && cells) {
@@ -2657,7 +2808,9 @@ bool Model::Workbook(Node* root) {
         if (!base::StringToSizeT(local, &tab) || tab >= tabs.size() || sheet_for_tab[tab] == SIZE_MAX) continue;
         scope = sheet_for_tab[tab];
       }
-      auto key = std::pair{scope, base::i18n::FoldCase(DecodeSheetString(name->Attr("name")))};
+      auto spelling = DecodeSheetString(name->Attr("name"));
+      if (spelling.empty()) continue;
+      auto key = std::pair{scope, base::i18n::FoldCase(spelling)};
       const auto value = name->Value();
       if (scope != SIZE_MAX && key.second == u"_xlnm.print_titles")
         print_titles[scope] = ReadPrintTitles(value, scope, *doc);
@@ -2668,10 +2821,12 @@ bool Model::Workbook(Node* root) {
       auto range = doc->TableRange(ref);
       if (!range && ResolveSheetQualifier(ref, *doc, source)) range = FixedRange(ref, source);
       if (!range) range = external_range(value);
-      if (doc->defined_ranges.try_emplace(key, range).second && !range) {
+      if (!doc->defined_ranges.try_emplace(key, range).second) continue;
+      doc->defined_name_spellings.emplace(key, std::move(spelling));
+      if (!range) {
         if (ref == "#REF!" || std::string_view(value).ends_with("!#REF!"))
           doc->broken_range_names.insert(key);
-        else if (!value.empty() && value.size() <= 32768 && !SheetFlag(name, "function") && !SheetFlag(name, "vbProcedure") &&
+        else if (!value.empty() && value.size() <= 32768 && (!SheetFlag(name, "function") || IsSheetLambdaDefinition(value)) && !SheetFlag(name, "vbProcedure") &&
                  !SheetFlag(name, "xlm"))
           doc->defined_expressions.emplace(std::move(key), value);
       }
@@ -3065,8 +3220,12 @@ bool Model::Workbook(Node* root) {
           rich = shared_strings[index];
         } else if (type == "inlineStr") rich = First(cell, S, "is");
         const bool number = type.empty() || type == "n";
+        auto local_image = local_images.end();
+        size_t vm;
+        if (!formula && cell && !local_images.empty() && base::StringToSizeT(cell->Attr("vm"), &vm))
+          local_image = local_images.find(vm);
         const bool plain_string = rich && rich->children.size() == 1 && rich->children.front()->Is(S, "t");
-        if (xml.streamed_rows && !formula && !merged_anchor && doc->blocks.size() != first_block &&
+        if (xml.streamed_rows && !formula && local_image == local_images.end() && !merged_anchor && doc->blocks.size() != first_block &&
             address != styles.active_cell && (number || type == "str" || plain_string)) {
           gfx::Range text;
           if (plain_string && type == "s") {
@@ -3190,6 +3349,14 @@ bool Model::Workbook(Node* root) {
             (type.empty() || type == "n" || type == "d" || type == "b" || type == "s" || type == "str" || type == "inlineStr");
         binding.leaves = RichLeaves(binding.rich);
         block.boolean_cell = type == "b";
+        if (local_image != local_images.end()) {
+          auto& drawing = styles.drawings.emplace_back();
+          drawing.from.cell = drawing.to.cell = address;
+          drawing.in_cell = block.cell_image = true;
+          block.editable = false;
+          if (package->Type(local_image->second) == "image/svg+xml") drawing.picture.svg_part = local_image->second;
+          else drawing.picture.part = local_image->second;
+        }
         block.error_cache = formula && type == "e";
         block.string_cache = type == "str" || type == "s" || type == "inlineStr";
         block.date_cache = formula && type == "d";
@@ -3287,6 +3454,9 @@ bool Model::Workbook(Node* root) {
         styles.row_geometry.AppendSpan(emitted + 1, default_height, default_hidden);
     };
     auto position_drawings = [&] {
+      // Worksheet drawings float over cell contents, including local images.
+      auto first_image = std::ranges::find(styles.drawings, true, &SheetDrawing::in_cell);
+      std::rotate(styles.drawings.begin(), first_image, styles.drawings.end());
       for (auto& drawing : styles.drawings) {
         if (!drawing.two_cell || !drawing.fixed_size) continue;
         drawing.original_top = styles.row_geometry.Offset(drawing.from.cell.row) + drawing.from.offset.y();
@@ -3523,6 +3693,7 @@ void Model::AddValidationInputs() {
     std::optional<CellAddress> opening;
     if (sheet == doc->opening_sheet) opening = styles.Anchor(styles.active_cell);
     for (const auto& rule : styles.validations) {
+      if (!rule.HasValidationUI()) continue;
       for (const auto& range : rule.ranges) {
         const int64_t area = int64_t(range.last.row - range.first.row + 1) *
                              (range.last.column - range.first.column + 1);
@@ -4565,10 +4736,12 @@ bool Model::ReapplySort(size_t sheet, const WorksheetStyles::Filter& filter) {
 bool Model::WriteValueFilter(const SheetValueFilter& edit) {
   if (edit.sheet >= worksheets.size()) return false;
   auto& styles = doc->worksheet_styles[edit.sheet];
-  if (edit.pivot_item) {
+  if (edit.pivot_item || edit.pivot_selection) {
     if (styles.protected_contents || doc->sheet_locked[edit.sheet]) return false;
     for (auto& report : styles.pivots) for (auto& field : report.page_fields) {
       if (field.button.range.first != edit.header) continue;
+      if (edit.pivot_selection && (report.part != edit.pivot_selection->part || field.field != edit.pivot_selection->field))
+        continue;
       auto* pivot = package->Part(report.part);
       auto* defs = First(pivot, S, "pivotFields");
       auto* pages = First(pivot, S, "pageFields");
@@ -4581,12 +4754,14 @@ bool Model::WriteValueFilter(const SheetValueFilter& edit) {
       if (!page) return false;
       size_t selected = 0;
       const WorksheetStyles::PivotTable::PageField::Item* single = nullptr;
-      bool matched = *edit.pivot_item == -1;
+      bool matched = edit.pivot_item == -1;
       for (auto& item : field.items) {
-        if (*edit.pivot_item == -1) item.selected = true;
+        if (edit.pivot_selection) item.selected = edit.pivot_selection->items.contains(item.index);
+        else if (*edit.pivot_item == -1) item.selected = true;
         else if (*edit.pivot_item == item.index) { item.selected = !item.selected; matched = true; }
         if (item.selected) { ++selected; single = &item; }
       }
+      if (edit.pivot_selection) matched = selected == edit.pivot_selection->items.size();
       if (!matched || !selected) return false;
       const bool multiple = selected > 1 && selected < field.items.size();
       for (const auto& item : field.items) {
@@ -4837,7 +5012,9 @@ bool Model::WriteValueFilter(const SheetValueFilter& edit) {
     rows.push_back(row);
     if (!styles.RowHidden(row)) continue;
     previously_hidden.insert(row);
-    if (!in_outline(row) && !styles.filtered_rows.contains(row) && !styles.uncertain_filter_rows.contains(row)) manual.insert(row);
+    const bool outside_filter = edit.previously_filtered_rows ? !std::ranges::binary_search(*edit.previously_filtered_rows, row) :
+        !styles.filtered_rows.contains(row) && !styles.uncertain_filter_rows.contains(row);
+    if (!in_outline(row) && outside_filter) manual.insert(row);
   }
   auto reset_rows = [&](auto& excluded) {
     excluded.erase(excluded.upper_bound(range.first.row), excluded.upper_bound(range.last.row));
@@ -5153,6 +5330,9 @@ bool Model::WriteSheetAction(Node* root, const DocumentEdits::SheetAction& actio
     auto* sheet = package->Part(path);
     if (!sheet || doc->sheet_locked[action.sheet] || action.destination > 1048576 ||
         !ToggleOutline(sheet, doc->worksheet_styles[action.sheet], action.kind == Kind::kRowOutline, action.destination)) return false;
+    auto& styles = doc->worksheet_styles[action.sheet];
+    auto& group = (action.kind == Kind::kRowOutline ? styles.row_outline : styles.column_outline).at(action.destination);
+    group.collapsed = !group.collapsed;
     modified.insert(path);
     return true;
   }

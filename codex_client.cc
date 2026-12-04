@@ -45,7 +45,7 @@ std::string TurnPrompt(const base::DictValue& context, const base::DictValue& ca
                        const base::DictValue& index, std::string instruction) {
   const auto& format = *context.FindString("format");
   base::DictValue location;
-  for (const char* key : {"format", "page", "slide", "worksheet", "canInsertTable", "canUpdateToc", "selectedShape", "canFillSelectedShape", "canAlignSelectedShape"}) {
+  for (const char* key : {"format", "page", "slide", "worksheet", "canInsertTable", "canUpdateToc", "selectedShape", "canFillSelectedShape", "canAlignSelectedShape", "canResizeSelectedShape"}) {
     if (const auto* value = context.Find(key)) location.Set(key, value->Clone());
   }
   const auto* selection = context.FindString("selection");

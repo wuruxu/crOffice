@@ -8,6 +8,7 @@
 #include "crOffice/engine/package.h"
 #include "crOffice/office_document.h"
 #include "media/base/video_frame.h"
+#include "media/base/video_util.h"
 #include "media/filters/memory_data_source.h"
 #include "ui/gfx/canvas.h"
 
@@ -16,7 +17,7 @@ SlideVideo::SlideVideo(base::RepeatingClosure repaint) : repaint_(std::move(repa
 SlideVideo::~SlideVideo() = default;
 
 void SlideVideo::Open(std::shared_ptr<const PackageData> source, const SlideVideoClip& clip) {
-  if (!source) return;
+  if (!source) { OnPlaybackEnded(); return; }
   position_ = start_ = clip.start;
   trim_end_ = clip.trim_end;
   volume_ = clip.volume;
@@ -105,9 +106,15 @@ void SlideVideo::OnPlaybackEnded() {
 }
 void SlideVideo::OnPlaybackError(const crplayer::PlayerError&) { OnPlaybackEnded(); }
 
-bool SlideVideo::Paint(gfx::Canvas& canvas, gfx::Size size) {
+bool SlideVideo::Paint(gfx::Canvas& canvas, gfx::Size size, bool fit) {
   if (!frame_) return false;
-  params_.dest_rect = gfx::RectF(gfx::SizeF(size));
+  gfx::Rect destination(size);
+  if (fit) {
+    auto natural = frame_->natural_size();
+    if (params_.transformation.IsOrthogonal()) natural.Transpose();
+    destination = media::ComputeLetterboxRegion(destination, natural);
+  }
+  params_.dest_rect = gfx::RectF(destination);
   renderer_.Paint(frame_, canvas.sk_canvas(), cc::PaintFlags(), params_, nullptr);
   return true;
 }
