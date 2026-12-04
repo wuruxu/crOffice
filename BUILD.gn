@@ -220,6 +220,13 @@ process_version("croffice_version") {
   ]
 }
 
+action("han_index_order") {
+  script = "engine/generate_han_index_order.py"
+  inputs = [ "//third_party/icu/source/data/unidata/FractionalUCA.txt" ]
+  outputs = [ "$target_gen_dir/engine/han_index_order.inc" ]
+  args = rebase_path(inputs + outputs, root_build_dir)
+}
+
 source_set("ooxml_engine") {
   sources = croffice_engine_sources
   if (croffice_enable_mhtml_import) {
@@ -236,6 +243,7 @@ source_set("ooxml_engine") {
   ]
   deps = [
     ":embedded_font",
+    ":han_index_order",
     ":xml_tokens",
     "//third_party/fontconfig",
     "//third_party/ots",

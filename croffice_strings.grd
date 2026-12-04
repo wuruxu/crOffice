@@ -275,6 +275,8 @@
       <message name="IDS_CROFFICE_AI_UNSUPPORTED" desc="Document editing">This instruction is unsupported or needs more detail.</message>
       <message name="IDS_CROFFICE_AI_TOO_LONG" desc="Document editing">The instruction or resulting edit is too long.</message>
       <message name="IDS_CROFFICE_AI_STALE" desc="Document editing">The editing target changed. Send the instruction again.</message>
+      <message name="IDS_CROFFICE_WORD_NO_MATCH" desc="Word search returned no text matches">No matching text was found in the search area.</message>
+      <message name="IDS_CROFFICE_SLIDE_NO_EDITS" desc="Slide script finished without requesting any edits">No slide edits were submitted.</message>
       <message name="IDS_CROFFICE_AI_UNCHANGED" desc="Document editing">The requested edit is already in place.</message>
       <message name="IDS_CROFFICE_SHEET_INVALID_NAME" desc="Worksheet creation error">Choose a valid worksheet name.</message>
       <message name="IDS_CROFFICE_SHEET_DUPLICATE_NAME" desc="Worksheet creation error">A sheet with that name already exists.</message>

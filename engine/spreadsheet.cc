@@ -463,14 +463,15 @@ void ReadSheetThreads(Package& package, const Relationships& sheet_links, const 
   constexpr std::string_view ns = "http://schemas.microsoft.com/office/spreadsheetml/2018/threadedcomments";
   constexpr std::string_view threads = "http://schemas.microsoft.com/office/2017/10/relationships/threadedComment";
   constexpr std::string_view person = "http://schemas.microsoft.com/office/2017/10/relationships/person";
-  std::map<std::string, std::u16string> people;
+  struct Person { std::u16string name, account; };
+  std::map<std::string, Person> people;
   if (!std::ranges::any_of(sheet_links, [&](const auto& entry) { return !entry.second.external && entry.second.type == threads; })) return;
   for (const auto& [rid, rel] : workbook_links) {
     if (rel.external || rel.type != person) continue;
     auto* root = package.Part(rel.target);
     if (root && root->uri == ns) for (const auto& p : root->children)
       if (p->uri == ns && p->Local() == "person")
-        people.emplace(base::ToLowerASCII(p->Attr("id")), base::UTF8ToUTF16(p->Attr("displayName")));
+        people.emplace(base::ToLowerASCII(p->Attr("id")), Person{base::UTF8ToUTF16(p->Attr("displayName")), base::UTF8ToUTF16(p->Attr("userId"))});
   }
   struct Entry { std::optional<CellAddress> cell; std::string id, date; WordComment comment; };
   std::vector<Entry> entries;
@@ -496,9 +497,27 @@ void ReadSheetThreads(Package& package, const Relationships& sheet_links, const 
       }
       Entry entry{cell, id, std::move(date), {}};
       auto author = people.find(base::ToLowerASCII(node->Attr("personId")));
-      if (author != people.end()) entry.comment.author = author->second;
+      if (author != people.end()) entry.comment.author = author->second.name;
       for (const auto& t : node->children)
         if (t->uri == ns && t->Local() == "text") entry.comment.text = DecodeSheetString(t->Value());
+      for (const auto& list : node->children) if (list->uri == ns && list->Local() == "mentions") {
+        for (const auto& mention : list->children) {
+          if (mention->uri != ns || mention->Local() != "mention") continue;
+          auto person_id = base::ToLowerASCII(mention->Attr("mentionpersonId"));
+          auto found = people.find(person_id);
+          const auto& text = entry.comment.text;
+          size_t start, length;
+          if (found == people.end() || !base::StringToSizeT(mention->Attr("startIndex"), &start) ||
+              !base::StringToSizeT(mention->Attr("length"), &length) || start >= text.size() || !length ||
+              length > text.size() - start || (text[start] >= 0xdc00 && text[start] <= 0xdfff) ||
+              (start + length < text.size() && text[start+length] >= 0xdc00 && text[start+length] <= 0xdfff)) continue;
+          auto identity = found->second.name;
+          if (!identity.empty()) identity += u" · ";
+          identity += found->second.account.empty() ? base::UTF8ToUTF16(person_id) : found->second.account;
+          entry.comment.mentions.push_back({start, length, mention->Attr("mentionId"), person_id, std::move(identity)});
+        }
+      }
+      std::ranges::stable_sort(entry.comment.mentions, {}, &WordComment::Mention::start);
       entry.comment.resolved = SheetFlag(node.get(), "done");
       if (parent.empty()) roots[*cell].push_back(entries.size());
       else children[parent].push_back(entries.size());
@@ -1406,10 +1425,18 @@ void ReadSheetDrawings(Model& model, Node* worksheet, const std::string& path, s
         d.insets = gfx::Insets::TLBR(inset("tIns", 5), inset("lIns", 10), inset("bIns", 5), inset("rIns", 10));
         d.vertical = Attr(bp, "anchor");
         d.wrap_text = Attr(bp, "wrap") != "none";
-        d.overflow_text = Attr(bp, "vertOverflow") != "clip" && Attr(bp, "vertOverflow") != "ellipsis";
+        d.text_overflow = ReadTextOverflow(bp).value_or(TextOverflow::kOverflow);
         if (body) for (auto* para : body->All(A, "p")) {
-          if (!d.runs.empty()) d.runs.emplace_back().text = u"\n";
-          d.alignment = Attr(First(para, A, "pPr"), "algn");
+          if (!d.paragraphs.empty()) d.runs.emplace_back().text = u"\n";
+          auto* paragraph_props = First(para, A, "pPr");
+          auto alignment = Attr(paragraph_props, "algn");
+          if (alignment.empty()) {
+            const auto level = Units(Attr(paragraph_props, "lvl"), 1, 0, 0, 8);
+            auto* list = First(body, A, "lstStyle");
+            alignment = Attr(First(list, A, "lvl" + std::to_string(level + 1) + "pPr"), "algn");
+            if (alignment.empty()) alignment = Attr(First(list, A, "defPPr"), "algn");
+          }
+          auto& paragraph = d.paragraphs.emplace_back(d.runs.size(), d.runs.size(), std::move(alignment));
           for (const auto& item : para->children) {
             if (item->Is(A, "br")) { d.runs.emplace_back().text = u"\n"; continue; }
             if (!item->Is(A, "r")) continue;
@@ -1423,6 +1450,7 @@ void ReadSheetDrawings(Model& model, Node* worksheet, const std::string& path, s
             if (!Attr(rp, "u").empty() && Attr(rp, "u") != "none") run.sheet_underline = SheetUnderline::kSingle;
             run.rgb = paint(First(rp, A, "solidFill"));
           }
+          paragraph.end_run = d.runs.size();
         }
       }
       styles.drawings.push_back(std::move(d));
@@ -5427,6 +5455,176 @@ bool ToggleOutline(Node* sheet, const WorksheetStyles& styles, bool rows, int su
 
 }  // namespace
 
+namespace {
+std::string ValidationAddress(CellRange r) {
+  return r.first == r.last ? r.first.Name() : r.first.Name() + ":" + r.last.Name();
+}
+
+// Keep up to four disjoint strips, in reading order, around the replacement.
+bool SubtractValidationArea(CellRange area, CellRange replace, std::vector<CellRange>& kept) {
+  const int top = std::max(area.first.row, replace.first.row), bottom = std::min(area.last.row, replace.last.row);
+  const int left = std::max(area.first.column, replace.first.column), right = std::min(area.last.column, replace.last.column);
+  if (top > bottom || left > right) {
+    kept.push_back(area);
+    return false;
+  }
+  if (area.first.row < top) kept.push_back({area.first, {top - 1, area.last.column}});
+  if (area.first.column < left) kept.push_back({{top, area.first.column}, {bottom, left - 1}});
+  if (right < area.last.column) kept.push_back({{top, right + 1}, {bottom, area.last.column}});
+  if (bottom < area.last.row) kept.push_back({{bottom + 1, area.first.column}, area.last});
+  return true;
+}
+
+bool TrimValidationRules(Node* list, Ns ns, CellRange replace) {
+  if (!list) return true;
+  bool changed = false;
+  for (auto* rule : list->All(ns, "dataValidation")) {
+    auto* extended_refs = rule->First(Ns::kExcel2006, "sqref");
+    auto refs = ns == S ? rule->Attr("sqref") : Value(extended_refs);
+    std::erase(refs, '$');
+    std::vector<CellRange> kept;
+    std::optional<CellAddress> origin;
+    bool overlaps = false;
+    for (auto token : base::SplitStringPiece(refs, base::kWhitespaceASCII, base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+      const auto area = CellRange::Parse(token);
+      if (!area) return false;
+      if (!origin) origin = area->first;
+      overlaps |= SubtractValidationArea(*area, replace, kept);
+    }
+    if (!overlaps) continue;
+    changed = true;
+    if (kept.empty()) {
+      list->Take(rule);
+      continue;
+    }
+    if (origin != kept.front().first) {
+      for (const char* key : {"formula1", "formula2"}) {
+        Node* formula = rule->First(ns, key);
+        if (ns != S) formula = First(formula, Ns::kExcel2006, "f");
+        if (formula) formula->SetText(CopyColumnFormula(formula->Value(), *origin, kept.front().first));
+      }
+    }
+    std::string remaining;
+    for (CellRange r : kept) {
+      if (!remaining.empty()) remaining += ' ';
+      remaining += ValidationAddress(r);
+    }
+    if (ns == S) rule->SetAttr("sqref", remaining);
+    else extended_refs->SetText(remaining);
+  }
+  if (changed) list->SetAttr("count", base::NumberToString(list->All(ns, "dataValidation").size()));
+  return true;
+}
+
+Node* WorksheetViewForEdit(Node* sheet, size_t window) {
+  auto* views = sheet->First(S, "sheetViews");
+  if (!views) {
+    Node* before = nullptr;
+    for (const auto& child : sheet->children) {
+      if (Namespace(child->uri) == S && !child->Is(S, "sheetPr") && !child->Is(S, "dimension")) { before = child.get(); break; }
+    }
+    views = sheet->Add("sheetViews", before);
+  }
+  return SheetViewForWindow(views, window, true);
+}
+}  // namespace
+
+bool Model::WriteListValidation(const DocumentEdits::ListValidation& edit) {
+  if (edit.sheet >= worksheets.size() || doc->sheet_locked[edit.sheet] ||
+      doc->worksheet_styles[edit.sheet].protected_contents || !edit.range.IsValid() || edit.choices.empty()) return false;
+  auto* sheet = package->Part(worksheets[edit.sheet]);
+  if (!sheet || !sheet->Is(S, "worksheet")) return false;
+  std::u16string csv;
+  for (const auto& choice : edit.choices) {
+    if (choice.empty() || std::ranges::any_of(choice, [](char16_t ch) { return ch < 32 || ch == u','; })) return false;
+    if (!csv.empty()) csv += u',';
+    for (char16_t ch : choice) {
+      if (ch == u'"') csv += u'"';
+      csv += ch;
+    }
+    if (csv.size() > 255) return false;
+  }
+  if (auto* extensions = sheet->First(S, "extLst")) {
+    for (auto* ext : extensions->All(S, "ext")) {
+      auto* rules = ext->First(Ns::kSheet2010, "dataValidations");
+      if (!TrimValidationRules(rules, Ns::kSheet2010, edit.range)) return false;
+      if (rules && rules->All(Ns::kSheet2010, "dataValidation").empty()) {
+        ext->Take(rules);
+        if (std::ranges::none_of(ext->children, [](const auto& node) { return !node->name.empty(); })) extensions->Take(ext);
+      }
+    }
+  }
+  auto* rules = sheet->First(S, "dataValidations");
+  if (!rules) {
+    constexpr std::string_view following[] = {"hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter",
+        "rowBreaks", "colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing",
+        "legacyDrawing", "legacyDrawingHF", "drawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst"};
+    Node* before = nullptr;
+    for (const auto& child : sheet->children)
+      if (Namespace(child->uri) == S && std::ranges::contains(following, child->Local())) { before = child.get(); break; }
+    rules = sheet->Add("dataValidations", before);
+  }
+  if (!TrimValidationRules(rules, S, edit.range)) return false;
+  auto* rule = rules->Add("dataValidation");
+  rule->SetAttr("type", "list");
+  rule->SetAttr("sqref", ValidationAddress(edit.range));
+  rule->SetAttr("allowBlank", edit.allow_blank ? "1" : "0");
+  rule->SetAttr("showErrorMessage", "1");
+  rule->SetAttr("errorStyle", "stop");
+  rule->Add("formula1")->SetText("\"" + EncodeSheetString(csv) + "\"");
+  rules->SetAttr("count", base::NumberToString(rules->All(S, "dataValidation").size()));
+  modified.insert(worksheets[edit.sheet]);
+  return true;
+}
+
+bool Model::WriteFreezePanes(const DocumentEdits::FreezePanes& edit) {
+  if (edit.sheet >= worksheets.size() || !doc->can_save_workbook_view || edit.rows < 0 ||
+      edit.rows >= 1048576 || edit.columns < 0 || edit.columns >= 16384) return false;
+  auto* sheet = package->Part(worksheets[edit.sheet]);
+  if (!sheet || !sheet->Is(S, "worksheet")) return false;
+  const auto& styles = doc->worksheet_styles[edit.sheet];
+  auto* view = WorksheetViewForEdit(sheet, doc->workbook_view_id);
+  auto* pane = view->First(S, "pane");
+  const bool freeze = edit.rows || edit.columns;
+  const auto origin = edit.origin.value_or(styles.pane_origin.value_or(CellAddress{1,0}));
+  const CellAddress first{std::max(edit.rows + 1, origin.row), std::max(edit.columns, origin.column)};
+  if (!CellRange{first, first}.IsValid()) return false;
+  const auto cell = styles.active_cell;
+  const bool right = edit.columns && cell.column >= edit.columns;
+  const bool bottom = edit.rows && cell.row > edit.rows;
+  const char* side = bottom ? (right ? "bottomRight" : "bottomLeft") : (right ? "topRight" : "topLeft");
+  auto previous_side = Attr(pane, "activePane");
+  if (previous_side.empty()) previous_side = "topLeft";
+  auto selections = view->All(S, "selection");
+  Node* active = nullptr;
+  for (auto* item : selections) {
+    const auto name = item->Attr("pane");
+    if (!active && (name.empty() ? "topLeft" : name) == previous_side) active = item;
+    else view->Take(item);
+  }
+  if (!active) {
+    auto* before = view->First(S, "pivotSelection");
+    active = view->Add("selection", before ? before : view->First(S, "extLst"));
+    active->SetAttr("activeCell", cell.Name());
+    active->SetAttr("sqref", cell.Name());
+  }
+  active->SetAttr("pane", side);
+  if (freeze) {
+    if (!pane) pane = view->Add("pane", view->children.front().get());
+    pane->SetAttr("state", "frozen");
+    pane->SetAttr("xSplit", base::NumberToString(edit.columns));
+    pane->SetAttr("ySplit", base::NumberToString(edit.rows));
+    pane->SetAttr("activePane", side);
+    pane->SetAttr("topLeftCell", first.Name());
+    std::erase_if(view->attrs, [](const Attribute& attr) { return attr.name == "topLeftCell" && attr.uri.empty(); });
+  } else {
+    if (pane) view->Take(pane);
+    view->SetAttr("topLeftCell", first.Name());
+  }
+  modified.insert(worksheets[edit.sheet]);
+  return true;
+}
+
 bool Model::WriteSheetAction(Node* root, const DocumentEdits::SheetAction& action) {
   using Kind = DocumentEdits::SheetAction::Kind;
   if (package->signed_package || action.sheet >= worksheets.size()) return false;
@@ -5468,14 +5666,7 @@ bool Model::WriteSheetAction(Node* root, const DocumentEdits::SheetAction& actio
       }
     } else {
       if (doc->worksheet_styles[action.sheet].chart_sheet) return false;
-      auto* views = part->First(S, "sheetViews");
-      if (!views) {
-        Node* before = nullptr;
-        for (const auto& child : part->children)
-          if (Namespace(child->uri) == S && !child->Is(S, "sheetPr") && !child->Is(S, "dimension")) { before = child.get(); break; }
-        views = part->Add("sheetViews", before);
-      }
-      auto* view = SheetViewForWindow(views, doc->workbook_view_id, true);
+      auto* view = WorksheetViewForEdit(part, doc->workbook_view_id);
       if (action.kind == Kind::kView) {
         const auto& styles = doc->worksheet_styles[action.sheet];
         constexpr std::array kinds{"normal", "pageLayout", "pageBreakPreview"};

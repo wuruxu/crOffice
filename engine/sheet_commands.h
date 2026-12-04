@@ -59,7 +59,7 @@ std::chrono::year_month_day ExcelCalendarDate(double serial, bool date1904);
 std::optional<std::string> ExcelTimestamp(double serial, bool date1904);
 std::optional<double> ExcelDateSerial(std::string_view iso, bool date1904);
 
-enum class Aggregate { kSum, kSumProduct, kMmult, kAverage, kMedian, kMin, kMax, kCount, kCountA, kCountIf, kSumIf, kCountIfs, kAbs, kSign, kRound, kRoundUp, kRoundDown, kInt, kTrunc, kMod, kPmt, kIpmt, kPpmt, kText, kLen, kTrim, kHyperlink, kFind, kSearch, kRegexTest, kRegexExtract, kRegexReplace, kSingle, kLeft, kRight, kVLookup, kHLookup, kXLookup, kIndex, kMatch, kXMatch, kFilter, kUnique, kSort, kSortBy, kSequence, kHStack, kVStack, kTranspose, kToRow, kToCol, kWrapRows, kWrapCols, kTextBefore, kTextAfter, kChooseRows, kChooseCols, kGetPivotData, kTake, kDrop, kRows, kColumns, kRow, kColumn, kIndirect, kOffset, kRange, kIndexAreas, kToday, kNow, kWorkday, kNetworkdays, kWorkdayIntl, kNetworkdaysIntl, kDate, kTime, kHour, kMinute, kSecond, kEDate, kEoMonth, kWeekday, kWeekNum, kIsoWeekNum, kSubstitute, kDay, kMonth, kYear, kMid, kReplace, kCountBlank, kAverageIf, kAverageIfs, kMaxIfs, kMinIfs, kSumIfs, kSubtotal, kAggregate, kMap, kByRow, kByCol, kXirr, kLet, kLetVariable, kTextSplit, kTextJoin, kConcat, kAnd, kOr, kNot, kFormulaText, kPhonetic, kIsBlank, kIsNumber, kIsText, kIsError, kIsNa, kIfs, kChoose, kSwitch, kIf, kIfError, kIfNa, kArithmetic, kUnevaluated };
+enum class Aggregate { kSum, kSumProduct, kMmult, kAverage, kMedian, kMin, kMax, kCount, kCountA, kCountIf, kSumIf, kCountIfs, kAbs, kSign, kRound, kRoundUp, kRoundDown, kInt, kTrunc, kMod, kPmt, kIpmt, kPpmt, kText, kLen, kTrim, kHyperlink, kFind, kSearch, kRegexTest, kRegexExtract, kRegexReplace, kSingle, kLeft, kRight, kVLookup, kHLookup, kXLookup, kIndex, kMatch, kXMatch, kFilter, kUnique, kSort, kSortBy, kSequence, kHStack, kVStack, kTranspose, kToRow, kToCol, kWrapRows, kWrapCols, kTextBefore, kTextAfter, kChooseRows, kChooseCols, kGetPivotData, kTake, kDrop, kRows, kColumns, kRow, kColumn, kIndirect, kOffset, kRange, kIndexAreas, kToday, kNow, kWorkday, kNetworkdays, kWorkdayIntl, kNetworkdaysIntl, kDate, kTime, kHour, kMinute, kSecond, kEDate, kEoMonth, kWeekday, kWeekNum, kIsoWeekNum, kSubstitute, kDay, kMonth, kYear, kMid, kReplace, kCountBlank, kAverageIf, kAverageIfs, kMaxIfs, kMinIfs, kSumIfs, kSubtotal, kAggregate, kMap, kByRow, kByCol, kScan, kReduce, kMirr, kXirr, kXnpv, kIrr, kNpv, kLet, kLetVariable, kTextSplit, kTextJoin, kConcat, kAnd, kOr, kNot, kFormulaText, kPhonetic, kIsBlank, kIsNumber, kIsText, kIsError, kIsNa, kIfs, kChoose, kSwitch, kIf, kIfError, kIfNa, kArithmetic, kUnevaluated };
 enum class SheetValue { kBlank, kNumber, kText, kDate, kOther, kError, kFormula };
 
 struct FormulaResult;
@@ -97,6 +97,7 @@ struct SheetCommand {
   std::vector<size_t> current_row_arguments;
   bool needs_reference_origin = false;
   bool variable_may_spill = false;
+  bool omitted_accumulator = false;
   bool MaySpill() const;
   std::string Formula() const;
   std::string StorageFormula() const;

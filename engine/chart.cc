@@ -657,7 +657,9 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
   auto* bars = First(plot, C, "barChart");
   if (!bars) bars = First(plot, C, "bar3DChart");
   if (!bars) bars = First(plot, C, "lineChart");
+  if (!bars) bars = First(plot, C, "line3DChart");
   if (!bars) bars = First(plot, C, "areaChart");
+  if (!bars) bars = First(plot, C, "area3DChart");
   if (!bars) bars = First(plot, C, "pieChart");
   if (!bars) bars = First(plot, C, "pie3DChart");
   if (!bars) bars = First(plot, C, "ofPieChart");
@@ -667,8 +669,10 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
   if (!bars) bars = First(plot, C, "radarChart");
   if (!bars) bars = First(plot, C, "stockChart");
   if (!bars) bars = First(plot, C, "surfaceChart");
+  if (!bars) bars = First(plot, C, "surface3DChart");
   if (!bars) return {};
-  const bool surface = bars->Is(C, "surfaceChart");
+  const bool surface3d = bars->Is(C, "surface3DChart");
+  const bool surface = surface3d || bars->Is(C, "surfaceChart");
   const bool stock = bars->Is(C, "stockChart");
   const bool three_d = bars->Is(C, "bar3DChart");
   auto direction = Attr(First(bars, C, "barDir"), "val");
@@ -676,12 +680,15 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
   const bool bubble = bars->Is(C, "bubbleChart");
   const bool scatter = bubble || bars->Is(C, "scatterChart");
   const bool radar = bars->Is(C, "radarChart");
-  const bool line = surface || stock || radar || scatter || bars->Is(C, "lineChart");
+  const bool line3d = bars->Is(C, "line3DChart");
+  const bool line = line3d || surface || stock || radar || scatter || bars->Is(C, "lineChart");
   const bool doughnut = bars->Is(C, "doughnutChart");
   const bool split_pie = bars->Is(C, "ofPieChart");
   const bool pie3d = bars->Is(C, "pie3DChart");
   const bool pie = doughnut || split_pie || pie3d || bars->Is(C, "pieChart");
-  const bool area = bars->Is(C, "areaChart");
+  const bool area3d = bars->Is(C, "area3DChart");
+  const bool series3d = area3d || line3d;
+  const bool area = area3d || bars->Is(C, "areaChart");
   if (!pie && !line && !area && direction != "bar" && direction != "col") return {};
   auto grouping = Attr(bars->First(C, "grouping"), "val");
   int chart_style = 0;
@@ -714,19 +721,27 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
       if (fill) if (auto rgb = color(fill, index % 6)) config.band_colors.emplace(index, *rgb);
     }
   }
-  if (three_d) {
+  if (three_d || surface3d || series3d) {
     auto* view = First(chart, C, "view3D");
     auto read = [&](Node* owner, const char* name, int fallback, int low, int high) {
       return Units(Attr(First(owner, C, name), "val"), 1, fallback, low, high);
     };
-    auto& camera = result->bar_view.emplace();
+    OfficeChart::ChartView3D& camera = series3d ? static_cast<OfficeChart::ChartView3D&>(result->series_view.emplace()) :
+        surface3d ? result->surface->camera.emplace() : result->bar_view.emplace();
     camera.rotation_x = read(view, "rotX", 15, -90, 90);
     camera.rotation_y = read(view, "rotY", 20, 0, 360);
     camera.depth = read(view, "depthPercent", 100, 20, 2000);
-    camera.gap = read(bars, "gapDepth", 150, 0, 500);
+    camera.height = read(view, "hPercent", 100, 5, 500);
     const auto axes = Attr(First(view, C, "rAngAx"), "val");
     camera.perspective = axes == "0" || axes == "false" ? read(view, "perspective", 30, 0, 240) : 0;
-    camera.series_in_depth = grouping == "standard";
+    if (series3d) {
+      result->series_view->gap = read(bars, "gapDepth", 150, 0, 500);
+      result->series_view->ribbon = line3d;
+    }
+    if (result->bar_view) {
+      result->bar_view->gap = read(bars, "gapDepth", 150, 0, 500);
+      result->bar_view->series_in_depth = grouping == "standard";
+    }
   }
   result->plot_layout = ReadManualLayout(plot);
   result->line = line || area;
@@ -941,10 +956,10 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
   result->category_tick = tick(category_axis);
   result->value_tick = tick(axis);
   result->minor_tick = tick(axis, "minorTickMark");
-  if (result->surface) for (auto* axis_ref : bars->All(C, "axId"))
+  if (surface || series3d) for (auto* axis_ref : bars->All(C, "axId"))
     for (auto* series_axis : plot->All(C, "serAx"))
       if (axis_ref->Attr("val") == Attr(series_axis->First(C, "axId"), "val"))
-        result->surface->reverse_series = reversed(series_axis);
+        (series3d ? result->series_view->reverse_series : result->surface->reverse_series) = reversed(series_axis);
   result->reverse_categories = reversed(category_axis);
   result->reverse_values = reversed(axis);
   auto stroke = [&](Node* owner, uint32_t fallback, const OfficeChart::Stroke* inherited = nullptr,
@@ -1114,8 +1129,10 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
         d.label_offset_percent = percent;
     }
     unsigned interval;
-    if (base::StringToUint(Attr(First(axis_node, C, "tickLblSkip"), "val"), &interval) && interval)
+    if (base::StringToUint(Attr(First(axis_node, C, "tickLblSkip"), "val"), &interval) && interval) {
+      d.explicit_label_interval = true;
       d.label_interval = interval;
+    }
     if (base::StringToUint(Attr(First(axis_node, C, "tickMarkSkip"), "val"), &interval) && interval)
       d.tick_interval = interval;
     return d;
@@ -1232,7 +1249,7 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
   for (auto* group : groups) {
     const bool xy = group->Is(C, "scatterChart") || group->Is(C, "bubbleChart");
     const bool prices = group == price_group;
-    const bool line_group = surface || prices || radar || xy || group->Is(C, "lineChart");
+    const bool line_group = line3d || surface || prices || radar || xy || group->Is(C, "lineChart");
     const auto scatter_style = Attr(First(group, C, "scatterStyle"), "val");
     auto [group_category, value_axis] = axis_pair(group, xy);
     if (xy && (!group_category || !value_axis || group_category == value_axis)) continue;
@@ -1324,7 +1341,7 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
     result->groups.push_back({Attr(First(group_category, C, "axId"), "val"),
         Attr(First(value_axis, C, "axId"), "val"), line_group, secondary, stack,
         Units(Attr(First(group, C, "gapWidth"), "val"), 1, 150, 0, 500),
-        Units(Attr(First(group, C, "overlap"), "val"), 1, stack == Grouping::kClustered ? 0 : 100, -100, 100), group->Is(C, "areaChart"), xy});
+        Units(Attr(First(group, C, "overlap"), "val"), 1, stack == Grouping::kClustered ? 0 : 100, -100, 100), group->Is(C, "areaChart") || group->Is(C, "area3DChart"), xy});
     auto series = group->All(C, "ser");
     std::stable_sort(series.begin(), series.end(), [](Node* a, Node* b) {
       return Units(Attr(a->First(C, "order"), "val"), 1, 0, 0, INT_MAX) <
@@ -1441,10 +1458,19 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
           item.shadow = ReadDrawingShadow(shadow, color(shadow, accent));
       }
       auto* fill = First(line_group && !bubble && result->radar != OfficeChart::Radar::kFilled ? First(props, A, "ln") : props, A, "solidFill");
+      if (line3d && First(props, A, "solidFill")) fill = First(props, A, "solidFill");
       item.rgb = series_color(color_index, std::max(last_style_index, series_count - 1));
-      const bool no_fill = First(props, A, "noFill") && (group->Is(C, "barChart") || three_d || pie || bubble);
-      if ((group->Is(C, "barChart") || three_d) && First(props, A, "ln"))
+      const bool no_fill = First(props, A, "noFill") && (group->Is(C, "barChart") || line3d || three_d || pie || bubble);
+      if ((group->Is(C, "barChart") || line3d || three_d) && First(props, A, "ln"))
         item.bar_outline = stroke(ser, item.rgb, nullptr, accent);
+      using FillSource = OfficeChart::Series::FillSource;
+      if (no_fill) item.fill_source = FillSource::kNone;
+      else if (auto* theme = First(fill, A, "schemeClr")) {
+        item.fill_source = FillSource::kTheme;
+        item.fill_theme = theme->Attr("val");
+      } else if (First(fill, A, "srgbClr")) item.fill_source = FillSource::kRgb;
+      else if (fill || First(props, A, "gradFill") || First(props, A, "pattFill") || First(props, A, "blipFill") || First(props, A, "grpFill"))
+        item.fill_source = FillSource::kOther;
       if (no_fill) item.rgb = item.negative_fill = SK_ColorTRANSPARENT;
       else if (fill) item.rgb = color(fill, accent).value_or(item.rgb);
       if (!radar && !pie) for (auto* error : ser->All(C, "errBars")) {
@@ -1512,7 +1538,7 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
           trend.line = stroke(entry, item.rgb);
         }
       }
-      if ((group->Is(C, "areaChart") || result->radar == OfficeChart::Radar::kFilled) && First(props, A, "noFill")) item.rgb = SK_ColorTRANSPARENT;
+      if ((group->Is(C, "areaChart") || group->Is(C, "area3DChart") || result->radar == OfficeChart::Radar::kFilled) && First(props, A, "noFill")) item.rgb = SK_ColorTRANSPARENT;
       if (bubble || three_d || group->Is(C, "barChart")) {
         auto invert = [](Node* parent) -> std::optional<bool> {
           auto* flag = parent->First(C, "invertIfNegative");
@@ -2015,7 +2041,8 @@ bool OfficeChart::Series::UpdateWaterfallBases() {
   return true;
 }
 
-OfficeChart OfficeDocument::ResolveSheetChart(const OfficeChart& source, bool include_hidden) const {
+OfficeChart OfficeDocument::ResolveSheetChart(const OfficeChart& source, bool include_hidden, std::vector<size_t>* source_indices) const {
+  if (source_indices) source_indices->clear();
   OfficeChart chart = source;
   chart.date1904 = date1904;
   if (opening_viewport) return chart;
@@ -2330,6 +2357,7 @@ OfficeChart OfficeDocument::ResolveSheetChart(const OfficeChart& source, bool in
   std::set<size_t> split_points;
   for (size_t i = 0; i < visible.size(); ++i) {
     if (!visible[i]) continue;
+    if (source_indices) source_indices->push_back(i);
     if (chart.pie) keep_legend_entry(i, kept);
     if (chart.pie_split && chart.pie_split->points.contains(i)) split_points.insert(kept);
     if (chart.default_categories) chart.categories[kept] = base::NumberToString16(kept + 1);

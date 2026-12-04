@@ -574,7 +574,7 @@ std::optional<std::u16string> WordPropertyField::FormatClock(base::Time instant)
   icu::Locale locale(language.empty() ? nullptr : language.c_str());
   const char* calendar_name = calendar == "h" ? (std::string_view(locale.getLanguage()) == "he" ? "hebrew" : "islamic-civil")
                               : calendar == "s" ? "indian" : "gregorian";
-  if (!calendar.empty() || (clock != Clock::kSaved && clock != Clock::kCreated))
+  if (!calendar.empty() || (clock != Clock::kSaved && clock != Clock::kCreated && clock != Clock::kPrinted))
     locale.setKeywordValue("calendar", calendar_name, status);
   const auto pattern = WordDatePattern(picture, false);
   if (!picture.empty() && pattern.empty()) return {};

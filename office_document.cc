@@ -214,9 +214,10 @@ bool IsTrailSurrogate(char16_t c) {
 }
 
 std::u16string BulletNumber(int value, const std::string& type) {
-  if (type == "arabicDbPlain") {
+  if (type == "arabicDbPlain" || type == "arabicDbPeriod") {
     auto number = base::NumberToString16(value);
     for (auto& ch : number) ch = u'０' + (ch - u'0');
+    if (type == "arabicDbPeriod") number += u'．';
     return number;
   }
   if (type == "circleNumDbPlain" && value > 0 && value <= 50) {
@@ -224,7 +225,10 @@ std::u16string BulletNumber(int value, const std::string& type) {
                            value <= 35 ? u'㉑' + value - 21 : u'㊱' + value - 36;
     return std::u16string(1, digit);
   }
-  if (type == "ea1ChsPlain") {
+  if (type == "ea1ChsPlain" || type == "ea1ChsPeriod" || type == "ea1ChtPlain" ||
+      type == "ea1ChtPeriod" || type == "ea1JpnChsDbPeriod" || type == "ea1JpnKorPlain" || type == "ea1JpnKorPeriod") {
+    const bool japanese = type.starts_with("ea1Jpn");
+    const bool traditional = type.starts_with("ea1Cht");
     constexpr std::u16string_view digits = u"零一二三四五六七八九";
     constexpr std::u16string_view units = u" 十百千";
     const auto decimal = base::NumberToString16(value);
@@ -234,17 +238,19 @@ std::u16string BulletNumber(int value, const std::string& type) {
       const int n = decimal[i] - u'0';
       const size_t power = decimal.size() - i - 1;
       if (n) {
-        if (zero) result += digits[0];
-        if (n != 1 || power % 4 != 1 || !result.empty()) result += digits[n];
+        if (zero && !japanese) result += digits[0];
+        if (!(n == 1 && (japanese ? power % 4 != 0 : power % 4 == 1 && result.empty()))) result += digits[n];
         if (power % 4) result += units[power % 4];
         group = true;
       }
       zero = !n;
       if (power % 4 == 0 && power && group) {
-        result += power == 4 ? u'万' : u'亿';
+        result += power == 4 ? (traditional ? u'萬' : u'万') : (traditional || japanese ? u'億' : u'亿');
         group = false;
       }
     }
+    if (type == "ea1JpnChsDbPeriod") result += u'．';
+    else if (type.ends_with("Period")) result += u'.';
     return result;
   }
   const std::string_view format = type.starts_with("romanUc") ? "upperRoman" : type.starts_with("romanLc") ? "lowerRoman" :
@@ -955,7 +961,7 @@ void OfficeDocument::UpdateWordFields(bool layout_results_changed, bool clocks_o
         text = &*word_count;
       } else if (field.clock != WordPropertyField::Clock::kNone || field.condition) {
         if (field.condition && (clocks_only || field.condition->UsesPage())) continue;
-        if (field.metadata_time.is_null() && (field.clock == WordPropertyField::Clock::kCreated ||
+        if (field.metadata_time.is_null() && (field.clock == WordPropertyField::Clock::kCreated || field.clock == WordPropertyField::Clock::kPrinted ||
             (field.clock == WordPropertyField::Clock::kSaved && last_word_save.is_null()))) continue;
         auto [it, inserted] = results.try_emplace(&field);
         if (inserted) it->second = field.condition ? evaluate(*field.condition) : field.FormatClock(

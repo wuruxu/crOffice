@@ -297,7 +297,7 @@ std::string RewriteFormula(std::string_view formula, CellAddress master, CellAdd
           continue;
         }
         constexpr std::string_view functions[] = {"_xlfn._xlws.FILTER", "_xlfn._xlws.SORT", "_xlfn.XMATCH", "_xlfn.FORMULATEXT", "_xlfn.MAXIFS", "_xlfn.MINIFS",
-            "_xlfn.ISOWEEKNUM", "_xlfn.CONCAT", "_xlfn.WORKDAY.INTL", "_xlfn.NETWORKDAYS.INTL", "_xlfn.TEXTJOIN", "_xlfn.TEXTSPLIT", "_xlfn.LET", "_xlfn.MAP", "_xlfn.BYROW", "_xlfn.BYCOL", "_xlfn.LAMBDA", "_xlfn.AGGREGATE", "_xlfn.UNIQUE", "_xlfn.SORTBY", "_xlfn.SEQUENCE", "_xlfn.HSTACK", "_xlfn.VSTACK", "_xlfn.TOROW", "_xlfn.TOCOL", "_xlfn.WRAPROWS", "_xlfn.WRAPCOLS", "_xlfn.TEXTBEFORE", "_xlfn.TEXTAFTER", "_xlfn.CHOOSEROWS", "_xlfn.CHOOSECOLS", "_xlfn.TAKE", "_xlfn.DROP", "_xlfn.IFS", "_xlfn.SWITCH", "_xlfn.IFNA", "_xlfn.XLOOKUP", "_xlfn.REGEXTEST", "_xlfn.REGEXEXTRACT", "_xlfn.REGEXREPLACE"};
+            "_xlfn.ISOWEEKNUM", "_xlfn.CONCAT", "_xlfn.WORKDAY.INTL", "_xlfn.NETWORKDAYS.INTL", "_xlfn.TEXTJOIN", "_xlfn.TEXTSPLIT", "_xlfn.LET", "_xlfn.MAP", "_xlfn.SCAN", "_xlfn.REDUCE", "_xlfn.BYROW", "_xlfn.BYCOL", "_xlfn.LAMBDA", "_xlfn.AGGREGATE", "_xlfn.UNIQUE", "_xlfn.SORTBY", "_xlfn.SEQUENCE", "_xlfn.HSTACK", "_xlfn.VSTACK", "_xlfn.TOROW", "_xlfn.TOCOL", "_xlfn.WRAPROWS", "_xlfn.WRAPCOLS", "_xlfn.TEXTBEFORE", "_xlfn.TEXTAFTER", "_xlfn.CHOOSEROWS", "_xlfn.CHOOSECOLS", "_xlfn.TAKE", "_xlfn.DROP", "_xlfn.IFS", "_xlfn.SWITCH", "_xlfn.IFNA", "_xlfn.XLOOKUP", "_xlfn.REGEXTEST", "_xlfn.REGEXEXTRACT", "_xlfn.REGEXREPLACE"};
         bool rewritten = false;
         for (auto stored : functions) {
           const auto name = stored.substr(stored.starts_with("_xlfn._xlws.") ? 12 : 6);
@@ -562,9 +562,9 @@ std::string SheetCommand::StorageFormula() const {
 }
 
 bool SheetCommand::MaySpill() const {
-  if (operation == Aggregate::kMap || operation == Aggregate::kByRow || operation == Aggregate::kByCol || operation == Aggregate::kMmult) return true;
+  if (operation == Aggregate::kScan || operation == Aggregate::kMap || operation == Aggregate::kByRow || operation == Aggregate::kByCol || operation == Aggregate::kMmult) return true;
   if (operation == Aggregate::kLetVariable) return variable_may_spill;
-  if (operation == Aggregate::kLet && !arguments.empty())
+  if ((operation == Aggregate::kLet || operation == Aggregate::kReduce) && !arguments.empty())
     return std::get<Subexpression>(arguments.back())->MaySpill();
   if ((operation == Aggregate::kVLookup || operation == Aggregate::kHLookup) && !arguments.empty()) {
     if (auto* literal = std::get_if<ArrayArgument>(&arguments.front())) return (*literal)->cells.size() > 1;
@@ -676,8 +676,14 @@ std::string SheetCommand::Formula() const {
     case Aggregate::kSubtotal:
     case Aggregate::kAggregate:
     case Aggregate::kLet:
+    case Aggregate::kScan:
+    case Aggregate::kReduce:
+    case Aggregate::kMirr:
     case Aggregate::kMap:
     case Aggregate::kByCol:
+    case Aggregate::kNpv:
+    case Aggregate::kIrr:
+    case Aggregate::kXnpv:
     case Aggregate::kXirr:
     case Aggregate::kByRow:
     case Aggregate::kLetVariable:
@@ -883,7 +889,8 @@ std::optional<Aggregate> FunctionName(std::string_view name) {
                           {"TIME", Aggregate::kTime}, {"HOUR", Aggregate::kHour}, {"MINUTE", Aggregate::kMinute}, {"SECOND", Aggregate::kSecond}, {"EDATE", Aggregate::kEDate}, {"EOMONTH", Aggregate::kEoMonth}, {"WEEKDAY", Aggregate::kWeekday}, {"WEEKNUM", Aggregate::kWeekNum}, {"ISOWEEKNUM", Aggregate::kIsoWeekNum}, {"_xlfn.ISOWEEKNUM", Aggregate::kIsoWeekNum}, {"SUBSTITUTE", Aggregate::kSubstitute}, {"DAY", Aggregate::kDay}, {"MONTH", Aggregate::kMonth}, {"YEAR", Aggregate::kYear},
                           {"TEXTSPLIT", Aggregate::kTextSplit}, {"_xlfn.TEXTSPLIT", Aggregate::kTextSplit},
                           {"CONCAT", Aggregate::kConcat}, {"_xlfn.CONCAT", Aggregate::kConcat}, {"TEXTJOIN", Aggregate::kTextJoin}, {"_xlfn.TEXTJOIN", Aggregate::kTextJoin},
-                          {"MAP", Aggregate::kMap}, {"_xlfn.MAP", Aggregate::kMap}, {"BYCOL", Aggregate::kByCol}, {"_xlfn.BYCOL", Aggregate::kByCol}, {"XIRR", Aggregate::kXirr}, {"BYROW", Aggregate::kByRow}, {"_xlfn.BYROW", Aggregate::kByRow},
+                          {"SCAN", Aggregate::kScan}, {"_xlfn.SCAN", Aggregate::kScan}, {"REDUCE", Aggregate::kReduce}, {"_xlfn.REDUCE", Aggregate::kReduce},
+                          {"MIRR", Aggregate::kMirr}, {"MAP", Aggregate::kMap}, {"_xlfn.MAP", Aggregate::kMap}, {"BYCOL", Aggregate::kByCol}, {"_xlfn.BYCOL", Aggregate::kByCol}, {"IRR", Aggregate::kIrr}, {"NPV", Aggregate::kNpv}, {"XIRR", Aggregate::kXirr}, {"XNPV", Aggregate::kXnpv}, {"BYROW", Aggregate::kByRow}, {"_xlfn.BYROW", Aggregate::kByRow},
                           {"LET", Aggregate::kLet}, {"_xlfn.LET", Aggregate::kLet},
                           {"AGGREGATE", Aggregate::kAggregate}, {"_xlfn.AGGREGATE", Aggregate::kAggregate},
                           {"TEXT", Aggregate::kText}, {"LEFT", Aggregate::kLeft}, {"RIGHT", Aggregate::kRight}, {"MID", Aggregate::kMid}, {"REPLACE", Aggregate::kReplace}, {"_xlfn.SINGLE", Aggregate::kSingle}, {"REGEXREPLACE", Aggregate::kRegexReplace}, {"_xlfn.REGEXREPLACE", Aggregate::kRegexReplace}, {"REGEXEXTRACT", Aggregate::kRegexExtract}, {"_xlfn.REGEXEXTRACT", Aggregate::kRegexExtract}, {"REGEXTEST", Aggregate::kRegexTest}, {"_xlfn.REGEXTEST", Aggregate::kRegexTest}, {"FIND", Aggregate::kFind}, {"SEARCH", Aggregate::kSearch}, {"HYPERLINK", Aggregate::kHyperlink}, {"LEN", Aggregate::kLen}, {"TRIM", Aggregate::kTrim}, {"MOD", Aggregate::kMod}, {"PMT", Aggregate::kPmt}, {"IPMT", Aggregate::kIpmt}, {"PPMT", Aggregate::kPpmt}, {"ABS", Aggregate::kAbs}, {"SIGN", Aggregate::kSign}, {"ROUND", Aggregate::kRound}, {"ROUNDUP", Aggregate::kRoundUp}, {"ROUNDDOWN", Aggregate::kRoundDown}, {"INT", Aggregate::kInt}, {"TRUNC", Aggregate::kTrunc}, {"COUNTBLANK", Aggregate::kCountBlank}, {"AVERAGEIFS", Aggregate::kAverageIfs},
@@ -1244,7 +1251,8 @@ std::optional<SheetCommand> ParseExpression(std::string_view expression, const O
         return true;
       }
       auto function = FunctionName(input.substr(0, end));
-      const bool mapping = function == Aggregate::kMap || function == Aggregate::kByRow || function == Aggregate::kByCol;
+      const bool fold = function == Aggregate::kScan || function == Aggregate::kReduce;
+      const bool mapping = fold || function == Aggregate::kMap || function == Aggregate::kByRow || function == Aggregate::kByCol;
       if (!function || mapping) {
         auto token = input.substr(0, end);
         auto signature = suffix;
@@ -1256,7 +1264,10 @@ std::optional<SheetCommand> ParseExpression(std::string_view expression, const O
         if (mapping) {
           if (!FormulaArguments(suffix, arguments)) return false;
           input = suffix;
-          if (arguments.size() < 2 || (function != Aggregate::kMap && arguments.size() != 2)) return invalid();
+          if (fold && arguments.size() == 2) arguments.insert(arguments.begin(), std::string_view());
+          if (arguments.size() < 2 || (fold ? arguments.size() != 3 : function != Aggregate::kMap && arguments.size() != 2))
+            return invalid();
+          if (fold && arguments[1].empty()) return invalid();
           const auto lambda = arguments.back();
           arguments.pop_back();
           const auto open = lambda.find('(');
@@ -1299,6 +1310,7 @@ std::optional<SheetCommand> ParseExpression(std::string_view expression, const O
         if (immediate && names->locals) bindings = *names->locals;
         std::set<std::u16string> declared;
         SheetCommand call{function.value_or(Aggregate::kLet), {}, {}, {}};
+        call.omitted_accumulator = fold && arguments.front().empty();
         for (size_t i = 0; i < parameters.size(); ++i) {
           auto parameter = parameters[i];
           if (base::StartsWith(parameter, "_xlpm.", base::CompareCase::INSENSITIVE_ASCII)) parameter.remove_prefix(6);
@@ -1318,7 +1330,8 @@ std::optional<SheetCommand> ParseExpression(std::string_view expression, const O
           else {
             SheetCommand variable{Aggregate::kLetVariable, {}, {}, {}};
             variable.arguments.emplace_back(slot);
-            variable.variable_may_spill = mapping ? function != Aggregate::kMap : arg->MaySpill();
+            variable.variable_may_spill = fold ? (i == 0 && function == Aggregate::kReduce && arg->MaySpill()) :
+                mapping ? function != Aggregate::kMap : arg->MaySpill();
             bindings.insert_or_assign(key, MakeFormulaNode(std::move(variable)));
           }
           call.arguments.emplace_back(MakeFormulaNode(std::move(*arg)));
@@ -1454,7 +1467,14 @@ std::optional<SheetCommand> ParseExpression(std::string_view expression, const O
         const bool omitted_extent = offset && call.arguments.size() >= 3 && part.empty();
         const bool sort = *function == Aggregate::kSort;
         const bool sort_by = *function == Aggregate::kSortBy;
+        const bool mirr = *function == Aggregate::kMirr;
+        if (mirr && (part.empty() || argument_count > 3 || (c == ')' && argument_count != 3))) return false;
+        const bool npv = *function == Aggregate::kNpv, irr = *function == Aggregate::kIrr;
+        if ((npv || irr) && (part.empty() || argument_count > (npv ? 255u : 2u) ||
+            (npv && c == ')' && argument_count < 2))) return false;
+        const bool xnpv = *function == Aggregate::kXnpv;
         const bool xirr = *function == Aggregate::kXirr;
+        if (xnpv && (part.empty() || argument_count > 3 || (c == ')' && argument_count != 3))) return false;
         if (xirr && (part.empty() || argument_count > 3 || (c == ')' && argument_count < 2))) return false;
         const bool matrix = *function == Aggregate::kMmult;
         if (matrix && (part.empty() || (c == ')' ? argument_count != 2 : argument_count != 1))) return false;
@@ -1553,15 +1573,15 @@ std::optional<SheetCommand> ParseExpression(std::string_view expression, const O
           }
         } else if ((split || slice || flatten || wrap || text_part) && index && part.empty()) {
           call.arguments.emplace_back(std::string());
-        } else if ((xirr && index == 2) || text_part || ((flatten || wrap) && index)) {
+        } else if ((mirr && index) || (xirr && index == 2) || (irr && index == 1) || ((xnpv || npv) && !index) || text_part || ((flatten || wrap) && index)) {
           auto option = ParseExpression(part, doc, sheet, true, depth + 1, origin, true, true, reusable, copy_references, names);
           if (!option) return false;
           call.arguments.emplace_back(MakeFormulaNode(std::move(*option)));
-        } else if ((*function == Aggregate::kMedian || concat || stack || (split && (index == 1 || index == 2)) || dimensions || matrix || xirr || (slice && !index) || (aggregate && index == 2)) && part.starts_with('{')) {
+        } else if ((*function == Aggregate::kMedian || concat || stack || (split && (index == 1 || index == 2)) || dimensions || matrix || xirr || xnpv || mirr || irr || npv || (slice && !index) || (aggregate && index == 2)) && part.starts_with('{')) {
           auto literal = ReadArrayConstant(part);
           if (!literal) return false;
           call.arguments.emplace_back(std::move(literal));
-        } else if (concat || stack || (split && (index == 1 || index == 2)) || dimensions || matrix || xirr || (slice && !index) || (join && index != 1) || (aggregate && index >= 2)) {
+        } else if (concat || stack || (split && (index == 1 || index == 2)) || dimensions || matrix || xirr || xnpv || mirr || irr || npv || (slice && !index) || (join && index != 1) || (aggregate && index >= 2)) {
           auto arg = ParseExpression(part, doc, sheet, true, depth + 1, origin, true, true, reusable, copy_references, names);
           if (!arg) return false;
           if (arg->arguments.size() == 1 && (std::holds_alternative<SheetCommand::RangeArgument>(arg->arguments.front()) ||
@@ -3357,7 +3377,8 @@ Calculation OfficeDocument::EvaluateSheetFormula(size_t section, const SheetComm
       if (array) *array = it->second->array;
       return it->second->scalar;
     }
-    if (cmd.operation == Aggregate::kMap || cmd.operation == Aggregate::kByRow || cmd.operation == Aggregate::kByCol) {
+    const bool scan_values = cmd.operation == Aggregate::kScan, reduce = cmd.operation == Aggregate::kReduce;
+    if (scan_values || reduce || cmd.operation == Aggregate::kMap || cmd.operation == Aggregate::kByRow || cmd.operation == Aggregate::kByCol) {
       const bool by_column = cmd.operation == Aggregate::kByCol;
       const bool by_row = cmd.operation == Aggregate::kByRow;
       const size_t count = cmd.arguments.size() / 2;
@@ -3381,6 +3402,34 @@ Calculation OfficeDocument::EvaluateSheetFormula(size_t section, const SheetComm
       for (size_t i = 0; i < count; ++i)
         bindings[size_t(std::get<double>(cmd.arguments[2*i]))] = &parameters[i];
       base::AutoReset scope(&locals, std::move(bindings));
+      if (scan_values || reduce) {
+        auto& accumulator = parameters[0];
+        accumulator.scalar = inputs[0].values.front();
+        if (inputs[0].values.size() > 1) accumulator.array = std::move(inputs[0]);
+        const auto& input = inputs[1];
+        size_t begin = 0;
+        if (reduce && cmd.omitted_accumulator) accumulator.scalar = input.values[begin++];
+        DocumentEdits::LookupArray output{input.columns, {}};
+        if (scan_values && array) output.values.reserve(input.values.size());
+        Calculation first;
+        const auto& body = *std::get<SheetCommand::Subexpression>(cmd.arguments.back());
+        for (size_t i = begin; i < input.values.size(); ++i) {
+          if (++visits > 4 * kMaxDocumentBlocks) return {};
+          parameters[1].scalar = input.values[i];
+          DocumentEdits::LookupArray nested;
+          auto next = self(self, current_sheet, body, depth + 1, false, nullptr, &nested);
+          if (!next) return {};
+          if (scan_values && nested.values.size() > 1) return FormulaResult{"#CALC!"};
+          accumulator.scalar = std::move(next);
+          accumulator.array = std::move(nested);
+          if (scan_values) {
+            if (!first) first = accumulator.scalar;
+            if (array) output.values.push_back(*accumulator.scalar);
+          }
+        }
+        if (array) *array = scan_values ? std::move(output) : std::move(accumulator.array);
+        return scan_values ? first : accumulator.scalar;
+      }
       DocumentEdits::LookupArray output{by_row ? 1 : width, {}};
       for (size_t row = 0; row < (by_column ? 1 : rows); ++row) for (int col = 0; col < output.columns; ++col) {
         if (++visits > 4 * kMaxDocumentBlocks) return {};
@@ -4572,7 +4621,10 @@ Calculation OfficeDocument::EvaluateSheetFormula(size_t section, const SheetComm
     const bool wrap = cmd.operation == Aggregate::kWrapRows || cmd.operation == Aggregate::kWrapCols;
     const bool matrix = cmd.operation == Aggregate::kMmult;
     const bool xirr = cmd.operation == Aggregate::kXirr;
-    if (matrix || xirr || wrap || flatten || choose_axes || transpose || split || dimensions || stack || slicing || cmd.operation == Aggregate::kXLookup || cmd.operation == Aggregate::kMatch || cmd.operation == Aggregate::kXMatch) {
+    const bool xnpv = cmd.operation == Aggregate::kXnpv;
+    const bool mirr = cmd.operation == Aggregate::kMirr;
+    const bool npv = cmd.operation == Aggregate::kNpv, irr = cmd.operation == Aggregate::kIrr;
+    if (matrix || xirr || xnpv || mirr || irr || npv || wrap || flatten || choose_axes || transpose || split || dimensions || stack || slicing || cmd.operation == Aggregate::kXLookup || cmd.operation == Aggregate::kMatch || cmd.operation == Aggregate::kXMatch) {
       if (dimensions) {
         if (cmd.arguments.size() != 1) return {};
         if (const auto* literal = std::get_if<SheetCommand::ArrayArgument>(&cmd.arguments.front())) {
@@ -4582,7 +4634,7 @@ Calculation OfficeDocument::EvaluateSheetFormula(size_t section, const SheetComm
       }
       const bool xmatch = cmd.operation == Aggregate::kXMatch;
       const bool match = cmd.operation != Aggregate::kXLookup;
-      if (!wrap && !flatten && !choose_axes && !transpose && !split && !dimensions && !slicing && !stack && match && (cmd.arguments.size() < 2 || cmd.arguments.size() > (xmatch ? 4u : 3u))) return {};
+      if (!mirr && !npv && !irr && !wrap && !flatten && !choose_axes && !transpose && !split && !dimensions && !slicing && !stack && match && (cmd.arguments.size() < 2 || cmd.arguments.size() > (xmatch ? 4u : 3u))) return {};
       if (!match && (cmd.arguments.size() < 3 || cmd.arguments.size() > 6)) return {};
       struct Source {
         std::optional<SheetCommand::RangeArgument> range;
@@ -4609,15 +4661,116 @@ Calculation OfficeDocument::EvaluateSheetFormula(size_t section, const SheetComm
         source.data.values.push_back(std::move(*value));
         return true;
       };
-      if (xirr) {
+      if (irr || npv || mirr) {
+        if (mirr ? cmd.arguments.size() != 3 : npv ? cmd.arguments.size() < 2 : cmd.arguments.empty() || cmd.arguments.size() > 2) return {};
+        double rate = .1;
+        if (npv || mirr || cmd.arguments.size() == 2) {
+          auto arg = scalar_argument(npv ? 0 : 1);
+          if (!arg || !arg->Operand()) return arg;
+          auto number = OperandNumber(*arg->Operand());
+          if (!number) return FormulaResult{"#VALUE!"};
+          rate = *number;
+        }
+        std::vector<double> payments;
+        for (size_t arg = npv ? 1 : 0; arg < (npv ? cmd.arguments.size() : 1); ++arg) {
+          Source input;
+          Calculation failure;
+          if (!resolve(arg, input, failure)) {
+            if (npv && failure && std::holds_alternative<std::string>(failure->value)) continue;
+            return failure;
+          }
+          auto collect = [&](const FormulaResult& value, bool blank) {
+            if (std::holds_alternative<std::string>(value.value)) {
+              if (npv) return true;
+              failure = value;
+              return false;
+            }
+            if (auto number = value.Number(); number && !blank) payments.push_back(*number);
+            return payments.size() <= kMaxDocumentBlocks;
+          };
+          if (!input.range) {
+            for (const auto& value : input.data.values) if (!collect(value, false)) return failure;
+            continue;
+          }
+          const auto& ref = *input.range;
+          if (wait_for_spill(ref.sheet, ref.cells)) return {};
+          // Omitted cells do not occupy a period. Walk populated addresses in
+          // worksheet order, including virtual spill cells and the pending edit.
+          std::vector<CellAddress> addresses;
+          if (!VisitSheetCells(ref.sheet, ref.cells, [&](const Block& cell) {
+                addresses.push_back({cell.row, cell.column});
+                return addresses.size() <= kMaxDocumentBlocks;
+              }, &visits)) return {};
+          if (pending && pending->sheet == ref.sheet && ref.cells.Contains(pending->address)) {
+            auto it = std::ranges::lower_bound(addresses, pending->address);
+            if (it == addresses.end() || *it != pending->address) addresses.insert(it, pending->address);
+          }
+          for (const CellAddress address : addresses) {
+            bool blank = false;
+            auto value = read_cell(ref.sheet, address, false, &blank);
+            if (!value || !collect(*value, blank)) return failure;
+          }
+        }
+        if (mirr) {
+          auto reinvest = scalar_argument(2);
+          if (!reinvest || !reinvest->Operand()) return reinvest;
+          auto growth = OperandNumber(*reinvest->Operand());
+          if (!growth) return FormulaResult{"#VALUE!"};
+          if (payments.size() < 2 || rate == -1) return FormulaResult{"#DIV/0!"};
+          // Compound positive receipts forward and discount expenditures back
+          // to the first period. Zeros still occupy a period.
+          long double future = 0, present = 0;
+          bool income = false, expense = false;
+          for (size_t i = 0; i < payments.size(); ++i) {
+            income |= payments[i] > 0;
+            expense |= payments[i] < 0;
+            future = future * (1.L + *growth) + std::max(0., payments[i]);
+            present = present / (1.L + rate) - std::min(0., payments[payments.size()-1-i]);
+          }
+          if (!income || !expense || !present) return FormulaResult{"#DIV/0!"};
+          const long double result = std::pow(future / present, 1.L / (payments.size()-1)) - 1;
+          return std::isfinite(double(result)) ? FormulaResult{double(result)} : FormulaResult{"#NUM!"};
+        }
+        if (npv) {
+          if (rate == -1 && !payments.empty()) return FormulaResult{"#DIV/0!"};
+          long double result = 0;
+          for (auto it = payments.rbegin(); it != payments.rend(); ++it) result = (result + *it) / (1.L + rate);
+          return std::isfinite(double(result)) ? FormulaResult{double(result)} : FormulaResult{"#NUM!"};
+        }
+        if (rate <= -1 || !std::ranges::any_of(payments, [](double x) { return x > 0; }) ||
+            !std::ranges::any_of(payments, [](double x) { return x < 0; })) return FormulaResult{"#NUM!"};
+        // On either side of zero evaluate the polynomial in a variable of
+        // magnitude <= 1. Both polynomials have the same admissible roots.
+        long double guess = rate;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+          const bool discounted = guess >= 0;
+          const long double factor = discounted ? 1 / (1 + guess) : 1 + guess;
+          long double value = 0, derivative = 0;
+          for (size_t n = 0; n < payments.size(); ++n) {
+            derivative = derivative * factor + value;
+            value = value * factor + payments[discounted ? payments.size() - 1 - n : n];
+          }
+          if (!value) return FormulaResult{double(guess)};
+          if (discounted) derivative *= -factor * factor;
+          if (!derivative) break;
+          long double next = guess - value / derivative;
+          if (!std::isfinite(next)) break;
+          if (next <= -1) next = (guess - 1) / 2;
+          if (std::abs(next-guess) <= 1e-10L * (1 + std::abs(guess)) && std::isfinite(double(next)))
+            return FormulaResult{double(next)};
+          guess = next;
+        }
+        return FormulaResult{"#NUM!"};
+      }
+      if (xirr || xnpv) {
         Source cash, dates;
         Calculation error;
-        if (!resolve(0, cash, error) || !resolve(1, dates, error)) return error;
+        if (!resolve(xnpv ? 1 : 0, cash, error) || !resolve(xnpv ? 2 : 1, dates, error)) return error;
         const int64_t n = int64_t(cash.Rows()) * cash.Columns();
         if (n < 2 || n > int64_t(kMaxDocumentBlocks) || n != int64_t(dates.Rows()) * dates.Columns()) return FormulaResult{"#NUM!"};
         double rate = .1;
         if (cmd.arguments.size() == 3) {
-          auto value = scalar_argument(2);
+          auto value = scalar_argument(xnpv ? 0 : 2);
           if (!value || !value->Operand()) return value;
           auto guess = OperandNumber(*value->Operand());
           if (!guess) return FormulaResult{"#VALUE!"};
@@ -4646,6 +4799,13 @@ Calculation OfficeDocument::EvaluateSheetFormula(size_t section, const SheetComm
           schedule.emplace_back(*amount, (day - first) / 365.);
         }
         if (!positive || !negative) return FormulaResult{"#NUM!"};
+        if (xnpv) {
+          const long double log_rate = std::log1p(static_cast<long double>(rate));
+          long double sum = 0;
+          for (auto [amount, years] : schedule)
+            if (amount != 0.) sum += amount * std::exp(-years * log_rate);
+          return std::isfinite(static_cast<double>(sum)) ? FormulaResult{static_cast<double>(sum)} : FormulaResult{"#NUM!"};
+        }
         for (int iteration = 0; iteration < 100; ++iteration) {
           double sum = 0, slope = 0;
           const double log_rate = std::log1p(rate);
@@ -6171,8 +6331,14 @@ Calculation OfficeDocument::EvaluateSheetFormula(size_t section, const SheetComm
         case Aggregate::kConcat:
         case Aggregate::kTextJoin:
         case Aggregate::kLet:
+        case Aggregate::kScan:
+        case Aggregate::kReduce:
+        case Aggregate::kMirr:
         case Aggregate::kMap:
         case Aggregate::kByCol:
+        case Aggregate::kNpv:
+        case Aggregate::kIrr:
+        case Aggregate::kXnpv:
         case Aggregate::kXirr:
         case Aggregate::kByRow:
         case Aggregate::kLetVariable:
@@ -7638,10 +7804,10 @@ void OfficeDocument::RefreshLookupArrays(bool force, bool explicit_recalculation
       }
     };
     const bool changed_anchor = !cell.HasStoredFormula() || cell.sheet_formula.has_value();
-    const bool filter = call && (call->operation == Aggregate::kMmult || call->operation == Aggregate::kMap || call->operation == Aggregate::kByRow || call->operation == Aggregate::kByCol || call->operation == Aggregate::kToRow || call->operation == Aggregate::kWrapRows || call->operation == Aggregate::kWrapCols || call->operation == Aggregate::kToCol || call->operation == Aggregate::kChooseRows || call->operation == Aggregate::kChooseCols || call->operation == Aggregate::kTranspose || call->operation == Aggregate::kFilter || call->operation == Aggregate::kSort || call->operation == Aggregate::kSortBy || call->operation == Aggregate::kTake || call->operation == Aggregate::kDrop || call->operation == Aggregate::kHStack || call->operation == Aggregate::kVStack || call->operation == Aggregate::kTextSplit || call->operation == Aggregate::kSequence || call->operation == Aggregate::kUnique);
+    const bool filter = call && (call->operation == Aggregate::kMmult || call->operation == Aggregate::kScan || call->operation == Aggregate::kMap || call->operation == Aggregate::kByRow || call->operation == Aggregate::kByCol || call->operation == Aggregate::kToRow || call->operation == Aggregate::kWrapRows || call->operation == Aggregate::kWrapCols || call->operation == Aggregate::kToCol || call->operation == Aggregate::kChooseRows || call->operation == Aggregate::kChooseCols || call->operation == Aggregate::kTranspose || call->operation == Aggregate::kFilter || call->operation == Aggregate::kSort || call->operation == Aggregate::kSortBy || call->operation == Aggregate::kTake || call->operation == Aggregate::kDrop || call->operation == Aggregate::kHStack || call->operation == Aggregate::kVStack || call->operation == Aggregate::kTextSplit || call->operation == Aggregate::kSequence || call->operation == Aggregate::kUnique);
     const bool index_array = call && call->operation == Aggregate::kIndex;
     if (call && (call->operation == Aggregate::kFilter || index_array) && call->arguments.size() < 2) return;
-    const bool elementwise = call && (call->operation == Aggregate::kLet || call->operation == Aggregate::kRegexExtract || call->operation == Aggregate::kVLookup || call->operation == Aggregate::kHLookup ||
+    const bool elementwise = call && (call->operation == Aggregate::kReduce || call->operation == Aggregate::kLet || call->operation == Aggregate::kRegexExtract || call->operation == Aggregate::kVLookup || call->operation == Aggregate::kHLookup ||
         call->operation == Aggregate::kArithmetic || call->operation == Aggregate::kIfs || call->operation == Aggregate::kChoose || call->operation == Aggregate::kSwitch || call->operation == Aggregate::kIf || call->operation == Aggregate::kIfError || call->operation == Aggregate::kIfNa ||
         call->operation == Aggregate::kRow || call->operation == Aggregate::kColumn || call->operation == Aggregate::kIndirect || call->operation == Aggregate::kOffset || call->operation == Aggregate::kRange) && call->MaySpill();
     if (!elementwise && !index_array && !filter && (!call || call->operation != Aggregate::kXLookup || call->arguments.size() < 3)) {

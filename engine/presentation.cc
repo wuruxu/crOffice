@@ -485,7 +485,7 @@ struct SlideContent {
   SlideColors colors;
   std::map<Node*, int> shapes;
   std::map<std::string, Node*> diagram_frames;
-  struct DiagramMember { std::string drawing, semantic; int order = -1, level = -1; };
+  struct DiagramMember { std::string drawing, semantic; int order = -1, level = -1, branch = -1; };
   std::map<std::string, std::map<int, DiagramMember>> diagrams;
   std::map<int, std::shared_ptr<const OfficeChart>> charts;
   std::map<Node*, std::pair<gfx::PointF, double>> rotation_origins;
@@ -1293,6 +1293,7 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, const Package& pa
           auto* behavior = item->parent ? item->parent->parent.get() : nullptr;
           // A start condition can target a different shape than the behavior.
           if (!behavior || !behavior->Is(P, "cBhvr")) return;
+          effect.additive_sum = behavior->Attr("additive") == "sum";
           bind_timing(behavior->First(P, "cTn"), effect);
           effect.motion_only = !visibility_effect;
           auto shapes = targets.find(item->Attr("spid"));
@@ -1318,7 +1319,7 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, const Package& pa
           }
           auto store_effect = [&](int shape, int from, int to, int click) {
             auto [it, added] = effects.try_emplace({shape, from, to, click, effect.start_ms, effect.exit,
-                                                  effect.chart_part || effect.text_iteration || effect.clocks || effect.color || effect.wipe_ms || effect.visibility.has_value() || effect.rotation || effect.scale ? ++serial : 0}, effect);
+                                                  effect.travel_ms || effect.chart_part || effect.text_iteration || effect.clocks || effect.color || effect.wipe_ms || effect.visibility.has_value() || effect.rotation || effect.scale ? ++serial : 0}, effect);
             auto& target = it->second;
             target.fade_ms = std::max(target.fade_ms, effect.fade_ms);
             target.travel_ms = std::max(target.travel_ms, effect.travel_ms);
@@ -1385,13 +1386,14 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, const Package& pa
             if (mode == "depthByNode") mode = "one";
             else if (mode == "breadthByNode") mode = "lvlOne";
             else if (mode == "breadthByLvl") mode = "lvlAtOnce";
-            if (part || mode == "one" || mode == "lvlOne" || mode == "lvlAtOnce") {
+            if (part || mode == "depthByBranch" || mode == "one" || mode == "lvlOne" || mode == "lvlAtOnce") {
               std::map<std::pair<int, int>, int> steps_by_key;
               auto order = [&](const SlideContent::DiagramMember& member) {
+                if (mode == "depthByBranch") return std::pair{0, std::max(0, member.branch)};
                 return std::pair{mode == "one" ? 0 : member.level, mode == "lvlAtOnce" ? 0 : member.order};
               };
               for (const auto& [shape, member] : diagram->second)
-                if (member.order >= 0) steps_by_key.try_emplace(order(member));
+                if (member.order >= 0 && (mode != "depthByBranch" || member.branch >= 0)) steps_by_key.try_emplace(order(member));
               int n = 0;
               for (auto& [key, cue] : steps_by_key) cue = n++;
               for (const auto& [shape, member] : diagram->second) {
@@ -1399,7 +1401,7 @@ void ReadSlideBuild(Node* timing, const SlideContent& content, const Package& pa
                 if (part) {
                   const auto id = part->Attr("id");
                   if (!id.empty() && id != member.drawing && id != member.semantic) continue;
-                } else if (member.order >= 0) {
+                } else if (member.order >= 0 && (mode != "depthByBranch" || member.branch >= 0)) {
                   cue = steps_by_key.at(order(member));
                   if (Flag(spec->second, "rev")) cue = n - 1 - cue;
                 }
@@ -1787,7 +1789,8 @@ void Place(Model& model, SlideContent& content, Node* owner, const Placement& re
           } else if (Flag(First(child.get(), P, "cNvSpPr"), "txBox")) type = "textBox";
           model.doc->slide_shapes.emplace(entry->second, OfficeDocument::ShapeInfo{
               model.doc->sections.size() - 1, properties->Attr("name"), std::move(type),
-              matrix.MapRect(gfx::RectF(block.bounds))});
+              matrix.MapRect(gfx::RectF(block.bounds)), false,
+              Attr(First(First(owner, P, "spPr"), A, "prstGeom"), "prst")});
           break;
         }
       }
@@ -1923,54 +1926,100 @@ Node* DiagramChild(Node* node, std::string_view local) {
   return nullptr;
 }
 
-struct DiagramText {
+struct DiagramBindings {
   std::string data_path, drawing_path;
-  std::map<std::string, Node*> bodies;
+  std::map<std::string, Node*> bodies, shape_points;
+  bool writable_fills = true;
 };
 
 // Resolve the named equalities of a composite layout in its local coordinate
 // system. Absolute lengths in a diagram constraint are in millimetres.
-std::map<std::string, gfx::RectF> CompositeBounds(Node* constraints, gfx::SizeF size) {
-  using Key = std::pair<std::string, std::string>;
-  struct Term { Key ref; double factor; };
-  std::map<Key, double> values;
-  std::map<Key, Term> terms;
+using DiagramDimension = std::pair<std::string, std::string>;
+
+std::map<DiagramDimension, double> DiagramDimensions(Node* constraints, gfx::SizeF size,
+    const std::map<DiagramDimension, double>& natural = {}, bool font_sizes = false) {
+  struct Constraint {
+    std::string op;
+    DiagramDimension source;
+    double factor;
+    std::optional<double> literal;
+  };
+  using Key = DiagramDimension;
+  std::map<Key, std::vector<Constraint>> rules;
+  std::map<std::string, double> parent{{"w", size.width()}, {"h", size.height()}, {"l", 0}, {"t", 0},
+      {"r", size.width()}, {"b", size.height()}, {"ctrX", size.width()/2}, {"ctrY", size.height()/2}};
   std::set<std::string> names;
-  auto seed = [&](const std::string& dim, double value) { values[{"", dim}] = value; };
-  seed("w", size.width()); seed("h", size.height());
-  seed("l", 0); seed("t", 0); seed("r", size.width()); seed("b", size.height());
-  seed("ctrX", size.width() / 2); seed("ctrY", size.height() / 2);
   if (constraints) for (const auto& c : constraints->children) {
     const auto name = c->Attr("forName"), dim = c->Attr("type"), op = c->Attr("op");
-    if (c->Local() != "constr" || name.empty() || (!op.empty() && op != "equ") ||
-        !values.contains({"", dim})) continue;
-    names.insert(name);
-    Key key{name, dim};
-    if (auto val = ParseSheetNumber(c->Attr("val"))) values[key] = *val * 96. / 25.4;
-    else {
-      auto ref = c->Attr("refType");
-      terms[key] = {{c->Attr("refForName"), ref.empty() ? dim : ref}, ParseSheetNumber(c->Attr("fact")).value_or(1.)};
-    }
+    const bool limit = op == "gte" || op == "lte";
+    if (c->Local() != "constr" || (font_sizes ? dim != "primFontSz" && dim != "secFontSz" : !parent.contains(dim)) ||
+        (limit ? !font_sizes && dim != "w" && dim != "h" : !op.empty() && op != "equ")) continue;
+    if (name.empty() && ((!limit && !font_sizes) || (!c->Attr("for").empty() && c->Attr("for") != "self"))) continue;
+    auto ref = c->Attr("refType");
+    auto literal = ParseSheetNumber(c->Attr("val"));
+    if (literal) *literal *= font_sizes ? 100. : 96. / 25.4;
+    rules[{name, dim}].push_back({op, {c->Attr("refForName"), ref.empty() ? dim : ref},
+                                  ParseSheetNumber(c->Attr("fact")).value_or(1.), literal});
+    if (!name.empty()) names.insert(name);
   }
+  std::map<Key, double> values;
+  std::set<Key> resolving, unavailable;
   auto resolve = [&](auto& self, const Key& key, unsigned depth) -> std::optional<double> {
     if (auto it = values.find(key); it != values.end()) return it->second;
-    auto it = terms.find(key);
-    if (it == terms.end() || depth > 64) return {};
-    if (auto ref = self(self, it->second.ref, depth + 1)) {
-      double result = *ref * it->second.factor;
-      if (std::isfinite(result) && std::abs(result) < 1e8) return values[key] = result;
+    if (depth > 64 || unavailable.contains(key) || !resolving.insert(key).second) return {};
+    const auto& [name, dim] = key;
+    std::optional<double> value, lower, upper;
+    if (name.empty() && parent.contains(dim)) value = parent.at(dim);
+    if (auto it = rules.find(key); it != rules.end()) for (const auto& rule : it->second) {
+      auto v = rule.literal;
+      if (!v) {
+        v = rule.source == key ? value : self(self, rule.source, depth+1);
+        if (v) *v *= rule.factor;
+      }
+      if (!v || !std::isfinite(*v) || std::abs(*v) >= 1e8) continue;
+      if (rule.op == "gte") lower = std::max(lower.value_or(*v), *v);
+      else if (rule.op == "lte") upper = std::min(upper.value_or(*v), *v);
+      else value = v;
     }
+    if (!value && !name.empty() && (dim == "w" || dim == "h")) {
+      const bool x = dim == "w";
+      auto l = self(self, {name, x ? "l" : "t"}, depth+1);
+      auto r = self(self, {name, x ? "r" : "b"}, depth+1);
+      auto c = self(self, {name, x ? "ctrX" : "ctrY"}, depth+1);
+      if (l && r) value = *r - *l;
+      else if (l && c) value = 2 * (*c - *l);
+      else if (r && c) value = 2 * (*r - *c);
+    }
+    if (auto it = natural.find(key); it != natural.end()) {
+      if (!value) value = it->second;
+      else if (font_sizes) value = std::min(*value, it->second);
+    }
+    if (upper) value = std::min(value.value_or(*upper), *upper);
+    if (lower) value = std::max(value.value_or(*lower), *lower);
+    resolving.erase(key);
+    if (value && (!lower || !upper || *lower <= *upper)) return values[key] = *value;
+    unavailable.insert(key);
     return {};
+  };
+  for (const auto& [key, rules_for_key] : rules) resolve(resolve, key, 0);
+  if (!font_sizes) for (const auto& name : names)
+    for (const auto& [dim, ignored] : parent) resolve(resolve, {name, dim}, 0);
+  return values;
+}
+
+std::map<std::string, gfx::RectF> CompositeBounds(Node* constraints, gfx::SizeF size) {
+  auto dimensions = DiagramDimensions(constraints, size);
+  std::set<std::string> names;
+  for (const auto& [key, value] : dimensions) if (!key.first.empty()) names.insert(key.first);
+  auto lookup = [&](const std::string& name, const char* dim) -> std::optional<double> {
+    auto it = dimensions.find({name, dim});
+    return it == dimensions.end() ? std::nullopt : std::optional(it->second);
   };
   std::map<std::string, gfx::RectF> rectangles;
   for (const auto& name : names) {
     auto axis = [&](const char* near, const char* far, const char* center, const char* extent)
         -> std::optional<std::pair<double, double>> {
-      auto l = resolve(resolve, {name, near}, 0), r = resolve(resolve, {name, far}, 0);
-      auto c = resolve(resolve, {name, center}, 0), w = resolve(resolve, {name, extent}, 0);
-      if (!w && l && r) w = *r - *l;
-      if (!w && c && l) w = 2 * (*c - *l);
-      if (!w && c && r) w = 2 * (*r - *c);
+      auto l = lookup(name, near), r = lookup(name, far), c = lookup(name, center), w = lookup(name, extent);
       if (!w || *w <= 0) return {};
       if (!l && c) l = *c - *w / 2;
       if (!l && r) l = *r - *w;
@@ -2183,22 +2232,7 @@ Node* LayoutDiagramData(Model& model, Node* data, Node* definition, Node* colors
   if (linear && nested_layout) {
     // Resolve the named spacer sizes used by list templates. A spacer is
     // allocated only when its layout node is selected for this data point.
-    std::map<std::pair<std::string, std::string>, double> dimensions;
-    if (auto* constraints = selected_child(selected_child, layout, "constrLst", root_point)) {
-      for (const auto& c : constraints->children) {
-        const auto name = c->Attr("forName"), dim = c->Attr("type"), ref = c->Attr("refType");
-        if (name.empty() || (dim != "w" && dim != "h") || (ref != "w" && ref != "h")) continue;
-        double extent = ref == "w" ? size.width() : size.height();
-        if (auto target = c->Attr("refForName"); !target.empty()) {
-          auto source = dimensions.find({target, ref});
-          if (source == dimensions.end()) continue;
-          extent = source->second;
-        }
-        auto factor = c->Attr("fact");
-        const double fraction = factor.empty() ? 1. : ParseSheetNumber(factor).value_or(0.);
-        dimensions[{name, dim}] = std::clamp(extent * fraction, 0., double(dim == "w" ? size.width() : size.height()));
-      }
-    }
+    const auto dimensions = DiagramDimensions(selected_child(selected_child, layout, "constrLst", root_point), size);
     std::map<std::string, Node*> iterations;
     std::vector<Node*> scope;
     for (size_t i = 0; i < rows.size(); ++i) {
@@ -2236,7 +2270,7 @@ Node* LayoutDiagramData(Model& model, Node* data, Node* definition, Node* colors
           auto dim = dimensions.find({part->Attr("name"), sibling ? "w" : "h"});
           if (dim != dimensions.end()) {
             auto& gap = sibling ? style.after : style.below;
-            if (active || !gap) gap = active ? dim->second : 0.;
+            if (active || !gap) gap = active ? std::clamp(dim->second, 0., double(sibling ? size.width() : size.height())) : 0.;
           }
           return;
         }
@@ -2328,6 +2362,59 @@ Node* LayoutDiagramData(Model& model, Node* data, Node* definition, Node* colors
         const double top = rows[i].second * h + above[i] * vscale;
         hierarchy.emplace_back(reverse ? size.width() - right : x[first],
                                nested_direction == "fromB" ? size.height() - top - h : top, right - x[first], h);
+      }
+    }
+  }
+  // Linear algorithms assign a slot first. Child size constraints operate on
+  // that allocation, including the measured span of a nested child list.
+  auto constrain_slot = [&](size_t i, gfx::RectF slot, gfx::SizeF child_span) {
+    auto* owner = node_layouts[i].style_layout ? node_layouts[i].style_layout : main_style;
+    if (!owner) return slot;
+    auto* point = rows[i].first->parent.get();
+    auto apply = [&](Node* scope, const std::string& name) {
+      auto* list = selected_child(selected_child, scope, "constrLst", point);
+      if (!list) return;
+      std::map<DiagramDimension, double> natural;
+      bool limited = false;
+      for (const auto& item : list->children) {
+        auto target = item->Attr("forName"), dim = item->Attr("type");
+        if (target != name || (dim != "w" && dim != "h") ||
+            (item->Attr("op") != "gte" && item->Attr("op") != "lte")) continue;
+        limited = true;
+        natural[{target, dim}] = dim == "w" ? slot.width() : slot.height();
+        auto reference = item->Attr("refForName");
+        if (!reference.empty() && reference != target && !child_span.IsEmpty()) {
+          natural[{reference, "w"}] = child_span.width();
+          natural[{reference, "h"}] = child_span.height();
+        }
+      }
+      if (!limited) return;
+      auto dimensions = DiagramDimensions(list, slot.size(), natural);
+      float w = slot.width(), h = slot.height();
+      if (auto it = dimensions.find({name, "w"}); it != dimensions.end()) w = std::max(0., it->second);
+      if (auto it = dimensions.find({name, "h"}); it != dimensions.end()) h = std::max(0., it->second);
+      slot = gfx::RectF(slot.CenterPoint().x() - w/2, slot.CenterPoint().y() - h/2, w, h);
+    };
+    Node* group = owner->parent.get();
+    while (group && group->Local() != "layoutNode") group = group->parent.get();
+    if (group) apply(group, owner->Attr("name"));
+    apply(owner, {});
+    return slot;
+  };
+  if (linear && !hierarchy.empty()) {
+    std::vector<gfx::RectF> descendants(rows.size());
+    std::vector<size_t> ancestors;
+    std::vector<size_t> parents(rows.size(), rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+      ancestors.resize(rows[i].second);
+      if (!ancestors.empty()) parents[i] = ancestors.back();
+      ancestors.push_back(i);
+    }
+    for (size_t i = rows.size(); i-- > 0;) {
+      hierarchy[i] = constrain_slot(i, hierarchy[i], descendants[i].size());
+      if (parents[i] != rows.size()) {
+        descendants[parents[i]].Union(hierarchy[i]);
+        descendants[parents[i]].Union(descendants[i]);
       }
     }
   }
@@ -2434,6 +2521,98 @@ Node* LayoutDiagramData(Model& model, Node* data, Node* definition, Node* colors
     }
     return shape;
   };
+  struct DiagramFontTarget { Node* body; Node* layout_node; Node* point; };
+  std::vector<DiagramFontTarget> font_targets;
+  auto apply_font_constraints = [&] {
+    // Evaluate only the layout branches used to generate these shapes. Group
+    // repeated instances by the active constraint list and presentation name.
+    constexpr std::array<std::string_view, 2> dimensions{"primFontSz", "secFontSz"};
+    using FontKey = DiagramDimension;
+    struct Scope {
+      std::map<FontKey, double> natural;
+      std::map<std::string, std::vector<size_t>> targets;
+    };
+    std::map<Node*, Scope> scopes;
+    std::map<Node*, bool> has_rules;
+    for (size_t i = 0; i < font_targets.size(); ++i) {
+      const auto& target = font_targets[i];
+      std::array<int, 2> natural{};
+      for (auto* paragraph : target.body->All(A, "p")) {
+        auto& natural_size = natural[Units(Attr(First(paragraph, A, "pPr"), "lvl"), 1, 0, 0, 8) != 0];
+        for (const auto& run : paragraph->children) {
+          Node* props = run->Is(A, "pPr") ? run->First(A, "defRPr") : run->First(A, "rPr");
+          natural_size = std::max(natural_size, Units(Attr(props, "sz"), 1, 0, 0, 400000));
+        }
+      }
+      for (auto* owner = target.layout_node; owner; owner = owner->parent.get()) {
+        if (owner->Local() != "layoutNode") continue;
+        auto* list = selected_child(selected_child, owner, "constrLst", target.point);
+        if (!list) continue;
+        auto [it, added] = has_rules.try_emplace(list);
+        if (added) it->second = std::ranges::any_of(list->children, [](const auto& c) {
+          return c->Local() == "constr" && (c->Attr("type") == "primFontSz" || c->Attr("type") == "secFontSz");
+        });
+        if (!it->second) continue;
+        auto& scope = scopes[list];
+        const auto name = owner == target.layout_node ? std::string() : target.layout_node->Attr("name");
+        scope.targets[name].push_back(i);
+        for (size_t k = 0; k < dimensions.size(); ++k) if (natural[k]) {
+          auto [natural_size, fresh] = scope.natural.emplace(FontKey{name, std::string(dimensions[k])}, natural[k]);
+          if (!fresh) natural_size->second = std::min(natural_size->second, double(natural[k]));
+        }
+      }
+    }
+    std::map<std::pair<size_t, size_t>, int> limits;
+    // A parent can constrain a named child's secondary font, while the
+    // child uses that font as the source for its own primary font.
+    std::vector<std::vector<std::pair<Node*, std::string>>> uses(font_targets.size());
+    std::set<Node*> pending;
+    for (const auto& [list, scope] : scopes) {
+      pending.insert(list);
+      for (const auto& [name, group] : scope.targets)
+        for (size_t i : group) uses[i].emplace_back(list, name);
+    }
+    for (unsigned pass = 0; !pending.empty() && pass < 64; ++pass) {
+      std::set<Node*> changed;
+      for (auto* list : pending) {
+        auto& scope = scopes.at(list);
+        auto sizes = DiagramDimensions(list, {}, scope.natural, true);
+        for (const auto& [name, group] : scope.targets) for (size_t k = 0; k < dimensions.size(); ++k) {
+          const std::string dimension(dimensions[k]);
+          auto found = sizes.find({name, dimension});
+          if (found == sizes.end() || found->second <= 0) continue;
+          int limit = std::clamp(base::ClampRound(found->second), 100, 400000);
+          for (size_t i : group) {
+            auto [it, added] = limits.emplace(std::pair(i, k), limit);
+            if (!added && it->second <= limit) continue;
+            it->second = limit;
+            for (const auto& [other, alias] : uses[i]) {
+              if (other == list) continue;
+              auto [cap, fresh] = scopes.at(other).natural.emplace(FontKey{alias, dimension}, limit);
+              if (!fresh && cap->second <= limit) continue;
+              cap->second = limit;
+              changed.insert(other);
+            }
+          }
+        }
+      }
+      pending.swap(changed);
+    }
+    for (const auto& [target, limit] : limits) for (auto* paragraph : font_targets[target.first].body->All(A, "p")) {
+      auto* props = paragraph->First(A, "pPr");
+      if ((Units(Attr(props, "lvl"), 1, 0, 0, 8) != 0) != (target.second != 0)) continue;
+      if (!props) props = paragraph->Add("pPr", paragraph->children.empty() ? nullptr : paragraph->children.front().get());
+      auto constrain = [&](Node* format) {
+        format->SetAttr("sz", base::NumberToString(std::min(limit, Units(Attr(format, "sz"), 1, limit, 100, 400000))));
+      };
+      auto* defaults = props->First(A, "defRPr");
+      constrain(defaults ? defaults : props->Add("defRPr", props->First(A, "extLst")));
+      for (const auto& run : paragraph->children) {
+        if (auto* format = run->First(A, "rPr")) constrain(format);
+        if (run->Is(A, "endParaRPr")) constrain(run.get());
+      }
+    }
+  };
   const bool root_composite = Attr(algorithm, "type") == "composite";
   const bool child_composite = linear && Attr(nested_alg, "type") == "composite" && Attr(each, "axis") == "ch";
   auto render_composite = [&] {
@@ -2447,7 +2626,7 @@ Node* LayoutDiagramData(Model& model, Node* data, Node* definition, Node* colors
       begin = end;
     }
     const double slot = length / (groups.size() + spacing * (groups.size() - 1));
-    struct Part { gfx::RectF bounds; std::string preset; double rotation; std::vector<Node*> bodies; DiagramStyle style; };
+    struct Part { gfx::RectF bounds; std::string preset; double rotation; std::vector<Node*> bodies; DiagramStyle style; Node* layout_node; };
     std::vector<Part> parts;
     // A presentation point can carry its own rotation and map several semantic
     // points to a single displayed text body through presOf connections.
@@ -2489,7 +2668,7 @@ Node* LayoutDiagramData(Model& model, Node* data, Node* definition, Node* colors
           auto type = Attr(shape, "type");
           if (!shape || rect == rects.end() || Attr(selected_child(selected_child, item.get(), "alg", context), "type") == "sp") continue;
           if (!type.empty() && !PresetShape(type)) continue;
-          auto& part = parts.emplace_back(Part{rect->second, type, ParseSheetNumber(shape->Attr("rot")).value_or(0.), {}, {}});
+          auto& part = parts.emplace_back(Part{rect->second, type, ParseSheetNumber(shape->Attr("rot")).value_or(0.), {}, {}, item.get()});
           part.bounds.Offset(horizontal ? origin : 0., horizontal ? 0. : origin);
           auto id = context->Attr("modelId");
           if (transition && transitions.contains(id)) id = transitions.at(id);
@@ -2527,11 +2706,13 @@ Node* LayoutDiagramData(Model& model, Node* data, Node* definition, Node* colors
       body->name = "dsp:txBody";
       for (size_t j = 1; j < part.bodies.size(); ++j)
         for (auto* paragraph : part.bodies[j]->All(A, "p")) body->Insert(paragraph->Clone());
+      font_targets.push_back({body.get(), part.layout_node, part.bodies.front()->parent.get()});
       shape->Insert(std::move(body));
     }
     return !parts.empty();
   };
   if (!org_algorithm && (root_composite || child_composite) && render_composite()) {
+    apply_font_constraints();
     auto* result = tree.get();
     model.diagram_shapes.push_back(std::move(tree));
     return result;
@@ -2684,8 +2865,9 @@ Node* LayoutDiagramData(Model& model, Node* data, Node* definition, Node* colors
     auto [source, depth] = rows[i];
     const double pos = (reverse ? rows.size() - i - 1 : i) * (step + gap);
     const double left = linear ? 0. : std::min(size.width() * .6, depth * std::min(22., size.width() * .08));
-    const auto bounds = hierarchy.empty() ? gfx::RectF(horizontal ? pos : left, horizontal ? 0. : pos,
+    auto bounds = hierarchy.empty() ? gfx::RectF(horizontal ? pos : left, horizontal ? 0. : pos,
         horizontal ? step : size.width() - left, horizontal ? size.height() : step) : hierarchy[i];
+    if (linear && hierarchy.empty()) bounds = constrain_slot(i, bounds, {});
     const auto& shape_type = node_layouts[i].shape.empty() ? preset : node_layouts[i].shape;
     auto* shape = geometry(bounds.x(), bounds.y(), bounds.width(), bounds.height(),
                            linear || cycle || snake || org_algorithm ? (shape_type.empty() ? "rect" : shape_type) : "",
@@ -2712,14 +2894,17 @@ Node* LayoutDiagramData(Model& model, Node* data, Node* definition, Node* colors
     auto body = source->Clone();
     body->uri = kDiagramShape;
     body->name = "dsp:txBody";
+    auto* owner = node_layouts[i].style_layout ? node_layouts[i].style_layout : main_style;
+    if (owner) font_targets.push_back({body.get(), owner, source->parent.get()});
     shape->Insert(std::move(body));
   }
+  apply_font_constraints();
   auto* result = tree.get();
   model.diagram_shapes.push_back(std::move(tree));
   return result;
 }
 
-Node* DiagramTree(Model& model, const Relationships& links, Node* ids, gfx::SizeF size, const SlideColors& theme, DiagramText* text = nullptr) {
+Node* DiagramTree(Model& model, const Relationships& links, Node* ids, gfx::SizeF size, const SlideColors& theme, DiagramBindings* bindings = nullptr) {
   auto data = links.find(ids->Attr("dm", Ns::kOfficeRel));
   if (data == links.end() || !data->second.Is("diagramData")) return nullptr;
   auto* root = model.package->Part(data->second.target);
@@ -2736,9 +2921,25 @@ Node* DiagramTree(Model& model, const Relationships& links, Node* ids, gfx::Size
       if (!saved || saved->uri != kDiagramShape || saved->Local() != "drawing") continue;
       auto* tree = DiagramChild(saved, "spTree");
       if (!tree || (!DiagramChild(tree, "sp") && !DiagramChild(tree, "grpSp"))) continue;
-      if (text) {
-        text->data_path = data->second.target;
-        text->drawing_path = drawing->second.target;
+      // A page-scoped edit must not recolor another frame sharing either part.
+      auto claim_part = [&](const std::string& part) {
+        auto [entry, fresh] = model.diagram_fill_parts.try_emplace(part);
+        if (!fresh) {
+          for (int id : entry->second) {
+            model.doc->shape_fills.erase(id);
+            model.fill_bindings.erase(id);
+            model.diagram_fill_points.erase(id);
+          }
+          entry->second.clear();
+        }
+        return fresh;
+      };
+      const bool own_data = claim_part(data->second.target);
+      const bool own_drawing = claim_part(drawing->second.target);
+      if (bindings) {
+        bindings->writable_fills &= own_data && own_drawing;
+        bindings->data_path = data->second.target;
+        bindings->drawing_path = drawing->second.target;
         std::map<std::string, Node*> points;
         std::map<std::string, std::vector<std::string>> presentations;
         for (const auto& collection : root->children) {
@@ -2746,6 +2947,11 @@ Node* DiagramTree(Model& model, const Relationships& links, Node* ids, gfx::Size
           for (const auto& item : collection->children) {
             if (item->uri != root->uri) continue;
             if (collection->Local() == "ptLst" && item->Local() == "pt") {
+              const auto id = item->Attr("modelId");
+              if (!id.empty()) {
+                auto [entry, unique] = bindings->shape_points.emplace(id, item.get());
+                if (!unique) entry->second = nullptr;
+              }
               for (const auto& child : item->children)
                 if (child->uri == root->uri && child->Local() == "t")
                   points.emplace(item->Attr("modelId"), child.get());
@@ -2754,10 +2960,23 @@ Node* DiagramTree(Model& model, const Relationships& links, Node* ids, gfx::Size
             }
           }
         }
+        if (bindings->writable_fills) {
+          std::set<std::string> ids_seen;
+          auto inspect = [&](auto& self, Node* group) -> void {
+            for (const auto& member : group->children) {
+              if (member->uri != kDiagramShape) continue;
+              if (member->Local() == "grpSp") self(self, member.get());
+              if (member->Local() != "sp") continue;
+              auto id = member->Attr("modelId");
+              if (!ids_seen.insert(id).second) bindings->shape_points.erase(id);
+            }
+          };
+          inspect(inspect, tree);
+        }
         for (const auto& [id, views] : presentations) {
           auto point = points.find(id);
           if (point != points.end() && views.size() == 1)
-            text->bodies.emplace(views.front(), point->second);
+            bindings->bodies.emplace(views.front(), point->second);
         }
       }
       return tree;
@@ -3164,41 +3383,48 @@ void IndexDiagramMembers(Node* data, std::map<int, SlideContent::DiagramMember>&
     children[from].emplace_back(ordinal, to);
   }
   for (auto& [id, list] : children) std::ranges::stable_sort(list);
-  std::vector<std::pair<std::string, int>> pending;
+  struct Visit { std::string id; int level, visible_depth, branch; };
+  std::vector<Visit> pending;
+  std::set<std::string> documents, visible;
   for (const auto& point : std::views::reverse(points->children)) {
     auto id = point->Attr("modelId"), type = point->Attr("type");
     auto association = Attr(child(point.get(), "prSet"), "presAssocID");
+    if (type == "doc") documents.insert(id);
     if (!association.empty()) associations.try_emplace(id, association);
     if (!id.empty() && !parents.contains(id) && (type == "doc" || type.empty() || type == "node" || type == "asst"))
-      pending.emplace_back(id, 0);
-  }
-  std::map<std::string, std::pair<int, int>> order;
-  int ordinal = 0;
-  while (!pending.empty()) {
-    auto [id, level] = std::move(pending.back());
-    pending.pop_back();
-    if (!visited.insert(id).second) continue;
-    order.emplace(id, std::pair{ordinal++, level});
-    if (auto it = children.find(id); it != children.end())
-      for (const auto& edge : std::views::reverse(it->second)) pending.emplace_back(edge.second, level + 1);
+      pending.push_back({id, 0, 0, -1});
   }
   for (auto& [shape, member] : members) {
     const auto alias = associations.find(member.drawing);
     member.semantic = alias == associations.end() ? member.drawing : alias->second;
+    if (!documents.contains(member.semantic)) visible.insert(member.semantic);
+  }
+  std::map<std::string, std::tuple<int, int, int>> order;
+  int ordinal = 0;
+  while (!pending.empty()) {
+    auto [id, level, visible_depth, branch] = std::move(pending.back());
+    pending.pop_back();
+    if (!visited.insert(id).second) continue;
+    if (visible.contains(id) && visible_depth++ < 2) branch = ordinal;
+    order.emplace(id, std::tuple{ordinal++, level, branch});
+    if (auto it = children.find(id); it != children.end())
+      for (const auto& edge : std::views::reverse(it->second)) pending.push_back({edge.second, level + 1, visible_depth, branch});
+  }
+  for (auto& [shape, member] : members) {
     if (auto it = order.find(member.semantic); it != order.end())
-      std::tie(member.order, member.level) = it->second;
+      std::tie(member.order, member.level, member.branch) = it->second;
   }
 }
 
 bool ReadDiagramShapes(Model& model, Node* tree, const std::string& presentation_ns, const std::string& path,
                        const SlideLayout& inherited, SlideContent& content, const gfx::Transform& parent, GroupPaint group,
-                       const DiagramText* text = nullptr, std::map<int, SlideContent::DiagramMember>* members = nullptr) {
+                       const DiagramBindings* bindings = nullptr, std::map<int, SlideContent::DiagramMember>* members = nullptr) {
   auto matrix = GroupTransform(First(DiagramChild(tree, "grpSpPr"), A, "xfrm"), parent);
   for (const auto& source : tree->children) {
     if (source->uri == kDiagramShape && source->Local() == "grpSp") {
       if (model.diagram_nodes >= kMaxDocumentBlocks) return true;
       ++model.diagram_nodes;
-      if (!ReadDiagramShapes(model, source.get(), presentation_ns, path, inherited, content, matrix, group, text, members)) return false;
+      if (!ReadDiagramShapes(model, source.get(), presentation_ns, path, inherited, content, matrix, group, bindings, members)) return false;
       continue;
     }
     if (source->uri != kDiagramShape || source->Local() != "sp") continue;
@@ -3206,10 +3432,10 @@ bool ReadDiagramShapes(Model& model, Node* tree, const std::string& presentation
     if (!shape) return true;
     std::unique_ptr<Node> text_shape;
     auto* body = shape->First(P, "txBody");
-    if (text && body) {
-      const auto source_body = text->bodies.find(source->Attr("modelId"));
+    if (bindings && body) {
+      const auto source_body = bindings->bodies.find(source->Attr("modelId"));
       auto* cached = DiagramChild(source.get(), "txBody");
-      if (source_body != text->bodies.end() && cached) {
+      if (source_body != bindings->bodies.end() && cached) {
         auto paragraphs = body->All(A, "p");
         auto drawing = cached->All(A, "p");
         auto data = source_body->second->All(A, "p");
@@ -3224,8 +3450,8 @@ bool ReadDiagramShapes(Model& model, Node* tree, const std::string& presentation
         };
         if (paragraphs.size() == drawing.size() && drawing.size() == data.size()) {
           for (size_t i = 0; i < paragraphs.size(); ++i) {
-            auto visual = bind(text->drawing_path, drawing[i]);
-            auto semantic = bind(text->data_path, data[i]);
+            auto visual = bind(bindings->drawing_path, drawing[i]);
+            auto semantic = bind(bindings->data_path, data[i]);
             if (visual && semantic && std::ranges::equal(visual->leaves, semantic->leaves, [](Node* x, Node* y) {
               return x->Local() == y->Local() && x->Value() == y->Value();
             })) model.diagram_paragraphs.emplace(paragraphs[i], std::pair{std::move(*visual), std::move(*semantic)});
@@ -3248,7 +3474,28 @@ bool ReadDiagramShapes(Model& model, Node* tree, const std::string& presentation
       model.diagram_shapes.push_back(std::move(part));
       if (!Paragraphs(model, owner, path, inherited, content, matrix, false, group)) return false;
       auto it = content.shapes.find(owner);
-      if (members && it != content.shapes.end()) (*members)[it->second].drawing = source->Attr("modelId");
+      if (it == content.shapes.end()) return true;
+      const int id = it->second;
+      const auto model_id = source->Attr("modelId");
+      if (members) (*members)[id].drawing = model_id;
+      auto descriptor = model.doc->slide_shapes.find(id);
+      if (descriptor == model.doc->slide_shapes.end()) return true;
+      descriptor->second.smart_art = true;
+      // The separately projected text box has no geometry of its own.
+      const auto& geometry = descriptor->second.geometry;
+      auto kind = PresetShape(geometry);
+      if (!bindings || !bindings->writable_fills || model.doc->opening_viewport || !kind || *kind == SlideGeometry::Kind::kLine ||
+          Flag(ShapeLocks(owner), "noSelect") || First(First(owner->First(P, "nvSpPr"), P, "cNvPr"), A, "hlinkClick")) return true;
+      auto point = bindings->shape_points.find(model_id);
+      auto* props = DiagramChild(source.get(), "spPr");
+      if (point == bindings->shape_points.end() || !point->second || !props) return true;
+      model.doc->shape_fills.try_emplace(id);
+      model.diagram_fill_parts.at(bindings->drawing_path).push_back(id);
+      model.diagram_fill_parts.at(bindings->data_path).push_back(id);
+      if (model.saving) {
+        model.fill_bindings.emplace(id, Binding{bindings->drawing_path, props});
+        model.diagram_fill_points.emplace(id, Binding{bindings->data_path, point->second});
+      }
       return true;
     };
     if (!project(std::move(shape)) || (text_shape && !project(std::move(text_shape)))) return false;
@@ -3345,8 +3592,12 @@ bool Paragraphs(Model& model, Node* node, const std::string& path, const SlideLa
       if (!placement) return true;
       for (const auto& ids : data->children) {
         if (ids->uri != type || ids->Local() != "relIds") continue;
-        DiagramText text;
-        auto* writable = editable && !content.fixed_objects && !model.package->signed_package ? &text : nullptr;
+        DiagramBindings bindings;
+        auto* frame_properties = node->First(P, "nvGraphicFramePr");
+        auto* frame_locks = First(First(frame_properties, P, "cNvGraphicFramePr"), A, "graphicFrameLocks");
+        bindings.writable_fills = !Flag(frame_locks, "noSelect") && !Flag(frame_locks, "noDrilldown") &&
+            !First(First(frame_properties, P, "cNvPr"), A, "hlinkClick");
+        auto* writable = editable && !content.fixed_objects && !model.package->signed_package ? &bindings : nullptr;
         auto* tree = DiagramTree(model, content.links, ids.get(), placement->size, content.colors, writable);
         if (!tree) continue;
         auto matrix = parent * placement->matrix;
@@ -4957,23 +5208,114 @@ bool Model::WriteConnectorBend(int shape, const SlideAdjustments& adjustment) {
   return true;
 }
 
-bool Model::WriteShapeFill(int shape, uint32_t rgb) {
-  const auto found = fill_bindings.find(shape);
-  if (found == fill_bindings.end() || rgb > 0xffffff) return false;
+namespace {
+std::unique_ptr<Node> BuildSlideFill(const SlideFillEdit& fill, const std::string& drawing_ns) {
+  auto paint = std::make_unique<Node>();
+  paint->uri = drawing_ns;
+  // The data part can use a different prefix from the cached diagram drawing.
+  paint->SetAttr("xmlns:a", paint->uri, "http://www.w3.org/2000/xmlns/");
+  if (const auto* solid = std::get_if<uint32_t>(&fill)) {
+    if (*solid > 0xffffff) return nullptr;
+    paint->name = "a:solidFill";
+    paint->Add("srgbClr")->SetAttr("val", base::StringPrintf("%06X", *solid));
+  } else {
+    const auto& paint_spec = std::get<SlideLinearFill>(fill);
+    const size_t count = paint_spec.colors.size();
+    if (count < 2 || count > 16 || paint_spec.angle < 0 || paint_spec.angle >= 360) return nullptr;
+    paint->name = "a:gradFill";
+    auto* stops = paint->Add("gsLst");
+    auto add_stop = [&](size_t position, uint32_t rgb) {
+      auto* stop = stops->Add("gs");
+      stop->SetAttr("pos", base::NumberToString(position));
+      stop->Add("srgbClr")->SetAttr("val", base::StringPrintf("%06X", rgb));
+    };
+    for (size_t i = 0; i < count; ++i) {
+      const uint32_t rgb = paint_spec.colors[i];
+      if (rgb > 0xffffff) return nullptr;
+      if (paint_spec.mode == SlideLinearFill::Mode::kGradient) {
+        add_stop(i * 100000 / (count - 1), rgb);
+      } else {
+        // Adjacent bands share a stop position for a hard color boundary.
+        add_stop(i * 100000 / count, rgb);
+        add_stop((i + 1) * 100000 / count, rgb);
+      }
+    }
+    auto* linear = paint->Add("lin");
+    linear->SetAttr("ang", base::NumberToString(paint_spec.angle * 60000));
+    linear->SetAttr("scaled", "0");
+  }
+  return paint;
+}
+
+void ApplySlideOutline(Node* properties, const std::string& drawing_ns, const SlideOutlineEdit& outline) {
+  auto* line = properties->First(A, "ln");
+  if (!line) {
+    Node* before = nullptr;
+    for (const auto& child : properties->children) {
+      if (child->Is(A, "effectLst") || child->Is(A, "effectDag") || child->Is(A, "scene3d") ||
+          child->Is(A, "sp3d") || child->Is(A, "extLst")) {
+        before = child.get();
+        break;
+      }
+    }
+    auto node = std::make_unique<Node>();
+    node->uri = drawing_ns;
+    node->name = "a:ln";
+    node->SetAttr("xmlns:a", drawing_ns, "http://www.w3.org/2000/xmlns/");
+    line = properties->Insert(std::move(node), before);
+  }
+  if (outline.width) line->SetAttr("w", base::NumberToString(std::lround(*outline.width * 9525)));
+  if (outline.color) {
+    for (auto name : {"noFill", "solidFill", "gradFill", "pattFill"})
+      if (auto* prior = line->First(A, name)) line->Take(prior);
+    Node* before = line->children.empty() ? nullptr : line->children.front().get();
+    line->Add("solidFill", before)->Add("srgbClr")->SetAttr("val", base::StringPrintf("%06X", *outline.color));
+  }
+}
+}  // namespace
+
+bool Model::WriteShapeStyle(int shape, const SlideFillEdit* fill, const SlideOutlineEdit* outline) {
+  auto found = fill_bindings.find(shape);
+  if (found == fill_bindings.end()) return false;
   auto* props = found->second.container.get();
   auto* geometry = props->First(A, "prstGeom");
   if (!geometry) geometry = props->First(A, "custGeom");
   if (!geometry) return false;
-  for (auto name : {"noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"})
-    if (auto* prior = props->First(A, name)) props->Take(prior);
-  if (Flag(props->parent.get(), "useBgFill")) props->parent->SetAttr("useBgFill", "0");
-  // spPr is in the Presentation namespace. Reuse the geometry's DrawingML
-  // prefix and any local namespace declarations for the new fill element.
-  auto copy = geometry->Clone(false);
-  copy->name.replace(copy->name.size() - geometry->Local().size(), geometry->Local().size(), "solidFill");
-  std::erase_if(copy->attrs, [](const Attribute& a) { return a.uri != "http://www.w3.org/2000/xmlns/"; });
-  copy->text.clear();
-  props->Insert(std::move(copy), geometry->Next())->Add("srgbClr")->SetAttr("val", base::StringPrintf("%06X", rgb));
+
+  if (outline && ((!outline->width && !outline->color) || outline->color.value_or(0) > 0xffffff ||
+      (outline->width && (!std::isfinite(*outline->width) || *outline->width < 0.1 || *outline->width > 512)))) return false;
+  auto paint = fill ? BuildSlideFill(*fill, geometry->uri) : nullptr;
+  if (fill && !paint) return false;
+
+  auto replace = [](Node* properties, std::unique_ptr<Node> value) {
+    for (auto name : {"noFill", "solidFill", "gradFill", "blipFill", "pattFill", "grpFill"})
+      if (auto* prior = properties->First(A, name)) properties->Take(prior);
+    Node* before = nullptr;
+    for (const auto& child : properties->children) {
+      if (child->name.empty() || child->Is(A, "xfrm") || child->Is(A, "prstGeom") || child->Is(A, "custGeom")) continue;
+      before = child.get();
+      break;
+    }
+    properties->Insert(std::move(value), before);
+  };
+  auto apply = [&](Node* properties, std::unique_ptr<Node> value) {
+    if (value) replace(properties, std::move(value));
+    if (outline) ApplySlideOutline(properties, geometry->uri, *outline);
+  };
+  if (auto point = diagram_fill_points.find(shape); point != diagram_fill_points.end()) {
+    auto* node = point->second.container.get();
+    Node* properties = nullptr;
+    Node* before = nullptr;
+    for (const auto& child : node->children) {
+      if (child->uri != node->uri) continue;
+      if (child->Local() == "spPr") properties = child.get();
+      if (!before && (child->Local() == "t" || child->Local() == "extLst")) before = child.get();
+    }
+    apply(properties ? properties : node->Add("spPr", before), paint ? paint->Clone() : nullptr);
+    modified.insert(point->second.part);
+  }
+  if (paint && Flag(props->parent.get(), "useBgFill")) props->parent->SetAttr("useBgFill", "0");
+  apply(props, std::move(paint));
   modified.insert(found->second.part);
   return true;
 }

@@ -301,7 +301,23 @@ bool SetSeriesFill(Node* bars, const DocumentEdits::SheetChartEdit::SeriesFill& 
     series = candidate;
   }
   if (!series) return false;
-  auto* props = Element(series, "spPr", " invertIfNegative pictureOptions dPt dLbls trendline errBars cat val shape extLst ");
+  Node* owner = series;
+  if (fill.point) {
+    Node* point = nullptr;
+    for (auto* candidate : series->All(C, "dPt")) {
+      size_t id;
+      if (!base::StringToSizeT(Attr(Child(candidate, "idx"), "val"), &id) || id != *fill.point) continue;
+      if (point) return false;
+      point = candidate;
+    }
+    if (!point) {
+      point = series->Add("dPt", Before(series, " dLbls trendline errBars cat val shape extLst "));
+      point->Add("idx")->SetAttr("val", base::NumberToString(*fill.point));
+    }
+    owner = point;
+  }
+  auto* props = Element(owner, "spPr", fill.point ? " pictureOptions extLst " :
+      " invertIfNegative pictureOptions dPt dLbls trendline errBars cat val shape extLst ");
   // Replace only the fill choice. Per-point overrides, the outline and other effects survive.
   std::erase_if(props->children, [](const auto& child) {
     return child->Is(A, "noFill") || child->Is(A, "solidFill") || child->Is(A, "gradFill") ||

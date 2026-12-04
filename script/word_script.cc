@@ -6,6 +6,7 @@
 #include "ui/views/controls/textfield/textfield.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <iterator>
 #include <mutex>
@@ -328,9 +329,9 @@ class Session {
     auto value = result_.error.empty() ? Dispatch(*req) : std::nullopt;
     if (write) {
       // Report a page total only if every queued write was a replacement there.
-      if (has_writes_ && !previous_count) result_.page_replacements.reset();
+      if (result_.submitted_edits && !previous_count) result_.page_replacements.reset();
       if (result_.page_replacements) *result_.page_replacements += previous_count.value_or(0);
-      has_writes_ = true;
+      result_.submitted_edits = true;
     }
     if (!value) {
       if (result_.error.empty()) Fail("Invalid arguments for this operation.");
@@ -388,7 +389,7 @@ class Session {
   DocumentScriptResult Finish(std::string error) {
     if (!error.empty()) result_.error = std::move(error);
     if (result_.error.empty()) {
-      result_.report_only = !result_.report.empty() && !has_writes_;
+      result_.report_only = !result_.report.empty() && !result_.submitted_edits;
       for (size_t id = 0; id < model_->checkboxes.size(); ++id) {
         const auto& field = model_->checkboxes[id];
         if (field.original != field.current) result_.form_values.emplace(id, field.current);
@@ -675,6 +676,13 @@ class Session {
     MarkChanged(id);
   }
 
+  void AppendBodyText(size_t id, std::vector<size_t>& ids) const {
+    const auto& block = blocks_.at(id);
+    if (block.body_paragraph || block.table_id >= 0 || block.inserted_table) ids.push_back(id);
+    if (auto cells = inserted_.find(id); cells != inserted_.end())
+      ids.insert(ids.end(), cells->second.begin(), cells->second.end());
+  }
+
   std::optional<std::vector<size_t>> ChapterParagraphs(const base::DictValue& scope) const {
     const auto heading = scope.FindInt("chapter");
     const auto nested = scope.FindBool("includeSubchapters");
@@ -688,9 +696,7 @@ class Session {
       const auto& block = blocks_.at(*it);
       if (it != first && block.body_paragraph && block.outline < 9 &&
           (!*nested || block.outline <= root.outline)) break;
-      if (block.body_paragraph || block.table_id >= 0 || block.inserted_table) ids.push_back(*it);
-      if (auto cells = inserted_.find(*it); cells != inserted_.end())
-        ids.insert(ids.end(), cells->second.begin(), cells->second.end());
+      AppendBodyText(*it, ids);
     }
     return ids;
   }
@@ -719,7 +725,7 @@ class Session {
     const auto pattern = match_case ? needle : base::i18n::FoldCase(needle);
     size_t matched = 0, replaced = 0;
     Ranges targets;
-    std::optional<std::vector<size_t>> chapter_ids;
+    std::optional<std::vector<size_t>> body_order;
     auto whole = [&](size_t id) {
       size_t length = 0;
       for (const auto& run : Get(id).runs) length += run.text.size();
@@ -733,15 +739,17 @@ class Session {
       for (const auto& [id, block] : blocks_)
         if (block.section == size_t(*section) && (!shape || block.shape == *shape)) whole(id);
     } else if (scope->is_string() && scope->GetString() == "body") {
-      for (const auto& [id, block] : blocks_) if (block.body_paragraph) whole(id);
+      body_order.emplace();
+      for (size_t id : word_order_) AppendBodyText(id, *body_order);
+      for (size_t id : *body_order) whole(id);
     } else if (scope->is_string() && scope->GetString() == "page") {
       if (page_stale_) return Fail("An edit crossed the captured page boundary. Run the page operation in a new script.", IDS_CROFFICE_SCRIPT_RANGE);
       targets = page_.ranges;
       if (replacement_arg) result_.page_replacements = 0;
     } else if (scope->is_dict() && scope->GetDict().contains("chapter")) {
-      chapter_ids = ChapterParagraphs(scope->GetDict());
-      if (!chapter_ids) return Fail("The chapter is no longer available.");
-      for (size_t id : *chapter_ids) whole(id);
+      body_order = ChapterParagraphs(scope->GetDict());
+      if (!body_order) return Fail("The chapter is no longer available.");
+      for (size_t id : *body_order) whole(id);
     } else if (scope->is_dict() && scope->GetDict().contains("section")) {
       auto part = ResolveStory(scope->GetDict(), false);
       if (!part) return {};
@@ -757,10 +765,8 @@ class Session {
 
     base::ListValue found;
     std::vector<size_t> ordered_targets;
-    if (chapter_ids) ordered_targets = std::move(*chapter_ids);
-    else if (!result_.chapter_moves.empty() && scope->is_string() && scope->GetString() == "body") {
-      for (size_t id : word_order_) if (targets.contains(id)) ordered_targets.push_back(id);
-    } else {
+    if (body_order) ordered_targets = std::move(*body_order);
+    else {
       for (const auto& [id, ranges] : targets) ordered_targets.push_back(id);
     }
     for (size_t id : ordered_targets) {
@@ -844,6 +850,8 @@ class Session {
         if (result_.page_replacements) *result_.page_replacements += matches.size();
       }
     }
+    if (model_->format == "docx" && !result_.word_search_matched.value_or(false))
+      result_.word_search_matched = matched != 0;
     if (!replacement_arg) return base::Value(std::move(found));
     base::DictValue summary;
     summary.Set("matched", static_cast<double>(matched));
@@ -1965,6 +1973,73 @@ class Session {
     return base::Value(std::move(result));
   }
 
+  base::Value ChartFormat(const OfficeChart& chart) const {
+    auto numeric = [](std::optional<double> value) { return value ? base::Value(*value) : base::Value(); };
+    constexpr std::array positions = {"left", "right", "top", "bottom", "topRight"};
+    base::DictValue legend, category, value_axis;
+    legend.Set("visible", chart.legend);
+    legend.Set("position", chart.legend ? base::Value(positions[static_cast<size_t>(chart.legend_position)]) : base::Value());
+    category.Set("labelRotation", chart.category_style.rotation);
+    category.Set("labelInterval", chart.category_display.explicit_label_interval ?
+        base::Value(static_cast<double>(chart.category_display.label_interval)) : base::Value());
+    value_axis.Set("minimum", numeric(chart.minimum));
+    value_axis.Set("maximum", numeric(chart.maximum));
+    value_axis.Set("majorUnit", numeric(chart.major_unit));
+    bool on = false, off = false;
+    auto observe = [&](const OfficeChart::DataLabel& label) {
+      if (!label.deleted && label.value) on = true;
+      else off = true;
+    };
+    for (const auto& series : chart.series) {
+      const size_t count = series.value_source ? static_cast<size_t>(series.value_source->cells.CellCount()) : series.values.size();
+      size_t overrides = 0;
+      for (const auto& [index, label] : series.point_labels) {
+        if (index >= count) continue;
+        observe(label);
+        ++overrides;
+      }
+      if (!count || overrides < count) observe(series.labels);
+    }
+    return base::Value(base::DictValue().Set("legend", std::move(legend)).Set("categoryAxis", std::move(category))
+        .Set("valueAxis", std::move(value_axis)).Set("dataLabels", base::DictValue().Set("showValue",
+            on && off ? base::Value() : base::Value(on))));
+  }
+
+  std::optional<base::Value> ChartSeriesDetails(const OfficeChart& source, const base::DictValue& req, bool points) {
+    const auto* id = req.FindString("seriesId");
+    uint32_t requested;
+    if (!id || !base::StringToUint(*id, &requested)) return Fail("Expected a chart series ID.");
+    const auto found = std::ranges::find(source.series, std::optional(requested), &OfficeChart::Series::series_id);
+    if (found == source.series.end() || std::ranges::count(source.series, std::optional(requested), &OfficeChart::Series::series_id) != 1)
+      return Fail("Chart series is missing or ambiguous.");
+    if (!points) {
+      constexpr std::array sources = {"automatic", "rgb", "theme", "none", "other"};
+      using Source = OfficeChart::Series::FillSource;
+      return base::Value(base::DictValue().Set("fillSource", sources[static_cast<size_t>(found->fill_source)])
+          .Set("theme", found->fill_theme.empty() ? base::Value() : base::Value(found->fill_theme))
+          .Set("fill", found->fill_source == Source::kNone || found->fill_source == Source::kOther ? base::Value() :
+              base::Value(base::StringPrintf("#%06X", found->rgb & 0xffffff))));
+    }
+    if (model_->opening_viewport) return Fail("Chart points are unavailable while the worksheet is loading.");
+    const size_t count = found->value_source ? static_cast<size_t>(found->value_source->cells.CellCount()) : found->values.size();
+    if (count > 65536) return Fail("Chart series exceeds the point limit.");
+    std::vector<size_t> original;
+    const auto chart = model_->ResolveSheetChart(source, false, &original);
+    const auto series = std::ranges::find(chart.series, std::optional(requested), &OfficeChart::Series::series_id);
+    base::ListValue result;
+    size_t units = 0;
+    if (series != chart.series.end()) {
+      for (size_t i = 0; i < std::min(original.size(), series->values.size()); ++i) {
+        if (!series->values[i] || !std::isfinite(*series->values[i])) continue;
+        units += chart.categories[i].size();
+        if (units > (8u << 20)) return Fail("Chart labels exceed the result limit.");
+        result.Append(base::DictValue().Set("sourceIndex", static_cast<int>(original[i]))
+            .Set("category", chart.categories[i]).Set("value", *series->values[i]));
+      }
+    }
+    return base::Value(std::move(result));
+  }
+
   std::optional<base::Value> SheetCharts(const base::DictValue& req, const std::string& op) {
     const auto sheet = req.FindInt("sheet");
     if (!sheet || *sheet < 0 || !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet)) ||
@@ -1984,12 +2059,16 @@ class Session {
     const bool create = op == "sheetAddChart";
     const auto* id = req.FindString("id");
     if (!create && (!id || id->empty())) return Fail("Expected an existing worksheet chart.");
-    if (op == "sheetChartData" || op == "sheetChartSeries") {
+    if (op == "sheetChartData" || op == "sheetChartSeries" || op == "sheetChartFormat" ||
+        op == "sheetSeriesFormat" || op == "sheetSeriesPoints") {
       const auto found = std::ranges::find(drawings, *id, &SheetDrawing::chart_id);
       if (found == drawings.end() || !found->picture.chart) return Fail("Expected a current worksheet chart.");
       const bool series_handles = op == "sheetChartSeries";
-      if (series_handles && found->chart_type == SheetDrawing::ChartType::kOther)
+      if (op != "sheetChartData" && found->chart_type == SheetDrawing::ChartType::kOther)
         return Fail("Choose a clustered or stacked column chart.");
+      if (op == "sheetChartFormat") return ChartFormat(*found->picture.chart);
+      if (op == "sheetSeriesFormat" || op == "sheetSeriesPoints")
+        return ChartSeriesDetails(*found->picture.chart, req, op == "sheetSeriesPoints");
       const auto chart = model_->ResolveSheetChart(*found->picture.chart, /*include_hidden=*/series_handles);
       base::ListValue result;
       if (series_handles) {
@@ -2061,7 +2140,13 @@ class Session {
       uint32_t index;
       const auto rgb = fill ? ParseRgbColor(*fill) : std::nullopt;
       if (!series_id || !base::StringToUint(*series_id, &index) || !rgb) return Fail("Invalid chart series or fill color.");
-      edit.series_fill = DocumentEdits::SheetChartEdit::SeriesFill{index, *rgb};
+      std::optional<size_t> point;
+      if (format->contains("sourceIndex")) {
+        const auto n = format->FindInt("sourceIndex");
+        if (!n || *n < 0 || *n >= 65536) return Fail("Invalid chart point.");
+        point = *n;
+      }
+      edit.series_fill = DocumentEdits::SheetChartEdit::SeriesFill{index, *rgb, point};
     }
     if (const auto* legend = req.FindDict("legend")) {
       edit.legend_visible = legend->FindBool("visible");
@@ -2134,6 +2219,13 @@ class Session {
       if (found == drawings.end() || !found->picture.chart || (!edit.ChangesChartPart() && !edit.placement))
         return Fail("Supply a current chart and at least one chart property.");
       if (edit.placement && found->group_member) return Fail("A grouped chart has no independent worksheet anchors.");
+      if (edit.series_fill && edit.series_fill->point) {
+        const auto& chart = *found->picture.chart;
+        const auto series = std::ranges::find(chart.series, std::optional(edit.series_fill->id), &OfficeChart::Series::series_id);
+        if (series == chart.series.end()) return Fail("Chart series is missing.");
+        const size_t count = series->value_source ? static_cast<size_t>(series->value_source->cells.CellCount()) : series->values.size();
+        if (*edit.series_fill->point >= count) return Fail("Chart point is outside the series.");
+      }
       auto state = DescribeSheetChart(*found);
       const auto& info = state.GetDict();
       if (edit.title && info.FindString("title") && *info.FindString("title") == *edit.title) edit.title.reset();
@@ -2153,6 +2245,50 @@ class Session {
         return DescribeSheetChart(drawing);
     }
     return Fail("The edited worksheet chart could not be read back.");
+  }
+
+  std::optional<base::Value> SheetRulesAndPanes(const base::DictValue& req, const std::string& op) {
+    const auto sheet = req.FindInt("sheet");
+    if (!sheet || *sheet < 0 || !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet)) ||
+        model_->worksheet_styles[*sheet].chart_sheet) return Fail("Expected a visible worksheet.");
+    const auto& styles = model_->worksheet_styles[*sheet];
+    if (op == "sheetFreeze") return base::Value(base::DictValue().Set("rows", styles.frozen_rows).Set("columns", styles.frozen_columns));
+    if (model_->opening_viewport || model_->sheet_locked[*sheet]) return Fail("This worksheet is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    DocumentEdits action;
+    if (op == "setSheetFreeze") {
+      const auto rows = req.FindInt("rows"), columns = req.FindInt("columns");
+      if (!rows || !columns || *rows < 0 || *rows >= 1048576 || *columns < 0 || *columns >= 16384 ||
+          !model_->can_save_workbook_view) return Fail("Invalid frozen pane settings.");
+      if ((*rows || *columns) && styles.view == WorksheetStyles::View::kPageLayout)
+        return Fail("Switch out of page layout before freezing panes.");
+      if (styles.frozen_rows == *rows && styles.frozen_columns == *columns && !styles.split_x && !styles.split_y)
+        return base::Value(true);
+      const size_t stable = sheet_order_.empty() ? size_t(*sheet) : size_t(sheet_order_.at(*sheet));
+      action.freeze_panes = DocumentEdits::FreezePanes{size_t(*sheet), *rows, *columns,
+          stable == page_.section ? page_.sheet_view_origin : std::nullopt};
+    } else {
+      const auto* address = req.FindString("address");
+      const auto range = address ? CellRange::Parse(*address) : std::nullopt;
+      const auto* list = req.FindList("choices");
+      const auto allow_blank = req.FindBool("allowBlank");
+      if (!range || !list || list->empty() || !allow_blank || styles.protected_contents)
+        return Fail("Expected a writable range and a list of choices.");
+      auto& edit = action.list_validation.emplace();
+      edit.sheet = *sheet;
+      edit.range = *range;
+      edit.allow_blank = *allow_blank;
+      size_t length = list->size() - 1;
+      for (const auto& item : *list) {
+        if (!item.is_string()) return Fail("Expected a text list choice.");
+        auto choice = base::UTF8ToUTF16(item.GetString());
+        length += choice.size() + std::count(choice.begin(), choice.end(), u'"');
+        if (length > 255 || choice.empty() || !PlainText(choice) || choice.contains(u','))
+          return Fail("Use comma-free list choices within 255 characters.");
+        edit.choices.push_back(std::move(choice));
+      }
+    }
+    if (!FlushWorkbookTabs(false, std::move(action))) return {};
+    return base::Value(true);
   }
 
   std::optional<base::Value> WorksheetView(const base::DictValue& req, bool write) {
@@ -2506,9 +2642,12 @@ class Session {
       auto bounds = item.bounds;
       bounds.Offset(gfx::Vector2dF(model_->SlideOffset(id, live_offsets_)));
       auto descriptor = base::DictValue().Set("id", id).Set("type", item.type).Set("name", item.name)
+          .Set("geometry", item.geometry.empty() ? base::Value() : base::Value(item.geometry))
+          .Set("isSmartArt", item.smart_art).Set("isTitle", item.title)
           .Set("text", texts.contains(id) ? texts.at(id) : std::u16string())
           .Set("canSetText", single_text_paragraphs_.contains(id)).Set("canResize", model_->CanResizePicture(id))
-          .Set("canFill", model_->shape_fills.contains(id)).Set("canAlign", live_offsets_.contains(id)).Set("canMove", live_offsets_.contains(id))
+          .Set("canFill", model_->shape_fills.contains(id)).Set("canSetOutline", model_->shape_fills.contains(id))
+          .Set("canAlign", live_offsets_.contains(id)).Set("canMove", live_offsets_.contains(id))
           .Set("bounds", base::DictValue().Set("x", bounds.x()).Set("y", bounds.y())
               .Set("width", bounds.width()).Set("height", bounds.height()));
       if (title_only) return base::Value(std::move(descriptor));
@@ -2571,12 +2710,43 @@ class Session {
     if (!id || !section || !model_->slide_shapes.contains(*id) ||
         model_->slide_shapes.at(*id).section != size_t(*section)) return Fail("Unknown shape on this slide.");
     if (op == "shapeSize") return ResizePicture(req, *id);
-    if (op == "shapeFill") {
+    if (op == "shapeOutline") {
+      if (!model_->shape_fills.contains(*id)) return Fail("This shape does not support outline edits.");
       const auto* color = req.Find("color");
       const auto rgb = color ? ParseRgbColor(*color) : std::nullopt;
-      if (!model_->shape_fills.contains(*id) || !rgb) return Fail("Specify a fillable shape and #RRGGBB.");
-      if (model_->shape_fills.at(*id) == *rgb) result_.shape_fills.erase(*id);
-      else result_.shape_fills[*id] = *rgb;
+      const auto width = req.FindDouble("width");
+      if ((color && !rgb) || (req.contains("width") && (!width || !std::isfinite(*width) || *width < 0.1 || *width > 512)) ||
+          (!rgb && !width)) return Fail("Specify an outline color as #RRGGBB or a width from 0.1 to 512 DIP.");
+      auto& outline = result_.shape_outlines[*id];
+      if (rgb) outline.color = rgb;
+      if (width) outline.width = width;
+      return base::Value(true);
+    }
+    if (op == "shapeFill") {
+      if (!model_->shape_fills.contains(*id)) return Fail("This shape does not support fill edits.");
+      const auto* color = req.Find("color");
+      if (req.contains("bands") || req.contains("gradient")) {
+        const bool smooth = req.contains("gradient");
+        const auto* list = req.FindList(smooth ? "gradient" : "bands");
+        const auto angle = req.FindInt("angle");
+        if (color || (smooth && req.contains("bands")) || !list || !angle || *angle < 0 || *angle >= 360 ||
+            list->size() < 2 || list->size() > 16)
+          return Fail("Specify either bands or a gradient with 2 to 16 colors and an integer angle from 0 to 359.");
+        SlideLinearFill fill;
+        fill.mode = smooth ? SlideLinearFill::Mode::kGradient : SlideLinearFill::Mode::kBands;
+        fill.angle = *angle;
+        for (const auto& value : *list) {
+          const auto rgb = ParseRgbColor(value);
+          if (!rgb) return Fail("Specify fill colors as #RRGGBB.");
+          fill.colors.push_back(*rgb);
+        }
+        result_.shape_fills.insert_or_assign(*id, std::move(fill));
+      } else {
+        const auto rgb = color ? ParseRgbColor(*color) : std::nullopt;
+        if (!rgb) return Fail("Specify a fill color as #RRGGBB.");
+        if (model_->shape_fills.at(*id) == *rgb) result_.shape_fills.erase(*id);
+        else result_.shape_fills[*id] = *rgb;
+      }
       return base::Value(true);
     }
     if (!live_offsets_.contains(*id)) return Fail("This shape cannot be moved.");
@@ -2722,7 +2892,10 @@ class Session {
     }
     if (*op == "tabEdit") return EditTab(req);
     if (model_->format == "xlsx") {
-      if (*op == "sheetChartSeries" || *op == "sheetChartData" || *op == "sheetSelectedChart" || *op == "sheetCharts" || *op == "sheetAddChart" || *op == "sheetEditChart") return SheetCharts(req, *op);
+      if (*op == "sheetChartFormat" || *op == "sheetSeriesFormat" || *op == "sheetSeriesPoints" ||
+          *op == "sheetChartSeries" || *op == "sheetChartData" || *op == "sheetSelectedChart" || *op == "sheetCharts" || *op == "sheetAddChart" || *op == "sheetEditChart") return SheetCharts(req, *op);
+      if (*op == "sheetFreeze" || *op == "setSheetFreeze" || *op == "sheetSetListValidation")
+        return SheetRulesAndPanes(req, *op);
       if (*op == "sheetView" || *op == "setSheetView") return WorksheetView(req, *op == "setSheetView");
       if (*op == "pivots" || *op == "pivotFields" || *op == "setPivotFilter" || *op == "refreshPivot") {
         const auto sheet = req.FindInt("sheet");
@@ -2883,10 +3056,12 @@ class Session {
       if (*op == "selectedShape")
         return section == static_cast<int>(page_.section) && page_.selected_shape
             ? base::Value(base::DictValue().Set("id", *page_.selected_shape).Set("canMove", live_offsets_.contains(*page_.selected_shape))
+                .Set("canFill", model_->shape_fills.contains(*page_.selected_shape))
+                .Set("canSetOutline", model_->shape_fills.contains(*page_.selected_shape))
                 .Set("canResize", model_->CanResizePicture(*page_.selected_shape))) : base::Value();
       if (*op == "shapes" || *op == "titleShape") return ReadSlideShapes(section, *op == "titleShape");
       if (*op == "setShapeText") return SetShapeText(req);
-      if (*op == "shapeFill" || *op == "shapeAlign" || *op == "shapeSize" || *op == "shapeMove") return EditSlideShape(req, *op);
+      if (*op == "shapeFill" || *op == "shapeOutline" || *op == "shapeAlign" || *op == "shapeSize" || *op == "shapeMove") return EditSlideShape(req, *op);
       if (*op == "slideShapes") {
         base::ListValue ids;
         std::set<int> seen;
@@ -3261,7 +3436,6 @@ class Session {
   std::map<int, size_t> single_text_paragraphs_;
   WordScriptPage page_;
   std::unique_ptr<gfx::FontList> default_font_;
-  bool has_writes_ = false;
   bool page_stale_ = false;
   size_t remaining_growth_ = 16u << 20;
   const bool track_ranges_;

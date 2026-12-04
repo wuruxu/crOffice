@@ -765,14 +765,20 @@
       get source() { const value = current().source; return value && Object.freeze({...value}); },
       get placement() { const value = current().placement; return value && Object.freeze({...value}); },
       readData: () => call({op: "sheetChartData", sheet, id: current().id}),
-      getSeries: () => call({op: "sheetChartSeries", sheet, id: current().id}).map(({id, name}) => Object.freeze({
-        id, name,
-        setFormat(format) {
+      getFormat: () => call({op: "sheetChartFormat", sheet, id: current().id}),
+      getSeries: () => call({op: "sheetChartSeries", sheet, id: current().id}).map(({id, name}) => {
+        const read = op => call({op, sheet, id: current().id, seriesId:id});
+        const paint = (format, sourceIndex) => {
           if (!format || typeof format.fill !== "string" || !/^#[0-9a-f]{6}$/i.test(format.fill) ||
-              Object.keys(format).some(k => k !== "fill")) throw new TypeError("Expected a series fill in #RRGGBB format.");
-          edit({seriesFormat: {id, fill: format.fill}});
-        },
-      })),
+              Object.keys(format).some(k => k !== "fill")) throw new TypeError("Expected a fill in #RRGGBB format.");
+          edit({seriesFormat: {id, fill: format.fill, sourceIndex}});
+        };
+        return Object.freeze({
+          id, name, getFormat: () => read("sheetSeriesFormat"), setFormat: format => paint(format, undefined),
+          getPoints: () => read("sheetSeriesPoints").map(point => Object.freeze({...point,
+            setFormat: format => paint(format, point.sourceIndex)})),
+        });
+      }),
       setSource: range => edit(chartSource(range)),
       update: options => edit(chartPatch(options, false)),
     });
@@ -790,6 +796,13 @@
       addChart(options) {
         const patch = chartPatch(options, true);
         return sheetChart(index, null, {op: "sheetAddChart", sheet: index, ...patch, ...chartSource(options.source)});
+      },
+      getFreezePanes: () => call({op: "sheetFreeze", sheet: index}),
+      setFreezePanes({rows, columns}) {
+        if (!Number.isInteger(rows) || rows < 0 || rows >= 1048576 ||
+            !Number.isInteger(columns) || columns < 0 || columns >= 16384)
+          throw new RangeError("Supply frozen row and column counts, leaving at least one scrollable cell.");
+        queue({op:"setSheetFreeze", sheet:index, rows, columns});
       },
       getView: () => call({op: "sheetView", sheet: index}),
       setView(view) {
@@ -983,6 +996,13 @@
             queue({op: "autoFitColumns", ...target, maxWidth});
           },
           getFormulaErrors: () => call({op: "excelFormulaErrors", ...target}),
+          setDataValidation({type, choices, allowBlank = true}) {
+            if (type !== "list" || !Array.isArray(choices) || !choices.length || typeof allowBlank !== "boolean" ||
+                choices.some(v => typeof v !== "string" || !v.length || /[,\u0000-\u001f]/.test(v)) ||
+                choices.join(",").replace(/"/g, '""').length > 255)
+              throw new TypeError("Expected comma-free list choices within 255 characters.");
+            queue({op:"sheetSetListValidation", ...target, choices:[...choices], allowBlank});
+          },
           getDataValidation: () => call({op: "excelDataValidation", ...target}),
           findAll: (needle, options = {}) => call({op: "excelFind", ...target, needle,
             wholeCell: options.wholeCell, limit: options.limit}),
@@ -1053,7 +1073,31 @@
         queue({op: "shapeSize", section, shape: item.id, ...size});
       },
       setText: text => setText(item.id, text),
-      setFill: color => queue({op: "shapeFill", section, shape: item.id, color}),
+      setOutline({color, width}) {
+        if (color === undefined && width === undefined)
+          throw new TypeError("Specify an outline color or width.");
+        if (color !== undefined && (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)))
+          throw new TypeError("Specify an outline color as #RRGGBB.");
+        if (width !== undefined && (!Number.isFinite(width) || width < 0.1 || width > 512))
+          throw new RangeError("Specify an outline width from 0.1 to 512 DIP.");
+        queue({op: "shapeOutline", section, shape: item.id, color, width});
+      },
+      setFill(fill) {
+        if (typeof fill === "string") {
+          queue({op: "shapeFill", section, shape: item.id, color: fill});
+          return;
+        }
+        if (!fill || typeof fill !== "object" || ("gradient" in fill) === ("bands" in fill))
+          throw new TypeError("Specify a gradient or color bands.");
+        const smooth = "gradient" in fill;
+        const colors = smooth ? fill.gradient : fill.bands;
+        const angle = fill.angle ?? 0;
+        if (!Array.isArray(colors) || colors.length < 2 || colors.length > 16 ||
+            !Number.isInteger(angle) || angle < 0 || angle >= 360 ||
+            [...colors].some(color => typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)))
+          throw new TypeError("Use 2 to 16 #RRGGBB colors and an integer angle from 0 to 359.");
+        queue({op: "shapeFill", section, shape: item.id, [smooth ? "gradient" : "bands"]: [...colors], angle});
+      },
       moveBy({x, y}) {
         if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y))
           throw new RangeError("Specify integer x and y offsets in DIP.");

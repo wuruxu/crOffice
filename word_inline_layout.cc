@@ -647,10 +647,15 @@ struct MathBox {
   struct Label { std::u16string_view text; gfx::Rect bounds; gfx::FontList font; bool stretch = false; std::optional<SkPath> glyph; bool horizontal = false; std::optional<uint32_t> rgb; };
   struct Rule { gfx::Point first, last; int thickness = 0; };
   int width = 0, above = 0, below = 0;
-  std::optional<int> alignment_point;
+  std::optional<int> alignment_point, manual_indent;
+  std::vector<int> operators;
   std::vector<Label> labels;
   std::vector<Rule> rules;
   void Place(MathBox child, int x, int y) {
+    for (int offset : child.operators) {
+      if (operators.size() == 255) break;
+      operators.push_back(x + offset);
+    }
     if (!alignment_point && child.alignment_point) alignment_point = x + *child.alignment_point;
     width = std::max(width, x + child.width);
     above = std::max(above, child.above - y);
@@ -1081,11 +1086,10 @@ std::vector<MathBox> MeasureDisplayRows(const WordMatrix& matrix, base::span<con
     return rows;
   }
   MathBox row, chunk, repeated, leading, wrapped_leading;
-  bool force = false;
   auto flush = [&](int next_repeat_width = 0) {
     if (!leading.width && !chunk.width && chunk.labels.empty() && chunk.rules.empty()) return;
-    int indent = rows.empty() || matrix.wrap_right || matrix.wrap_indent >= width ? 0 : matrix.wrap_indent;
-    if (row.width && (force || (width && row.width + leading.width + chunk.width + next_repeat_width > width - indent))) {
+    int indent = row.manual_indent.value_or(rows.empty() || matrix.wrap_right || matrix.wrap_indent >= width ? 0 : matrix.wrap_indent);
+    if (row.width && (width && row.width + leading.width + chunk.width + next_repeat_width > width - indent)) {
       if (repeated.width) row.Place(std::move(repeated), row.width, 0);
       if (wrapped_leading.width) leading = std::move(wrapped_leading);
       rows.push_back(std::move(row));
@@ -1097,12 +1101,21 @@ std::vector<MathBox> MeasureDisplayRows(const WordMatrix& matrix, base::span<con
     row.Place(std::move(chunk), row.width, 0);
     chunk = {};
     repeated = {};
-    force = false;
   };
   bool has_operand = false;
   for (size_t i = 0; i < line.size(); ++i) {
     auto term = line.subspan(i, 1u);
-    if (term.front().manual_break) { flush(); force = true; }
+    if (term.front().manual_break) {
+      flush();
+      if (row.width) {
+        rows.push_back(std::move(row));
+        row = {};
+        const auto index = term.front().break_alignment;
+        const auto& first = rows.front().operators;
+        row.manual_indent = index && index <= first.size() ? first[index-1] : 0;
+      }
+      has_operand = false;
+    }
     if (term.front().kind != WordMatrix::Term::kText) {
       chunk.Place(MeasureMathCell(matrix, term, font, math, width), chunk.width, 0);
       has_operand = true;
@@ -1122,6 +1135,7 @@ std::vector<MathBox> MeasureDisplayRows(const WordMatrix& matrix, base::span<con
       }
       const bool binary = has_operand;
       auto op = MeasureMathCell(matrix, term, font, math, width, text.substr(0, 1));
+      op.operators.push_back(0);
       if (binary && matrix.break_binary != "after") {
         const bool repeat = matrix.break_binary == "repeat";
         const bool minus = text.front() == u'-' || text.front() == u'−';
@@ -1157,33 +1171,36 @@ gfx::Size LayoutWordMatrix(const WordMatrix& matrix, gfx::Canvas* canvas, gfx::S
   const int available = extent ? std::max(1, extent - left_margin - right_margin) : 0;
   auto cell = MeasureMathCell(matrix, matrix.expression, font, math, available);
   if (!matrix.display_lines.empty()) {
-    struct Row { MathBox box; bool continuation; };
+    struct Row { MathBox box; bool continuation; int aligned_width; };
     std::vector<Row> rows;
     int left = 0, right = 0;
     bool wrapped = false;
     for (const auto& line : matrix.display_lines) {
       auto measured = MeasureDisplayRows(matrix, line, font, math, available);
       wrapped |= measured.size() > 1;
-      for (size_t i = 0; i < measured.size(); ++i) {
-        auto& row = measured[i];
-        if (!i) {
-          const int anchor = matrix.justification == "centerGroup" ? row.alignment_point.value_or(0) : 0;
-          left = std::max(left, anchor);
-          right = std::max(right, row.width - anchor);
-        }
-        rows.push_back({std::move(row), i != 0});
+      int aligned_width = measured.front().width;
+      for (const auto& row : measured) {
+        if (row.manual_indent) aligned_width = std::max(aligned_width, *row.manual_indent + row.width);
       }
+      const int anchor = matrix.justification == "centerGroup" ? measured.front().alignment_point.value_or(0) : 0;
+      left = std::max(left, anchor);
+      right = std::max(right, aligned_width - anchor);
+      for (size_t i = 0; i < measured.size(); ++i)
+        rows.push_back({std::move(measured[i]), i != 0, aligned_width});
     }
     const int width = std::max(left + right, wrapped || left_margin || right_margin ? available : 0);
     int top = -rows.front().box.above;
-    for (auto& [row, continuation] : rows) {
+    int first_line_x = 0;
+    for (auto& [row, continuation, aligned_width] : rows) {
       int x = 0;
-      if (continuation) {
+      if (continuation && row.manual_indent) x = first_line_x + *row.manual_indent;
+      else if (continuation) {
         if (matrix.wrap_right) x = std::max(0, width - row.width);
         else if (matrix.wrap_indent < width) x = std::min(matrix.wrap_indent, std::max(0, width - row.width));
-      } else if (matrix.justification == "center") x = (width - row.width) / 2;
-      else if (matrix.justification == "right") x = width - row.width;
+      } else if (matrix.justification == "center") x = (width - aligned_width) / 2;
+      else if (matrix.justification == "right") x = width - aligned_width;
       else if (matrix.justification == "centerGroup") x = (width - left - right) / 2 + left - row.alignment_point.value_or(0);
+      if (!continuation) first_line_x = x;
       const int axis = top + row.above;
       top = axis + row.below;
       cell.Place(std::move(row), left_margin + x, axis);

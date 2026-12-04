@@ -47,7 +47,7 @@ class Model {
   bool Add(Block block, Binding binding);
   bool Word(Node* root, DocumentEdits& edits);
   void RegisterNote(NoteKey key, const std::string& part, Node* content);
-  bool WriteNote(NoteKey key, const std::u16string& value);
+  bool WriteNote(NoteKey key, const std::u16string& value, const std::vector<std::u16string>& sections);
   Node* CreateSpeakerNote(size_t section, std::string& part);
   std::map<NoteKey, std::pair<std::string, Node*>> note_targets;
   std::map<std::u16string, SheetTableStyle::Element> named_sheet_styles;
@@ -134,11 +134,13 @@ class Model {
   std::shared_ptr<const OfficeDocument> ReadWordDiagram(Node* ids, Node* theme, gfx::Size size);
   bool WritePictureSize(int shape, gfx::Size size);
   bool WriteShapeOffset(int shape, gfx::Vector2d delta);
-  bool WriteShapeFill(int shape, uint32_t rgb);
+  bool WriteShapeStyle(int shape, const SlideFillEdit* fill, const SlideOutlineEdit* outline);
   struct SlidePlacementBinding { Binding properties; gfx::Transform parent; };
   std::map<int, SlidePlacementBinding> move_bindings;
   bool WriteSlideConnections(const std::map<int, gfx::Vector2d>& offsets);
   std::map<int, Binding> fill_bindings, bend_bindings;
+  std::map<int, Binding> diagram_fill_points;
+  std::map<std::string, std::vector<int>> diagram_fill_parts;
   bool WriteConnectorBend(int shape, const SlideAdjustments& adjustment);
   bool ReadPivotTables(const std::string& path, WorksheetStyles& styles);
   bool RefreshPivotTables(Node* workbook, const DocumentEdits& edits);
@@ -160,6 +162,8 @@ class Model {
   struct ChartSource { std::string part; raw_ptr<Node> reference; SheetCommand::RangeArgument range; };
   std::map<Node*, ChartSource> chart_sources;
   bool WriteChartCaches(const DocumentEdits& edits, bool all_sources = false, std::string_view only_part = {});
+  bool WriteListValidation(const DocumentEdits::ListValidation& edit);
+  bool WriteFreezePanes(const DocumentEdits::FreezePanes& edit);
   bool WriteSheetChart(const DocumentEdits::SheetChartEdit& edit);
   bool ExtendTable(size_t sheet, CellAddress selection, bool select_row);
   bool WriteValueFilter(const SheetValueFilter& filter);

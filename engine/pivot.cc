@@ -283,17 +283,20 @@ struct RowHierarchy {
 
 // The same city or store can occur under different parents. Intern each path
 // using its parent and cache member, retaining the report's sibling order.
-struct ThreeLevelRows {
+struct MultiLevelRows {
   struct Member {
     int level, parent, value;
     std::vector<int> children;
     bool header = false, subtotal = false, subtotal_first = false, observed = false, original = false;
   };
-  std::array<int, 3> fields;
-  std::array<std::set<int>, 3> hidden, collapsed;
-  std::array<std::string, 2> subtotal_types;
+  static constexpr int kMaxLevels = 4;
+  using Path = std::array<int, kMaxLevels>;
+  std::vector<int> fields;
+  int Depth() const { return static_cast<int>(fields.size()); }
+  std::array<std::set<int>, kMaxLevels> hidden, collapsed;
+  std::array<std::string, kMaxLevels - 1> subtotal_types;
   std::set<int> subtotal_item_fields;
-  std::array<bool, 2> default_subtotals;
+  std::array<bool, kMaxLevels - 1> default_subtotals{};
   std::map<std::pair<int, int>, int> keys;
   std::vector<Member> members;
   std::vector<int> roots;
@@ -310,7 +313,7 @@ struct ThreeLevelRows {
 };
 
 struct Axis {
-  std::optional<ThreeLevelRows> three_levels;
+  std::optional<MultiLevelRows> multi_level;
   std::optional<RowHierarchy> hierarchy;
   int field = -1, value_slot = -1;
   std::set<int> excluded, observed;
@@ -331,20 +334,20 @@ std::string_view SubtotalItemType(std::string_view aggregation) {
   return aggregation;
 }
 
-bool ReadThreeLevelRows(Node* order, const std::vector<Node*>& entries,
+bool ReadMultiLevelRows(Node* order, const std::vector<Node*>& entries,
                         const std::vector<Node*>& fields, std::string_view aggregation, Axis& rows) {
   if (!order) return false;
-  auto& tree = rows.three_levels.emplace();
-  std::array<std::vector<Node*>, 3> items;
+  auto& tree = rows.multi_level.emplace();
+  std::array<std::vector<Node*>, MultiLevelRows::kMaxLevels> items;
   std::set<int> dimensions;
   for (size_t level = 0; level < entries.size(); ++level) {
     const int field = Index(entries[level], "x");
     if (field < 0 || size_t(field) >= fields.size() || !dimensions.insert(field).second) return false;
-    tree.fields[level] = field;
+    tree.fields.push_back(field);
     auto* list = fields[field]->First(S, "items");
     if (!list) return false;
     items[level] = list->All(S, "item");
-    if (level < 2) {
+    if (level + 1 < entries.size()) {
       auto option = fields[field]->Attr("defaultSubtotal");
       tree.default_subtotals[level] = option != "false" && option != "0";
     }
@@ -364,7 +367,7 @@ bool ReadThreeLevelRows(Node* order, const std::vector<Node*>& entries,
     const auto type = line->Attr("t");
     if (type == "grand") { rows.displayed.push_back(-1); continue; }
     const bool subtotal = type == SubtotalItemType(aggregation) || type == "default";
-    if ((!type.empty() && type != "data" && !subtotal) || path.empty() || path.size() > 3) return false;
+    if ((!type.empty() && type != "data" && !subtotal) || path.empty() || path.size() > entries.size()) return false;
     int key = -1;
     for (size_t level = 0; level < path.size(); ++level) {
       // Office uses 1048832 when the field has no item at this position.
@@ -386,7 +389,7 @@ bool ReadThreeLevelRows(Node* order, const std::vector<Node*>& entries,
     if (key < 0) return false;
     auto& member = tree.members[key];
     if (subtotal) {
-      if (member.level >= 2 || member.subtotal) return false;
+      if (member.level + 1 >= tree.Depth() || member.subtotal) return false;
       auto& kind = tree.subtotal_types[member.level];
       if (!kind.empty() && kind != type) return false;
       kind = type;
@@ -406,9 +409,9 @@ bool ReadAxis(Node* table, std::string_view fields_name, std::string_view items_
     return true;
   }
   auto entries = declaration->All(S, "field");
-  if (fields_name == "rowFields" && entries.size() == 3 &&
+  if (fields_name == "rowFields" && entries.size() >= 3 && entries.size() <= MultiLevelRows::kMaxLevels &&
       std::ranges::all_of(entries, [](Node* field) { return Index(field, "x") >= 0; }))
-    return ReadThreeLevelRows(table->First(S, items_name), entries, fields, aggregation, axis);
+    return ReadMultiLevelRows(table->First(S, items_name), entries, fields, aggregation, axis);
   if (entries.empty() || entries.size() > 2) return false;
   if (fields_name == "rowFields" && entries.size() == 2 &&
       Index(entries[0], "x") >= 0 && Index(entries[1], "x") >= 0) {
@@ -609,17 +612,17 @@ bool UpdateRowHierarchy(Node* table, const std::vector<Node*>& fields, Axis& row
   return true;
 }
 
-bool UpdateThreeLevelRows(Node* table, const std::vector<Node*>& fields, Axis& rows, bool reindex) {
-  auto& tree = *rows.three_levels;
-  std::array<bool, 3> show_all;
+bool UpdateMultiLevelRows(Node* table, const std::vector<Node*>& fields, Axis& rows, bool reindex) {
+  auto& tree = *rows.multi_level;
+  std::array<bool, MultiLevelRows::kMaxLevels> show_all{};
   struct Layout { bool header, subtotal, subtotal_first; };
-  std::array<std::optional<Layout>, 2> layouts;
-  for (int level = 0; level < 3; ++level) {
+  std::array<std::optional<Layout>, MultiLevelRows::kMaxLevels - 1> layouts;
+  for (int level = 0; level < tree.Depth(); ++level) {
     const auto option = fields[tree.fields[level]]->Attr("showAll");
     show_all[level] = option == "true" || option == "1";
   }
   for (const auto& member : tree.members) {
-    if (member.level < 2 && (member.header || member.subtotal) && !member.children.empty() &&
+    if (member.level + 1 < tree.Depth() && (member.header || member.subtotal) && !member.children.empty() &&
         !tree.collapsed[member.level].contains(member.value) && !layouts[member.level])
       layouts[member.level] = Layout{member.header, member.subtotal, member.subtotal_first};
   }
@@ -628,7 +631,7 @@ bool UpdateThreeLevelRows(Node* table, const std::vector<Node*>& fields, Axis& r
     auto& member = tree.members[key];
     const int level = member.level;
     if (tree.hidden[level].contains(member.value) || (!member.observed && !show_all[level])) return;
-    if (level == 2) { next.push_back(key); return; }
+    if (level + 1 == tree.Depth()) { next.push_back(key); return; }
     const bool collapsed = tree.collapsed[level].contains(member.value);
     if (!member.original && member.observed && !member.children.empty()) {
       // Tabular layouts may deliberately have neither a header nor a subtotal.
@@ -647,8 +650,8 @@ bool UpdateThreeLevelRows(Node* table, const std::vector<Node*>& fields, Axis& r
   if (std::ranges::contains(rows.displayed, -1)) next.push_back(-1);
   if (next == rows.displayed && !reindex) return true;
   if (next.empty() || next.size() > kMaxDocumentBlocks) return false;
-  std::array<std::map<int, int>, 3> positions;
-  for (int level = 0; level < 3; ++level) {
+  std::array<std::map<int, int>, MultiLevelRows::kMaxLevels> positions;
+  for (int level = 0; level < tree.Depth(); ++level) {
     auto items = fields[tree.fields[level]]->First(S, "items")->All(S, "item");
     for (size_t i = 0; i < items.size(); ++i) positions[level].emplace(Index(items[i], "x"), i);
   }
@@ -1038,10 +1041,11 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   const auto row_aggregation = measures.front().aggregation.empty() ? "sum" : measures.front().aggregation;
   if (!ReadAxis(table, "rowFields", "rowItems", fields, measures.size(), row_aggregation, rows) ||
       !ReadAxis(table, "colFields", "colItems", fields, measures.size(), row_aggregation, cols) ||
-      (rows.three_levels && std::ranges::any_of(measures, [&](const Measure& m) {
-        if (!m.display.empty() && m.display != "normal" && m.display != "percentOfTotal" && m.display != "percentOfCol" && m.display != "percentOfRow" && m.display != "percentOfParentRow") return true;
+      (rows.multi_level && std::ranges::any_of(measures, [&](const Measure& m) {
+        if (!m.display.empty() && m.display != "normal" && m.display != "percentOfTotal" && m.display != "percentOfCol" && m.display != "percentOfRow" && m.display != "percentOfParentRow" &&
+            !((m.display == "runTotal" || m.display == "percentOfRunningTotal") && std::ranges::contains(rows.multi_level->fields, m.base_field))) return true;
         const auto subtotal = SubtotalItemType(m.aggregation.empty() ? std::string_view("sum") : std::string_view(m.aggregation));
-        return std::ranges::any_of(rows.three_levels->subtotal_types, [&](const auto& type) {
+        return std::ranges::any_of(rows.multi_level->subtotal_types, [&](const auto& type) {
           return !type.empty() && type != "default" && type != subtotal;
         });
       })) ||
@@ -1094,7 +1098,7 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   std::unique_ptr<icu::Collator> caption_collator;
   std::optional<ValueFilter> value_filter;
   if (auto* filters = table->First(S, "filters")) {
-    if (rows.hierarchy || rows.three_levels || table->Attr("subtotalHiddenItems") == "1" ||
+    if (rows.hierarchy || rows.multi_level || table->Attr("subtotalHiddenItems") == "1" ||
         table->Attr("subtotalHiddenItems") == "true") return false;
     for (auto* filter : filters->All(S, "filter")) {
       const int field = Index(filter, "fld");
@@ -1171,8 +1175,8 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   std::map<int, int> selected_pages;
   if (rows.field >= 0) hidden[rows.field] = rows.excluded;
   if (rows.hierarchy) hidden[rows.hierarchy->inner_field] = rows.hierarchy->hidden;
-  if (rows.three_levels) for (int level = 0; level < 3; ++level)
-    hidden[rows.three_levels->fields[level]] = rows.three_levels->hidden[level];
+  if (rows.multi_level) for (int level = 0; level < rows.multi_level->Depth(); ++level)
+    hidden[rows.multi_level->fields[level]] = rows.multi_level->hidden[level];
   if (cols.field >= 0) hidden[cols.field] = cols.excluded;
   if (auto* pages = table->First(S, "pageFields")) for (auto* page : pages->All(S, "pageField")) {
     int f = Index(page, "fld");
@@ -1233,7 +1237,7 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   if (record_width != source_width && record_width != columns.size()) return false;
   auto row_dimension = [&](int field) {
     return field == rows.field || (rows.hierarchy && rows.hierarchy->inner_field == field) ||
-           (rows.three_levels && std::ranges::contains(rows.three_levels->fields, field));
+           (rows.multi_level && std::ranges::contains(rows.multi_level->fields, field));
   };
   auto unused = [&](size_t f) {
     return transient && !manual_groups.contains(f) && !grouped_sources.contains(f) && !row_dimension(f) && cols.field != int(f) && !measure_fields.contains(f) &&
@@ -1283,7 +1287,7 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   std::map<int, std::vector<size_t>> formulas_by_member;
   int item_field = -1;
   if (auto* list = cache->First(S, "calculatedItems")) {
-    if (rows.hierarchy || rows.three_levels || !range_groups.empty() || !manual_groups.empty() || !calculated.empty() ||
+    if (rows.hierarchy || rows.multi_level || !range_groups.empty() || !manual_groups.empty() || !calculated.empty() ||
         value_filter || !captions.empty() || std::ranges::any_of(measures, [](const auto& m) {
           return !m.aggregation.empty() && m.aggregation != "sum";
         })) return false;
@@ -1383,19 +1387,17 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
     }
     return measure.aggregation;
   };
-  auto accumulate = [&](int row_key, int col_key, int child_key, const std::array<int, 3>& path,
+  auto accumulate = [&](int row_key, int col_key, int child_key, const MultiLevelRows::Path& path,
                         const std::vector<SheetOperand>& values, const std::vector<std::string>& errors) {
-    int subtotal_key = -1, outer_subtotal = -1;
-    if (rows.three_levels) {
-      auto& tree = *rows.three_levels;
+    int subtotal_key = -1;
+    if (rows.multi_level) {
+      auto& tree = *rows.multi_level;
       int key = -1;
-      for (int level = 0; level < 3; ++level) {
+      for (int level = 0; level < tree.Depth(); ++level) {
         if (path[level] < 0) return false;
         key = tree.Key(key, path[level], level);
         tree.members[key].observed = true;
-        if (level == 0) outer_subtotal = key;
-        else if (level == 1) subtotal_key = key;
-        else row_key = key;
+        row_key = key;
       }
     }
     if (rows.hierarchy) {
@@ -1414,9 +1416,12 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
         totals.emplace(key, -1);
       }
     }
-    if (outer_subtotal >= 0) {
-      totals.emplace(outer_subtotal, col_key);
-      totals.emplace(outer_subtotal, -1);
+    if (rows.multi_level) {
+      const auto& members = rows.multi_level->members;
+      for (int ancestor = members[row_key].parent; ancestor >= 0; ancestor = members[ancestor].parent) {
+        totals.emplace(ancestor, col_key);
+        totals.emplace(ancestor, -1);
+      }
     }
     for (size_t input : operands) {
       for (const auto& key : totals) {
@@ -1463,7 +1468,8 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
       return true;
     });
     if (!ok) return false;
-    std::array<int, 3> path{-1, -1, -1};
+    MultiLevelRows::Path path;
+    path.fill(-1);
     int row_key = -1, child_key = -1, col_key = -1;
     bool visible = true;
     std::vector<Node*> record;
@@ -1478,8 +1484,8 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
       auto group = range_groups.find(f);
       auto select_member = [&](int key) {
         if (int(f) == rows.field) row_key = key;
-        if (rows.three_levels) for (int level = 0; level < 3; ++level)
-          if (rows.three_levels->fields[level] == int(f)) path[level] = key;
+        if (rows.multi_level) for (int level = 0; level < rows.multi_level->Depth(); ++level)
+          if (rows.multi_level->fields[level] == int(f)) path[level] = key;
         if (rows.hierarchy && int(f) == rows.hierarchy->inner_field) child_key = key;
         if (int(f) == cols.field) col_key = key;
         visible &= !hidden[f].contains(key) && (!selected_pages.contains(f) || key == selected_pages.at(f));
@@ -1745,7 +1751,7 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
     // Report indices referring to category items remain stable when subtotal
     // entries trail the category list, as required by this simple report layout.
     if (!trailing_subtotals) return false;
-    if (rows.three_levels && rows.three_levels->subtotal_item_fields.contains(f)) reindex_subtotals = true;
+    if (rows.multi_level && rows.multi_level->subtotal_item_fields.contains(f)) reindex_subtotals = true;
     size_t count = items.size();
     for (size_t i = 0; i < labels[f].size(); ++i) if (!known.contains(i)) {
       members->Add("item", subtotal)->SetAttr("x", base::NumberToString(i));
@@ -1756,9 +1762,9 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
   }
   const auto row_measures = rows.measures, col_measures = cols.measures;
   const auto old_rows = rows.displayed, old_cols = cols.displayed;
-  if (rows.three_levels && !UpdateThreeLevelRows(table, fields, rows, reindex_subtotals)) return false;
+  if (rows.multi_level && !UpdateMultiLevelRows(table, fields, rows, reindex_subtotals)) return false;
   if (rows.hierarchy && !UpdateRowHierarchy(table, fields, rows)) return false;
-  if ((rows.field >= 0 && !rows.hierarchy && !rows.three_levels && !UpdateAxis(table, fields[rows.field], "rowItems", rows)) ||
+  if ((rows.field >= 0 && !rows.hierarchy && !rows.multi_level && !UpdateAxis(table, fields[rows.field], "rowItems", rows)) ||
       (cols.field >= 0 && !UpdateAxis(table, fields[cols.field], "colItems", cols))) return false;
   if (rows.displayed != old_rows || cols.displayed != old_cols) {
     CellRange result{report.result.first, {report.result.first.row + dr + int(rows.displayed.size()) - 1,
@@ -1770,15 +1776,16 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
       std::map<std::pair<int, size_t>, int> positions;
       std::map<size_t, int> templates;
       std::map<int, int> row_templates;
-      std::array<int, 3> label_columns{};
-      std::array<bool, 3> repeat_labels{};
-      if (axis.three_levels) {
-        if (header_depth < 1 || header_depth > 3) return std::vector<Model::PivotTrack>();
-        for (int level = 0; level < 3; ++level) {
-          auto* field = fields[axis.three_levels->fields[level]];
-          if (level + 1 < 3) {
+      MultiLevelRows::Path label_columns{};
+      std::array<bool, MultiLevelRows::kMaxLevels> repeat_labels{};
+      if (axis.multi_level) {
+        const int depth = axis.multi_level->Depth();
+        if (header_depth < 1 || header_depth > depth) return std::vector<Model::PivotTrack>();
+        for (int level = 0; level < depth; ++level) {
+          auto* field = fields[axis.multi_level->fields[level]];
+          if (level + 1 < depth) {
             const auto compact = field->Attr("compact"), outline = field->Attr("outline");
-            const bool separate = header_depth == 3 || compact == "0" || compact == "false" ||
+            const bool separate = header_depth == depth || compact == "0" || compact == "false" ||
                                   outline == "0" || outline == "false";
             label_columns[level + 1] = std::min(label_columns[level] + int(separate), header_depth - 1);
           }
@@ -1789,8 +1796,10 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
         }
       }
       auto label_members = [&](const std::vector<int>& lines, size_t i) {
-        std::array<int, 3> values{-1, -1, -1}, previous{-1, -1, -1};
-        const auto& tree = *axis.three_levels;
+        MultiLevelRows::Path values, previous;
+        values.fill(-1);
+        previous.fill(-1);
+        const auto& tree = *axis.multi_level;
         if (i) for (int k = tree.MemberKey(lines[i-1]); k >= 0; k = tree.members[k].parent)
           previous[tree.members[k].level] = k;
         for (int k = tree.MemberKey(lines[i]); k >= 0; k = tree.members[k].parent) {
@@ -1803,8 +1812,8 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
       for (size_t i = 0; i < old.size(); ++i) {
         const size_t measure = measures.empty() ? 0 : measures[i];
         positions.try_emplace({old[i], measure}, prefix + i);
-        if (axis.three_levels && old[i] != -1) {
-          const auto& tree = *axis.three_levels;
+        if (axis.multi_level && old[i] != -1) {
+          const auto& tree = *axis.multi_level;
           const int level = tree.members[tree.MemberKey(old[i])].level;
           row_templates.try_emplace(level * 2 + (old[i] < -1), prefix + i);
         }
@@ -1824,8 +1833,8 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
         const int group = axis.hierarchy && key >= 0 ? axis.hierarchy->members[key].first :
                           axis.value_slot == 0 ? int(measure) : key;
         auto it = positions.find({key, measure});
-        if (axis.three_levels && key != -1) {
-          const auto& tree = *axis.three_levels;
+        if (axis.multi_level && key != -1) {
+          const auto& tree = *axis.multi_level;
           const int member = tree.MemberKey(key);
           const int level = tree.members[member].level;
           auto source = row_templates.find(level * 2 + (key < -1));
@@ -1951,6 +1960,63 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
       else return false;
     }
     if (!running && !percent && !percent_diff && !rank && measure.display != "difference") continue;
+    if (rows.multi_level && running) {
+      const auto& tree = *rows.multi_level;
+      const auto field = std::ranges::find(tree.fields, measure.base_field);
+      if (field == tree.fields.end()) return false;
+      const int level = field - tree.fields.begin();
+      using Partition = std::array<int, MultiLevelRows::kMaxLevels + 1>;
+      std::map<int, Partition> partitions;
+      std::map<Partition, Summary> cumulative;
+      auto& groups = summaries[i];
+      std::set<int> visible_columns;
+      for (size_t c = 0; c < cols.displayed.size(); ++c)
+        if (cols.measures.empty() || cols.measures[c] == i) visible_columns.insert(cols.displayed[c]);
+      for (int displayed : rows.displayed) {
+        const int key = tree.MemberKey(displayed);
+        if (key < 0 || tree.members[key].level < level || partitions.contains(key)) continue;
+        int base = key;
+        Partition partition;
+        partition.fill(-1);
+        while (tree.members[base].level > level) {
+          const auto& child = tree.members[base];
+          partition[child.level] = child.value;
+          base = child.parent;
+        }
+        partition[0] = tree.members[base].parent;
+        partitions.emplace(key, partition);
+        for (int column : visible_columns) {
+          partition.back() = column;
+          auto& total = cumulative[partition];
+          auto here = groups.find({key, column});
+          if (here != groups.end()) {
+            if (!here->second.error.empty()) total.error = here->second.error;
+            else total.value += here->second.value;
+            total.count = 1;
+          }
+          if (total.count) groups[{key, column}] = total;
+        }
+      }
+      if (running_percent) for (auto& [group, value] : groups) {
+        auto position = partitions.find(group.first);
+        if (position == partitions.end()) {
+          if (value.error.empty()) {
+            if (value.value == 0) value.error = "#DIV/0!";
+            else value.value = 1;
+          }
+          continue;
+        }
+        auto partition = position->second;
+        partition.back() = group.second;
+        auto total = cumulative.find(partition);
+        if (total == cumulative.end()) continue;
+        if (!total->second.error.empty()) value.error = total->second.error;
+        else if (!total->second.value) value.error = "#DIV/0!";
+        else value.value /= total->second.value;
+      }
+      measure.display = "normal";
+      continue;
+    }
     const bool inner = rows.hierarchy && measure.base_field == rows.hierarchy->inner_field;
     const bool by_row = measure.base_field == rows.field || inner;
     const Axis& axis = by_row ? rows : cols;
@@ -2096,11 +2162,11 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
       const auto& display = measures[index].display;
       int row_group = rows.displayed[r];
       bool heading_only = false;
-      if (rows.three_levels && row_group != -1) {
-        const auto& tree = *rows.three_levels;
+      if (rows.multi_level && row_group != -1) {
+        const auto& tree = *rows.multi_level;
         const int key = tree.MemberKey(row_group);
         const auto& m = tree.members[key];
-        heading_only = row_group >= 0 && m.level < 2 && !tree.collapsed[m.level].contains(m.value) &&
+        heading_only = row_group >= 0 && m.level + 1 < tree.Depth() && !tree.collapsed[m.level].contains(m.value) &&
                        (m.subtotal || !tree.default_subtotals[m.level]);
         row_group = key;
       }
@@ -2139,8 +2205,8 @@ bool RefreshTable(Model& model, size_t sheet, WorksheetStyles::PivotTable& repor
           if (display == "percentOfParentCol") total = {row_group, -1};
           if (display == "percentOfParentRow" || display == "percentOfRootRow") {
             total = {-1, cols.displayed[c]};
-            if (display == "percentOfParentRow" && rows.three_levels && row_group >= 0)
-              total.first = rows.three_levels->members[row_group].parent;
+            if (display == "percentOfParentRow" && rows.multi_level && row_group >= 0)
+              total.first = rows.multi_level->members[row_group].parent;
             if (display == "percentOfParentRow" && rows.hierarchy && row_group >= 0) {
               const auto [parent, child] = rows.hierarchy->members[row_group];
               if (child >= 0) total.first = rows.hierarchy->Key(parent, RowHierarchy::kSubtotal);

@@ -327,6 +327,7 @@ void CodexPanel::AddMessage(bool user, std::u16string_view text) {
   }
   label->SetMultiLine(true);
   label->SetAllowCharacterBreak(true);
+  label->SetSelectable(true);
   label->SetHorizontalAlignment(gfx::ALIGN_TO_HEAD);
   label->SetBackground(views::CreateRoundedRectBackground(
       user ? ui::kColorSysPrimaryContainer : ui::kColorSysSurface2, 12));
@@ -341,14 +342,17 @@ void CodexPanel::ClearEditReview() {
 void CodexPanel::SetEditReview(std::u16string_view summary, base::RepeatingClosure show_last) {
   ClearEditReview();
   review_ = history_->AddChildView(std::make_unique<views::View>());
-  auto* layout = review_->SetLayoutManager(std::make_unique<views::BoxLayout>(Orientation::kVertical));
-  layout->set_cross_axis_alignment(views::LayoutAlignment::kStart);
+  auto* layout = review_->SetLayoutManager(std::make_unique<views::BoxLayout>(Orientation::kHorizontal, gfx::Insets(), 8));
+  layout->set_cross_axis_alignment(views::LayoutAlignment::kCenter);
+  layout->set_main_axis_alignment(views::LayoutAlignment::kEnd);
   if (!summary.empty()) {
     auto* label = review_->AddChildView(std::make_unique<views::Label>(summary));
-    label->SetMultiLine(true);
+    label->SetSelectable(true);
     label->SetHorizontalAlignment(gfx::ALIGN_TO_HEAD);
+    layout->SetFlexForView(label, 1);
   }
   auto* link = review_->AddChildView(std::make_unique<views::Link>(GetStringUTF16(IDS_CROFFICE_AI_VIEW_LAST_EDIT)));
+  link->SetFocusBehavior(views::View::FocusBehavior::ACCESSIBLE_ONLY);
   link->SetCallback(std::move(show_last));
   reveal_latest_ |= scroll_->GetVisibleRect().bottom() >= history_->height() - 1;
 }

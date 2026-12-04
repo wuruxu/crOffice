@@ -16,6 +16,7 @@ struct DocumentScriptResult {
   int error_message = 0;
   bool replaces_rich_story = false;
   std::optional<size_t> page_replacements;
+  std::optional<bool> word_search_matched;  // Across all literal searches in this script.
   // UTF-16 ranges in the final paragraph, keyed by its script snapshot ID.
   std::map<size_t, std::vector<gfx::Range>> word_feedback_ranges;
   std::map<size_t, Block> paragraphs;
@@ -27,7 +28,9 @@ struct DocumentScriptResult {
   std::optional<bool> refresh_toc;
   std::map<std::string, bool> comment_resolutions;
   std::map<size_t, WordCheckboxValue> form_values;
-  std::map<int, uint32_t> shape_fills;
+  std::map<int, SlideFillEdit> shape_fills;
+  std::map<int, SlideOutlineEdit> shape_outlines;
+  bool submitted_edits = false;
   std::map<int, gfx::Vector2d> shape_offsets;
   std::map<int, gfx::Size> picture_sizes;
   std::vector<WordChapterCut> chapter_moves;
@@ -58,6 +61,7 @@ struct WordScriptPage {
   bool can_redo = false;
   std::optional<CellRange> sheet_selection;
   std::string selected_chart_id;
+  std::optional<CellAddress> sheet_view_origin;
   std::optional<int> selected_shape;
   bool shape_fillable = false;
   bool shape_alignable = false;

@@ -592,31 +592,74 @@ bool Model::Add(Block block, Binding binding) {
 
 namespace {
 
-bool ReadNoteParagraph(Node* paragraph, Ns ns, std::vector<Node*>& text, std::u16string& value) {
-  if (!paragraph || !paragraph->Is(ns, "p")) return false;
-  for (const auto& run : paragraph->children) {
+struct NoteSection {
+  Node* owner;
+  Node* before = nullptr;
+  std::vector<Node*> leaves;
+  std::u16string text;
+};
+
+std::u16string NoteLeafText(Node* leaf) {
+  if (leaf->Is(W, "tab")) return u"\t";
+  if (leaf->Is(W, "br") || leaf->Is(W, "cr")) return u"\n";
+  return base::UTF8ToUTF16(leaf->Value());
+}
+
+void SetNoteLeaf(Node* leaf, Ns ns, const std::u16string& text) {
+  if (ns != W || (leaf->Is(W, "t") && text.find_first_of(u"\n\t") == text.npos)) {
+    leaf->SetText(base::UTF16ToUTF8(text), ns == W);
+    return;
+  }
+  Node* run = leaf->parent.get();
+  for (size_t i = 0; i < text.size();) {
+    const auto end = text.find_first_of(u"\n\t", i);
+    if (end != i) run->Add("t", leaf)->SetText(base::UTF16ToUTF8(text.substr(i, end-i)), true);
+    if (end == text.npos) break;
+    run->Add(text[end] == u'\t' ? "tab" : "br", leaf);
+    i = end + 1;
+  }
+  run->Take(leaf);
+}
+
+bool ReadNoteRuns(Node* owner, Ns ns, std::vector<NoteSection>& sections) {
+  for (const auto& run : owner->children) {
     if (run->name.empty() || run->Is(ns, "pPr") || run->Is(A, "endParaRPr") ||
         run->Is(W, "bookmarkStart") || run->Is(W, "bookmarkEnd") || run->Is(W, "proofErr")) continue;
+    if (ns == W && owner->Is(W, "p") && run->Is(W, "hyperlink")) {
+      sections.back().before = run.get();
+      sections.push_back({run.get()});
+      if (!ReadNoteRuns(run.get(), ns, sections)) return false;
+      sections.push_back({owner});
+      continue;
+    }
     if (!run->Is(ns, "r")) return false;
     for (const auto& leaf : run->children) {
       if (leaf->name.empty() || leaf->Is(ns, "rPr") || leaf->Is(W, "footnoteRef") || leaf->Is(W, "endnoteRef")) continue;
-      if (!leaf->Is(ns, "t")) return false;
-      text.push_back(leaf.get());
-      value += base::UTF8ToUTF16(leaf->Value());
+      const bool soft_break = leaf->Is(W, "br") && (leaf->Attr("type", W).empty() || leaf->Attr("type", W) == "textWrapping");
+      if (!leaf->Is(ns, "t") && !leaf->Is(W, "tab") && !leaf->Is(W, "cr") && !soft_break) return false;
+      sections.back().leaves.push_back(leaf.get());
+      sections.back().text += NoteLeafText(leaf.get());
     }
   }
   return true;
 }
 
-// Preserve the run properties on either side of a replacement and leave note
-// reference marks, bookmarks and paragraph properties in their original nodes.
-bool ReplaceNoteParagraph(Node* paragraph, Ns ns, const std::u16string& value) {
-  std::vector<Node*> leaves;
-  std::u16string old;
-  if (!ReadNoteParagraph(paragraph, ns, leaves, old)) return false;
+bool ReadNoteParagraph(Node* paragraph, Ns ns, std::vector<Node*>& leaves, std::u16string& value) {
+  std::vector<NoteSection> sections{{paragraph}};
+  if (!paragraph || !paragraph->Is(ns, "p") || !ReadNoteRuns(paragraph, ns, sections) || sections.size() != 1) return false;
+  leaves = std::move(sections.front().leaves);
+  value += sections.front().text;
+  return true;
+}
+
+bool ReplaceNoteText(NoteSection& section, Ns ns, const std::u16string& value) {
+  const auto& old = section.text;
+  auto& leaves = section.leaves;
   if (old == value) return true;
-  if (leaves.empty())
-    leaves.push_back(paragraph->Add("r", paragraph->First(A, "endParaRPr"))->Add("t"));
+  if (leaves.empty()) {
+    if (section.owner->Is(W, "r")) leaves.push_back(section.owner->Add("t", section.before));
+    else leaves.push_back(section.owner->Add("r", section.before ? section.before : section.owner->First(A, "endParaRPr"))->Add("t"));
+  }
   size_t first = std::mismatch(old.begin(), old.end(), value.begin(), value.end()).first - old.begin();
   if (first < old.size() && first && old[first] >= 0xdc00 && old[first] <= 0xdfff) --first;
   size_t tail = 0;
@@ -627,23 +670,59 @@ bool ReplaceNoteParagraph(Node* paragraph, Ns ns, const std::u16string& value) {
   bool inserted = false;
   size_t start = 0;
   for (auto* leaf : leaves) {
-    auto original = base::UTF8ToUTF16(leaf->Value());
+    auto original = NoteLeafText(leaf);
     const size_t end = start + original.size();
-    if (end >= first && start <= last) {
+    if ((end > first || (end == first && (first == last || end == old.size()))) && start <= last) {
       auto replacement = original.substr(0, std::clamp(first, start, end) - start);
       if (!inserted) { replacement.append(value, first, value.size() - tail - first); inserted = true; }
       replacement.append(original, std::clamp(last, start, end) - start);
-      if (replacement != original) leaf->SetText(base::UTF16ToUTF8(replacement), ns == W);
+      if (replacement != original) SetNoteLeaf(leaf, ns, replacement);
     }
     start = end;
   }
   return true;
 }
+bool ReplaceNoteSection(NoteSection& section, Ns ns, const std::u16string& value) {
+  if (ns != W || value == section.text) return ReplaceNoteText(section, ns, value);
+  std::u16string markers;
+  for (const auto* leaf : section.leaves) {
+    if (leaf->Is(W, "tab")) markers.push_back(u'\t');
+    if (leaf->Is(W, "br") || leaf->Is(W, "cr")) markers.push_back(u'\n');
+  }
+  if (markers.empty()) return ReplaceNoteText(section, ns, value);
+  std::u16string edited_markers;
+  for (char16_t c : value) if (c == u'\n' || c == u'\t') edited_markers.push_back(c);
+  if (markers != edited_markers) return ReplaceNoteText(section, ns, value);
+
+  // Edit around unchanged control nodes so their run styling and break
+  // attributes survive even when the user changes text on both sides.
+  size_t start = 0;
+  NoteSection chunk{section.owner, section.before};
+  for (Node* leaf : section.leaves) {
+    if (leaf->Is(W, "t")) {
+      chunk.leaves.push_back(leaf);
+      chunk.text += NoteLeafText(leaf);
+      continue;
+    }
+    const size_t end = value.find_first_of(u"\n\t", start);
+    chunk.owner = leaf->parent.get();
+    chunk.before = leaf;
+    ReplaceNoteText(chunk, ns, value.substr(start, end - start));
+    chunk = {leaf->parent.get(), leaf->Next()};
+    start = end + 1;
+  }
+  return ReplaceNoteText(chunk, ns, value.substr(start));
+}
+bool ReplaceNoteParagraph(Node* paragraph, Ns ns, const std::u16string& value) {
+  std::vector<NoteSection> sections{{paragraph}};
+  return paragraph && paragraph->Is(ns, "p") && ReadNoteRuns(paragraph, ns, sections) && sections.size() == 1 &&
+         ReplaceNoteSection(sections.front(), ns, value);
+}
 }  // namespace
 
 void Model::RegisterNote(NoteKey key, const std::string& part, Node* content) {
   if (package->signed_package || doc->opening_viewport) return;
-  if (note_targets.contains(key)) { doc->editable_note_text.erase(key); return; }
+  if (note_targets.contains(key)) { doc->editable_note_text.erase(key); doc->linked_note_sections.erase(key); return; }
   const bool speaker = key.kind == NoteKind::kSpeaker;
   std::vector<Node*> paragraphs;
   if (!speaker) paragraphs.push_back(content);
@@ -652,8 +731,11 @@ void Model::RegisterNote(NoteKey key, const std::string& part, Node* content) {
   std::u16string value;
   for (auto* p : paragraphs) {
     if (p != paragraphs.front()) value += u'\n';
-    std::vector<Node*> leaves;
-    if (!ReadNoteParagraph(p, speaker ? A : W, leaves, value)) return;
+    std::vector<NoteSection> sections{{p}};
+    if (!p || !p->Is(speaker ? A : W, "p") || !ReadNoteRuns(p, speaker ? A : W, sections)) return;
+    for (const auto& section : sections) value += section.text;
+    if (sections.size() > 1)
+      for (auto& section : sections) doc->linked_note_sections[key].push_back(std::move(section.text));
   }
   doc->editable_note_text.emplace(key, std::move(value));
 }
@@ -741,13 +823,25 @@ Node* Model::CreateSpeakerNote(size_t section, std::string& part) {
   return body;
 }
 
-bool Model::WriteNote(NoteKey key, const std::u16string& value) {
+bool Model::WriteNote(NoteKey key, const std::u16string& value, const std::vector<std::u16string>& sections) {
   if (!doc->editable_note_text.contains(key) || value.size() > (1u << 20)) return false;
-  if (doc->editable_note_text.at(key) == value) return true;
+  const bool linked = doc->linked_note_sections.contains(key);
+  if (linked != !sections.empty()) return false;
+  if (doc->editable_note_text.at(key) == value && (!linked || sections == doc->linked_note_sections.at(key))) return true;
   if (std::ranges::any_of(value, [](char16_t c) { return (c < 32 && c != u'\n' && c != u'\t') || c == 0xfffe || c == 0xffff; })) return false;
   auto [part, node] = note_targets.at(key);
   if (key.kind != NoteKind::kSpeaker) {
-    if (value.find_first_of(u"\n\t") != value.npos || !ReplaceNoteParagraph(node, W, value)) return false;
+    if (linked) {
+      std::vector<NoteSection> targets{{node}};
+      if (!ReadNoteRuns(node, W, targets) || targets.size() != sections.size()) return false;
+      std::u16string_view rest(value);
+      for (const auto& section : sections) {
+        if (!rest.starts_with(section)) return false;
+        rest.remove_prefix(section.size());
+      }
+      if (!rest.empty()) return false;
+      for (size_t i = 0; i < sections.size(); ++i) ReplaceNoteSection(targets[i], W, sections[i]);
+    } else if (!ReplaceNoteParagraph(node, W, value)) return false;
   } else {
     if ((!node || !node->Is(P, "txBody")) && !(node = CreateSpeakerNote(key.id, part))) return false;
     auto paragraphs = node->All(A, "p");
@@ -802,7 +896,7 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
     return false;
   }
 
-  if (edits.note_text && !model.WriteNote(edits.note_text->first, edits.note_text->second)) return false;
+  if (edits.note_text && !model.WriteNote(edits.note_text->first, edits.note_text->second, edits.note_sections)) return false;
   WordFieldValues saved_dates;
   if (!doc.last_word_save.is_null() && doc.has_property_fields && !doc.filling_forms)
     saved_dates = OfficeDocument::SavedPropertyValues(doc.blocks, doc.last_word_save, doc.path);
@@ -936,8 +1030,14 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
   }
   if ((!edits.shape_offsets.empty() || !edits.picture_sizes.empty() || !doc.fitted_slide_sizes.empty() || !edits.connector_bends.empty()) &&
       !model.WriteSlideConnections(edits.shape_offsets)) return false;
-  for (const auto& [shape, rgb] : edits.shape_fills)
-    if (doc.format != "pptx" || !model.WriteShapeFill(shape, rgb)) return false;
+  for (const auto& [shape, fill] : edits.shape_fills) {
+    auto outline = edits.shape_outlines.find(shape);
+    if (doc.format != "pptx" || !model.WriteShapeStyle(shape, &fill,
+        outline == edits.shape_outlines.end() ? nullptr : &outline->second)) return false;
+  }
+  for (const auto& [shape, outline] : edits.shape_outlines) {
+    if (!edits.shape_fills.contains(shape) && (doc.format != "pptx" || !model.WriteShapeStyle(shape, nullptr, &outline))) return false;
+  }
   if (!edits.cell_formats.empty() && (doc.format != "xlsx" || !model.WriteCellFormats(edits))) return false;
   if (edits.workbook_tabs && (doc.format != "xlsx" || !model.WriteWorkbookTabs(root, *edits.workbook_tabs))) return false;
   for (const auto& [sheet, selection] : edits.sheet_selections)
@@ -970,6 +1070,8 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
       !edits.lookup_arrays.empty() || package_recalculation) &&
       !model.FinishWorkbook(edits.save_completed_calculation && !package_recalculation)) return false;
   if (doc.format == "xlsx" && !model.WriteChartCaches(edits)) return false;
+  if (edits.list_validation && (doc.format != "xlsx" || !model.WriteListValidation(*edits.list_validation))) return false;
+  if (edits.freeze_panes && (doc.format != "xlsx" || !model.WriteFreezePanes(*edits.freeze_panes))) return false;
   if (edits.sheet_chart && (doc.format != "xlsx" || !model.WriteSheetChart(*edits.sheet_chart))) return false;
   for (const auto& workbook : edits.chart_workbooks)
     if ((doc.format != "pptx" && !doc.can_edit_word_charts) || !WriteChartWorkbook(package, workbook, replacements)) return false;

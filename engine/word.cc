@@ -508,7 +508,8 @@ WordProperties ReadWordProperties(Package& package, std::map<std::string, base::
         value = nullptr;
         for (const auto& v : item->children) if (!v->name.empty()) { value = v.get(); break; }
       } else if (core) {
-        if (item->uri == "http://purl.org/dc/terms/" && (name == "created" || name == "modified")) {
+        if ((item->uri == "http://purl.org/dc/terms/" && (name == "created" || name == "modified")) ||
+            (item->uri == part->uri && name == "lastPrinted")) {
           absl::Time instant;
           if (absl::ParseTime(absl::RFC3339_full, item->Value(), &instant, nullptr))
             dates[name] = base::Time::UnixEpoch() + base::Microseconds(absl::ToUnixMicros(instant));
@@ -1115,6 +1116,7 @@ struct WordField {
   std::shared_ptr<WordCaptionField> caption;
   raw_ptr<Node> toc_separator = nullptr;
   bool checkbox_emitted = false;
+  int field_character_size = 0;
   size_t form_result_id = SIZE_MAX;
   std::shared_ptr<WordFormChoices> text_input;
   bool has_cached_text = false;
@@ -1967,7 +1969,11 @@ void EmitCheckbox(Model& model, WordField& field, Block& block, const Run& style
   }
   object.description = base::UTF8ToUTF16(Val(First(data, W, "name")));
   object.before_run = block.runs.size();
-  const int side = Units(Val(First(box, W, "size")), 1.5, style.size > 0 ? style.size : 16, 1, 512);
+  auto* automatic = First(box, W, "sizeAuto");
+  const int inherited_size = !dropdown && !text_input && field.field_character_size > 0 ? field.field_character_size : style.size;
+  const int fallback = inherited_size > 0 ? inherited_size : 16;
+  const int side = automatic && On(Val(automatic)) ? fallback :
+      Units(Val(First(box, W, "size")), 1.5, fallback, 1, 512);
   object.size = gfx::Size(side, side);
   object.rule_rgb = style.rgb.value_or(0);
 }
@@ -2115,7 +2121,7 @@ void ApplyField(WordField& field, Run& run, Block& block, const Styles& styles, 
     if (type != "currentDate" && type != "currentTime") return;
     code = type == "currentDate" ? "DATE" : "TIME";
   }
-  const bool metadata = code == "CREATEDATE" || code == "SAVEDATE";
+  const bool metadata = code == "CREATEDATE" || code == "SAVEDATE" || code == "PRINTDATE";
   const bool clock = code == "DATE" || code == "TIME" || metadata;
   const bool compare = code == "COMPARE";
   if (compare || code == "IF" || code == "NUMWORDS" || code == "FILENAME" || clock || ((code == "DOCPROPERTY" || code == "DOCVARIABLE") && words.size() >= 2)) {
@@ -2164,9 +2170,9 @@ void ApplyField(WordField& field, Run& run, Block& block, const Styles& styles, 
       result->clock = code == "DATE" ? WordPropertyField::Clock::kDate : WordPropertyField::Clock::kTime;
       if (metadata) {
         if (!styles.properties) styles.properties = ReadWordProperties(package, styles.core_dates);
-        auto it = styles.core_dates.find(code == "CREATEDATE" ? "created" : "modified");
+        auto it = styles.core_dates.find(code == "PRINTDATE" ? "lastPrinted" : code == "CREATEDATE" ? "created" : "modified");
         if (it != styles.core_dates.end()) result->metadata_time = it->second;
-        result->clock = code == "CREATEDATE" ? WordPropertyField::Clock::kCreated : WordPropertyField::Clock::kSaved;
+        result->clock = code == "PRINTDATE" ? WordPropertyField::Clock::kPrinted : code == "CREATEDATE" ? WordPropertyField::Clock::kCreated : WordPropertyField::Clock::kSaved;
       }
       if (form_clock) {
         result->form_clock = true;
@@ -2285,7 +2291,7 @@ void AddMissingFieldResult(Model& model, WordField& field, Node* anchor, Block& 
     if (field.locked || words.empty()) return;
     const auto code = base::ToUpperASCII(words.front());
     if (!code.starts_with('=') && code != "PAGE" && code != "NUMPAGES" && code != "SECTION" &&
-        code != "IF" && code != "COMPARE" && code != "NUMWORDS" && code != "FILENAME" && code != "FORMTEXT" && code != "DOCVARIABLE" && code != "DOCPROPERTY" && code != "DATE" && code != "TIME" && code != "CREATEDATE" && code != "SAVEDATE" && code != "SECTIONPAGES" && code != "REF" && code != "PAGEREF" && code != "NOTEREF") return;
+        code != "IF" && code != "COMPARE" && code != "NUMWORDS" && code != "FILENAME" && code != "FORMTEXT" && code != "DOCVARIABLE" && code != "DOCPROPERTY" && code != "DATE" && code != "TIME" && code != "CREATEDATE" && code != "SAVEDATE" && code != "PRINTDATE" && code != "SECTIONPAGES" && code != "REF" && code != "PAGEREF" && code != "NOTEREF") return;
     const bool had_separator = std::exchange(field.result, true);
     ApplyField(field, run, block, styles, model);
     field.result = had_separator;
@@ -2363,6 +2369,15 @@ bool ReadFraction(Node* node, WordMatrix::Term& term, std::u16string& descriptio
   return true;
 }
 
+void ReadMathBreak(Node* properties, WordMatrix::Term& term) {
+  if (auto* brk = First(properties, Ns::kMath, "brk")) {
+    term.manual_break = true;
+    unsigned index;
+    if (base::StringToUint(brk->Attr("alnAt", Ns::kMath), &index) && index <= 255)
+      term.break_alignment = index;
+  }
+}
+
 bool TryReadMathObject(Node* node, WordMatrix::Term& term, std::u16string& description, const Styles& styles) {
   constexpr auto math = Ns::kMath;
   if (node->Is(math, "box")) {
@@ -2371,7 +2386,7 @@ bool TryReadMathObject(Node* node, WordMatrix::Term& term, std::u16string& descr
     auto* no_break = First(props, math, "noBreak");
     auto* op = First(props, math, "opEmu");
     term.keep_box = (no_break && On(no_break->Attr("val", math))) || (op && On(op->Attr("val", math)));
-    term.manual_break = First(props, math, "brk") != nullptr;
+    ReadMathBreak(props, term);
     return ReadMatrixCell(node->First(math, "e"), term.base, description, styles);
   }
   if (node->Is(math, "phant")) {
@@ -2665,10 +2680,10 @@ bool ReadMatrixCell(Node* entry, WordMatrix::Cell& output, std::u16string& descr
       if (!term.family.empty()) term.family = styles.ResolveMathFont(term.family);
       auto* align = First(child->First(math, "rPr"), math, "aln");
       term.alignment_point = align && On(align->Attr("val", math));
-      term.manual_break = First(child->First(math, "rPr"), math, "brk") != nullptr;
       for (auto* leaf : child->All(math, "t")) term.text += base::UTF8ToUTF16(leaf->Value());
       description += term.text;
       auto* props = child->First(math, "rPr");
+      if (!term.text.empty() && WordMatrix::kBreakOperators.contains(term.text.front())) ReadMathBreak(props, term);
       if (!entry->Is(math, "fName") || First(props, math, "sty") || First(props, math, "scr")) term.text = MathAlphabet(term.text, props);
       continue;
     }
@@ -2676,7 +2691,10 @@ bool ReadMatrixCell(Node* entry, WordMatrix::Cell& output, std::u16string& descr
     else if (term.kind == WordMatrix::Term::kBox && !term.keep_box) {
       // A breakable box contributes its individual terms to the parent line.
       auto body = std::move(term.base);
-      if (term.manual_break && !body.empty()) body.front().manual_break = true;
+      if (term.manual_break && !body.empty()) {
+        body.front().manual_break = true;
+        body.front().break_alignment = term.break_alignment;
+      }
       terms.pop_back();
       for (auto& part : body) terms.push_back(std::move(part));
     }
@@ -3109,6 +3127,7 @@ void ReadInline(Model& model, Node* node, const Styles& styles, const Run& inher
         auto dirty = Val(child.get(), "dirty");
         auto& field = fields.emplace_back();
         field.start = child.get();
+        field.field_character_size = inherited.size;
         field.position = {objects.start.block, objects.start.first_run + block.runs.size()};
         field.locked = !lock.empty() && On(lock);
         field.dirty = !dirty.empty() && On(dirty);
@@ -6456,12 +6475,14 @@ bool UpdateContentsField(Model& model, Node* body, const Model::ContentsField& f
   std::optional<std::string> tc_type;
   int tc_low = 1, tc_high = 9;
   std::u16string caption_sequence;
-  bool caption_text_only = false;
+  bool caption_text_only = false, preserve_tabs = false, preserve_breaks = false;
   std::map<std::string, int> style_levels;
   for (size_t j = 1; j < tokens.size(); ++j) {
     auto key = base::ToLowerASCII(tokens[j]);
     if ((key == "\\s" || key == "\\d" || key == "\\p") && j + 1 < tokens.size()) { ++j; continue; }
-    if (key == "\\h") links = true;
+    if (key == "\\w") preserve_tabs = true;
+    else if (key == "\\x") preserve_breaks = true;
+    else if (key == "\\h") links = true;
     else if (key == "\\u") outline = true;
     else if (key == "\\z") continue;
     else if ((key == "\\c" || key == "\\a") && ++j < tokens.size() && !tokens[j].empty()) {
@@ -6549,27 +6570,28 @@ bool UpdateContentsField(Model& model, Node* body, const Model::ContentsField& f
       }
       if (level > 0) {
         std::u16string label;
-        if (caption) {
-          auto caption_begin = block.runs.begin();
-          if (caption_text_only) {
-            caption_begin = sequence + 1;
-            while (caption_begin != block.runs.end() && caption_begin->caption == sequence->caption &&
-                   caption_begin->caption_continuation) ++caption_begin;
+        auto caption_begin = block.runs.begin();
+        if (caption && caption_text_only) {
+          caption_begin = sequence + 1;
+          while (caption_begin != block.runs.end() && caption_begin->caption == sequence->caption &&
+                 caption_begin->caption_continuation) ++caption_begin;
+        }
+        for (auto it = caption_begin; it != block.runs.end(); ++it) {
+          if (it->hidden) continue;
+          if (it->hard_page_break || it->column_break) label += u' ';
+          else label += it->sequence_result ? *it->sequence_result : it->text;
+        }
+        if (caption && caption_text_only) {
+          auto text = base::TrimWhitespace(label, base::TRIM_LEADING);
+          if (!text.empty()) {
+            const auto rest = text.substr(1);
+            const auto trimmed = base::TrimWhitespace(rest, base::TRIM_LEADING);
+            if (text.front() == u':' || text.front() == u'：' ||
+                (trimmed.size() != rest.size() && std::u16string_view(u".．-–—").contains(text.front())))
+              text = trimmed;
           }
-          for (auto it = caption_begin; it != block.runs.end(); ++it)
-            if (!it->hidden) label += it->sequence_result ? *it->sequence_result : it->text;
-          if (caption_text_only) {
-            auto text = base::TrimWhitespace(label, base::TRIM_LEADING);
-            if (!text.empty()) {
-              const auto rest = text.substr(1);
-              const auto trimmed = base::TrimWhitespace(rest, base::TRIM_LEADING);
-              if (text.front() == u':' || text.front() == u'：' ||
-                  (trimmed.size() != rest.size() && std::u16string_view(u".．-–—").contains(text.front())))
-                text = trimmed;
-            }
-            label = std::u16string(text);
-          }
-        } else label = block.Text();
+          label = std::u16string(text);
+        }
         if (!label.empty()) {
           if (!(caption && caption_text_only) && !block.list_marker.text.empty()) label = block.list_marker.text + u" " + label;
           entries.push_back({level, base::UTF16ToUTF8(label), {}, {}, caption, false});
@@ -6691,7 +6713,16 @@ bool UpdateContentsField(Model& model, Node* body, const Model::ContentsField& f
     auto* label = links ? output->Add("hyperlink", boundary) : output;
     if (links) SetWordAttribute(label, "anchor", entry.bookmark);
     Node* at = links ? nullptr : boundary;
-    label->Add("r", at)->Add("t")->SetText(entry.title, true);
+    auto* title = label->Add("r", at);
+    std::string part;
+    for (char ch : entry.title) {
+      if ((ch == '\t' && preserve_tabs) || (ch == '\n' && preserve_breaks)) {
+        if (!part.empty()) title->Add("t")->SetText(part, true);
+        part.clear();
+        title->Add(ch == '\t' ? "tab" : "br");
+      } else part += ch == '\t' || ch == '\n' ? ' ' : ch;
+    }
+    if (!part.empty()) title->Add("t")->SetText(part, true);
     if (entry.omit_page || (entry.level >= omit_low && entry.level <= omit_high)) continue;
     auto* separator = label->Add("r", at);
     if (entry_separator) separator->Add("t")->SetText(*entry_separator, true);
@@ -6716,28 +6747,68 @@ bool UpdateContentsField(Model& model, Node* body, const Model::ContentsField& f
   return true;
 }
 
+// Chromium's trimmed ICU data omits the Unihan collator. Use the ranks from
+// the matching ICU release and retain locale collation for non-Han spans.
+int HanIndexRank(char32_t cp) {
+  struct Span { char32_t first, last; int rank; };
+  static constexpr Span spans[] = {
+#include "crOffice/engine/han_index_order.inc"
+  };
+  auto it = std::ranges::lower_bound(spans, cp, {}, &Span::last);
+  return it != std::end(spans) && it->first <= cp ? it->rank + int(cp - it->first) : -1;
+}
+
+int CompareIndexTitle(std::u16string_view a, std::u16string_view b, const icu::Collator& collator, bool radical) {
+  if (!radical) return base::i18n::CompareString16WithCollator(collator, a, b);
+  auto span = [](std::u16string_view text, int& rank) {
+    size_t end = 0;
+    while (end < text.size()) {
+      size_t next = end;
+      UChar32 cp;
+      U16_NEXT(text, next, text.size(), cp);
+      const int value = HanIndexRank(cp);
+      if (end == 0) rank = value;
+      if (value >= 0) return end ? end : next;
+      end = next;
+    }
+    return end;
+  };
+  while (!a.empty() && !b.empty()) {
+    int ar = -1, br = -1;
+    const size_t an = span(a, ar), bn = span(b, br);
+    if (ar != br) return ar < br ? -1 : 1;
+    if (ar < 0) {
+      const auto order = base::i18n::CompareString16WithCollator(collator, a.substr(0, an), b.substr(0, bn));
+      if (order != UCOL_EQUAL) return order;
+    }
+    a.remove_prefix(an);
+    b.remove_prefix(bn);
+  }
+  return a.empty() == b.empty() ? 0 : a.empty() ? -1 : 1;
+}
+
 bool UpdateIndex(Model& model, Node* body, const std::vector<DocumentEdits::IndexPages>& pages) {
   if (model.doc->index_entries.size() != pages.size() || model.index_entry_fields.size() != pages.size() ||
       model.unsupported_index) return false;
   struct Page { DocumentEdits::IndexPages labels; bool bold, italic, cross_reference; };
   struct Entry { std::string title; std::vector<Page> pages; std::map<std::pair<DocumentEdits::IndexPages, bool>, size_t> positions; };
-  UErrorCode status = U_ZERO_ERROR;
-  std::unique_ptr<icu::Collator> collator(icu::Collator::createInstance(status));
-  if (U_FAILURE(status) || !collator) return false;
-  auto less = [&](const std::u16string& a, const std::u16string& b) {
-    return base::i18n::CompareString16WithCollator(*collator, a, b) == UCOL_LESS;
+  struct PathLess {
+    std::shared_ptr<const icu::Collator> collator;
+    bool radical;
+    bool operator()(const std::vector<std::u16string>& a, const std::vector<std::u16string>& b) const {
+      return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), [&](const auto& x, const auto& y) {
+        return CompareIndexTitle(x, y, *collator, radical) < 0;
+      });
+    }
   };
-  auto compare_paths = [&](const std::vector<std::u16string>& a, const std::vector<std::u16string>& b) {
-    return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(), less);
-  };
-  using Entries = std::map<std::vector<std::u16string>, Entry, decltype(compare_paths)>;
+  using Entries = std::map<std::vector<std::u16string>, Entry, PathLess>;
   auto index_key = [](const std::optional<std::string>& type) {
-    return StyleKey(type.value_or("I"));
+    return type ? std::optional(StyleKey(*type)) : std::nullopt;
   };
-  std::map<std::u16string, std::vector<size_t>> by_type;
+  std::map<std::optional<std::u16string>, std::vector<size_t>> by_type;
   for (size_t n = 0; n < pages.size(); ++n)
     by_type[index_key(model.doc->index_entries[n].type)].push_back(n);
-  std::map<std::pair<std::u16string, std::string>, Entries> cached_entries;
+  std::map<std::tuple<std::optional<std::u16string>, std::string, char, std::string>, Entries> cached_entries;
   if (model.indexes.empty()) {
     auto* field = body->Add("p", body->First(W, "sectPr"))->Add("fldSimple");
     SetWordAttribute(field, "instr", " INDEX ");
@@ -6747,11 +6818,31 @@ bool UpdateIndex(Model& model, Node* body, const std::vector<DocumentEdits::Inde
     std::string separator = ", ", list_separator = ", ", range_separator = "–", cross_separator = ". ";
     std::optional<std::string> type;
     std::string bookmark;
+    char order = 0;
+    std::string language;
     const auto tokens = FieldTokens(field.instruction);
     for (size_t i = 1; i < tokens.size();) {
       auto option = base::ToLowerASCII(tokens[i++]);
       if (i == tokens.size()) return false;
-      if (option == "\\e") separator = tokens[i++];
+      if (option == "\\o") {
+        auto value = base::ToUpperASCII(tokens[i++]);
+        if (value != "S" && value != "P") return false;
+        order = value.front();
+      } else if (option == "\\z") {
+        const auto argument = tokens[i++];
+        uint32_t lcid;
+        UErrorCode status = U_ZERO_ERROR;
+        if (base::StringToUint(argument, &lcid)) {
+          char name[ULOC_FULLNAME_CAPACITY];
+          const int length = uloc_getLocaleForLCID(lcid, name, sizeof(name), &status);
+          if (U_FAILURE(status) || length <= 0 || length >= int(sizeof(name))) return false;
+          language.assign(name, length);
+        } else {
+          auto locale = icu::Locale::forLanguageTag(argument, status);
+          if (U_FAILURE(status) || !*locale.getLanguage()) return false;
+          language = locale.getName();
+        }
+      } else if (option == "\\e") separator = tokens[i++];
       else if (option == "\\l") list_separator = tokens[i++];
       else if (option == "\\k") cross_separator = tokens[i++];
       else if (option == "\\g") range_separator = tokens[i++];
@@ -6762,7 +6853,25 @@ bool UpdateIndex(Model& model, Node* body, const std::vector<DocumentEdits::Inde
       } else return false;
     }
     auto type_key = index_key(type);
-    auto [cache, inserted] = cached_entries.try_emplace(std::pair(type_key, bookmark), compare_paths);
+    if (!order && !language.empty()) {
+      if (std::string_view(icu::Locale(language.c_str()).getLanguage()) == "zh") order = 'S';
+    } else if (!order && !model.doc->blocks.empty()) {
+      const auto& mark = model.doc->blocks.front().mark;
+      if (base::StartsWith(mark.east_asian_language, "zh", base::CompareCase::INSENSITIVE_ASCII) ||
+          base::StartsWith(mark.language, "zh", base::CompareCase::INSENSITIVE_ASCII) ||
+          std::string_view(icu::Locale::getDefault().getLanguage()) == "zh") order = 'S';
+    }
+    auto cache_key = std::tuple(type_key, bookmark, order, language);
+    auto cache = cached_entries.find(cache_key);
+    const bool inserted = cache == cached_entries.end();
+    if (inserted) {
+      UErrorCode status = U_ZERO_ERROR;
+      auto locale = order ? icu::Locale(order == 'P' ? "zh@collation=pinyin" : "zh") :
+                    language.empty() ? icu::Locale::getDefault() : icu::Locale(language.c_str());
+      std::shared_ptr<icu::Collator> collator(icu::Collator::createInstance(locale, status));
+      if (U_FAILURE(status) || !collator) return false;
+      cache = cached_entries.try_emplace(std::move(cache_key), PathLess{std::move(collator), order == 'S'}).first;
+    }
     auto& entries = cache->second;
     if (inserted) {
       std::optional<FieldBookmarkScope> scope;
