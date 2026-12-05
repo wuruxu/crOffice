@@ -46,7 +46,6 @@ class WorkspaceRoot : public views::View {
  public:
   explicit WorkspaceRoot(base::RepeatingCallback<bool(const ui::Accelerator&)> dispatch)
       : dispatch_(std::move(dispatch)) {
-    AddAccelerator(ui::Accelerator(ui::VKEY_J, ui::EF_CONTROL_DOWN | ui::EF_ALT_DOWN));
     AddAccelerator(ui::Accelerator(ui::VKEY_F9, ui::EF_NONE));
     AddAccelerator(ui::Accelerator(ui::VKEY_F9, ui::EF_SHIFT_DOWN));
     AddAccelerator(ui::Accelerator(ui::VKEY_F9, ui::EF_CONTROL_DOWN | ui::EF_ALT_DOWN));
@@ -85,6 +84,9 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
       if (id == IDS_CROFFICE_SAVE) file_menu_.AddSeparator(ui::NORMAL_SEPARATOR);
       file_menu_.AddItemWithStringId(id, id);
     }
+    file_menu_.AddSeparator(ui::NORMAL_SEPARATOR);
+    for (int id : {IDS_CROFFICE_PRINT_SHEET, IDS_CROFFICE_PRINT_HANDOUTS, IDS_CROFFICE_PRINT_NOTES_PAGE, IDS_CROFFICE_PRINT_NOTES_PAGES})
+      file_menu_.AddItemWithStringId(id, id);
     for (int id : {IDS_CROFFICE_UNDO, IDS_CROFFICE_REDO, IDS_APP_CUT, IDS_APP_COPY, IDS_APP_PASTE}) {
       if (id == IDS_APP_CUT) edit_menu_.AddSeparator(ui::NORMAL_SEPARATOR);
       edit_menu_.AddItemWithStringId(id, id);
@@ -99,6 +101,7 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
                    IDS_CROFFICE_ACCEPT_INSERTIONS, IDS_CROFFICE_REJECT_INSERTIONS,
                    IDS_CROFFICE_ACCEPT_DELETIONS, IDS_CROFFICE_REJECT_DELETIONS, IDS_CROFFICE_APPEND_TABLE_ROW})
       edit_menu_.AddItemWithStringId(id, id);
+    edit_menu_.AddItemWithStringId(IDS_CROFFICE_WORD_COUNT, IDS_CROFFICE_WORD_COUNT);
     edit_menu_.AddItemWithStringId(IDS_CROFFICE_UPDATE_TOC_PAGES, IDS_CROFFICE_UPDATE_TOC_PAGES);
     edit_menu_.AddItemWithStringId(IDS_CROFFICE_UPDATE_TOC, IDS_CROFFICE_UPDATE_TOC);
     for (int id : {IDS_CROFFICE_RECALCULATE, IDS_CROFFICE_REAPPLY_SORT, IDS_CROFFICE_REFRESH_PIVOT, IDS_CROFFICE_REFRESH_PIVOTS,
@@ -106,11 +109,14 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
       edit_menu_.AddItemWithStringId(id, id);
     for (int id : {IDS_CROFFICE_ORIGINAL_PREVIEW, IDS_CROFFICE_MARKUP_PREVIEW})
       view_menu_.AddItemWithStringId(id, id);
-    for (int id : {IDS_CROFFICE_TOOLBARS, IDS_CROFFICE_NAVIGATION, IDS_CROFFICE_SHOW_CROP_MARKS, IDS_CROFFICE_FIT_WIDTH})
+    for (int id : {IDS_CROFFICE_TOOLBARS, IDS_CROFFICE_NAVIGATION, IDS_CROFFICE_SHOW_CROP_MARKS, IDS_CROFFICE_TAB_GRID, IDS_CROFFICE_FIT_WIDTH})
       view_menu_.AddCheckItemWithStringId(id, id);
     view_menu_.AddItemWithStringId(IDS_CROFFICE_ACTUAL_SIZE, IDS_CROFFICE_ACTUAL_SIZE);
     view_menu_.AddSeparator(ui::NORMAL_SEPARATOR);
     view_menu_.AddItemWithStringId(IDS_CROFFICE_SPEAKER_NOTES, IDS_CROFFICE_SPEAKER_NOTES);
+    view_menu_.AddItemWithStringId(IDS_CROFFICE_OUTLINE_VIEW, IDS_CROFFICE_OUTLINE_VIEW);
+    view_menu_.AddItemWithStringId(IDS_CROFFICE_SLIDE_SORTER, IDS_CROFFICE_SLIDE_SORTER);
+    view_menu_.AddItemWithStringId(IDS_CROFFICE_NOTES_PAGE, IDS_CROFFICE_NOTES_PAGE);
     view_menu_.AddItemWithStringId(IDS_CROFFICE_SLIDE_SHOW, IDS_CROFFICE_SLIDE_SHOW);
     view_menu_.AddCheckItemWithStringId(IDS_CROFFICE_FULLSCREEN, IDS_CROFFICE_FULLSCREEN);
 
@@ -143,6 +149,24 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
     layout->SetFlexForView(deck_, 1);
     SetContentsView(std::move(content));
     AddEditor();
+  }
+
+  std::vector<MentionDocument> MentionDocuments(const OfficeEditor* except) const override {
+    std::vector<MentionDocument> documents;
+    for (size_t i = 0; i < TabCount(); ++i) {
+      if (Editor(i) == except) continue;
+      if (auto info = Editor(i)->MentionInfo()) documents.push_back(std::move(*info));
+    }
+    return documents;
+  }
+  std::shared_ptr<const DocumentReference> CaptureMention(const OfficeEditor* except,
+      const base::UnguessableToken& id) const override {
+    for (size_t i = 0; i < TabCount(); ++i) {
+      if (Editor(i) == except) continue;
+      auto info = Editor(i)->MentionInfo();
+      if (info && info->id == id) return Editor(i)->CaptureMention();
+    }
+    return {};
   }
 
   void RecalculateWorkbooks(CalculationScope scope) override {
@@ -354,10 +378,6 @@ class OfficeWindow : public views::WidgetDelegate, public OfficeTabModel, public
   }
   bool Shortcut(const ui::Accelerator& key) {
     switch (key.key_code()) {
-      case ui::VKEY_J:
-        if (!IsCommandIdEnabled(IDS_CROFFICE_RUN_SCRIPT)) return false;
-        ExecuteCommand(IDS_CROFFICE_RUN_SCRIPT, 0);
-        break;
       case ui::VKEY_F9:
         if (key.IsCtrlDown() && key.IsAltDown()) {
           if (Active()->IsWordDocument() || !IsCommandIdEnabled(IDS_CROFFICE_RECALCULATE)) return false;

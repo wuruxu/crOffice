@@ -120,6 +120,10 @@ void AppendText(const Run& run, std::u16string_view text, const gfx::Font& fallb
     const int half_points = complex && run.complex_half_points ? run.complex_half_points : run.half_points;
     std::string features;
     if (punctuation || (half_points ? half_points * 50 : pixels * 75) < run.kerning_threshold) features = "kern=0";
+    if (run.contextual_alternates.has_value()) {
+      if (!features.empty()) features += ',';
+      features += *run.contextual_alternates ? "calt=1" : "calt=0";
+    }
     if (run.ligatures) {
       int bit = 1;
       for (const char* tag : {"liga", "clig", "hlig", "dlig"}) {
@@ -128,6 +132,22 @@ void AppendText(const Run& run, std::u16string_view text, const gfx::Font& fallb
         features += (*run.ligatures & bit) ? "=1" : "=0";
         bit <<= 1;
       }
+    }
+    for (unsigned id = 1; run.stylistic_sets && id <= 20; ++id) {
+      if (!(run.stylistic_sets & (1u << (id - 1)))) continue;
+      if (!features.empty()) features += ',';
+      features += "ss";
+      features += char('0' + id / 10);
+      features += char('0' + id % 10);
+      features += "=1";
+    }
+    if (run.numeric_form != Run::NumericForm::kDefault) {
+      if (!features.empty()) features += ',';
+      features += run.numeric_form == Run::NumericForm::kOldStyle ? "onum=1,lnum=0" : "lnum=1,onum=0";
+    }
+    if (run.numeric_spacing != Run::NumericSpacing::kDefault) {
+      if (!features.empty()) features += ',';
+      features += run.numeric_spacing == Run::NumericSpacing::kTabular ? "tnum=1,pnum=0" : "pnum=1,tnum=0";
     }
     if (!features.empty()) Attribute(attrs, pango_attr_font_features_new(features.c_str()), first, bytes.size());
     if (small_cap) pixels = std::max(1, pixels - 3);
@@ -158,6 +178,11 @@ void AppendText(const Run& run, std::u16string_view text, const gfx::Font& fallb
       Attribute(attrs, pango_attr_background_new(257 * ((rgb >> 16) & 255), 257 * ((rgb >> 8) & 255),
                                                 257 * (rgb & 255)), first, bytes.size());
     }
+    // Pango reserves zero alpha for its default. The gradient pass paints the
+    // shaped glyph outlines over this effectively transparent foreground.
+    if (run.text_gradient || run.text_no_fill || run.text_alpha < 255)
+      Attribute(attrs, pango_attr_foreground_alpha_new(run.text_gradient || run.text_no_fill ? 1 :
+          std::max(1, run.text_alpha * 257)), first, bytes.size());
     if (run.rgb) {
       const auto rgb = *run.rgb;
       Attribute(attrs, pango_attr_foreground_new(257 * ((rgb >> 16) & 255), 257 * ((rgb >> 8) & 255),
@@ -1537,6 +1562,8 @@ WordInlineLayout::WordInlineLayout(const Block& block, gfx::Insets insets, int w
         borders.back().end = bytes.size();
       else borders.emplace_back(int(begin), int(bytes.size()), run.character_border);
     }
+    if ((run.text_gradient || run.text_line) && bytes.size() > begin)
+      gradients_.push_back({static_cast<int>(begin), static_cast<int>(bytes.size()), run.text_gradient, run.text_line, run.outline_style});
     if (run.double_strike && bytes.size() > begin)
       double_strikes_.push_back({static_cast<int>(begin), static_cast<int>(bytes.size()),
           run.size ? run.size : font.GetFontSize(), run.rgb.value_or(block.ParagraphPaper() < 0x808080 ? 0xffffff : 0)});
@@ -2139,6 +2166,70 @@ void WordInlineLayout::Paint(gfx::Canvas* canvas, gfx::Rect clip, gfx::Range sel
         cairo_move_to(cr, line->x, line->baseline);
         pango_cairo_show_layout_line(cr, line->shaped);
         const int first = line->shaped->start_index, last = first + line->shaped->length;
+        auto grad = std::ranges::upper_bound(gradients_, first, {}, &GradientSpan::end);
+        for (; grad != gradients_.end() && grad->begin < last; ++grad) {
+          int* ranges;
+          int count;
+          pango_layout_line_get_x_ranges(line->shaped, std::max(first, grad->begin), std::min(last, grad->end),
+                                         &ranges, &count);
+          auto edges = UNSAFE_BUFFERS(base::span(ranges, static_cast<size_t>(count) * 2));
+          cairo_save(cr);
+          gfx::Rect bounds;
+          for (size_t i = 0; i < edges.size(); i += 2) {
+            const double left = left_inset_ + double(edges[i]) / PANGO_SCALE;
+            const double right = left_inset_ + double(edges[i + 1]) / PANGO_SCALE;
+            cairo_rectangle(cr, left, line->top, right - left, line->bottom - line->top);
+            bounds.Union(gfx::Rect(base::ClampFloor(left), line->top, base::ClampCeil(right) - base::ClampFloor(left),
+                                   line->bottom - line->top));
+          }
+          cairo_clip(cr);
+          g_free(ranges);
+          auto glyph_path = [&] {
+            cairo_move_to(cr, line->x, line->baseline);
+            pango_cairo_layout_line_path(cr, line->shaped);
+          };
+          auto gradient_path = [&](const SlideGradient& gradient, bool stroke) {
+            if (!bounds.Intersects(gfx::Rect(x, y, w, h))) return;
+            gfx::Canvas tile(gfx::Size(w, h), scale, false);
+            auto area = bounds;
+            area.Offset(-x, -y);
+            PaintDrawingGradient(tile, area, gradient);
+            auto pixels = tile.GetBitmap();
+            auto* source = cairo_image_surface_create_for_data(static_cast<unsigned char*>(pixels.getPixels()),
+                CAIRO_FORMAT_ARGB32, pixels.width(), pixels.height(), pixels.rowBytes());
+            cairo_surface_set_device_scale(source, scale, scale);
+            cairo_set_source_surface(cr, source, x, y);
+            glyph_path();
+            if (stroke) cairo_stroke(cr);
+            else cairo_fill(cr);
+            cairo_set_source_rgb(cr, 0, 0, 0);
+            cairo_surface_destroy(source);
+          };
+          if (grad->outline && grad->outline->second > 0) {
+            auto [ink, width] = *grad->outline;
+            cairo_set_line_width(cr, width);
+            cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+            if (grad->outline_style) {
+              const auto& dash = grad->outline_style->dash;
+              using Join = DrawingLinePattern::Join;
+              cairo_set_line_join(cr, dash.join == Join::kRound ? CAIRO_LINE_JOIN_ROUND :
+                                  dash.join == Join::kMiter ? CAIRO_LINE_JOIN_MITER : CAIRO_LINE_JOIN_BEVEL);
+              if (dash.join == Join::kMiter) cairo_set_miter_limit(cr, dash.miter);
+              const auto intervals = dash.ScaledIntervals(width);
+              std::vector<double> lengths(intervals.begin(), intervals.end());
+              cairo_set_dash(cr, lengths.data(), lengths.size(), 0);
+            }
+            if (grad->outline_style && grad->outline_style->gradient) gradient_path(*grad->outline_style->gradient, true);
+            else {
+              cairo_set_source_rgba(cr, SkColorGetR(ink)/255., SkColorGetG(ink)/255.,
+                                    SkColorGetB(ink)/255., SkColorGetA(ink)/255.);
+              glyph_path();
+              cairo_stroke(cr);
+            }
+          }
+          if (grad->fill) gradient_path(*grad->fill, false);
+          cairo_restore(cr);
+        }
         auto span = std::ranges::upper_bound(double_strikes_, first, {}, &StrikeSpan::end);
         for (; span != double_strikes_.end() && span->begin < last; ++span) {
           int* ranges;

@@ -76,6 +76,11 @@ int64_t PictureLoader::Available(bool svg, bool prefetch) {
   return kBudget - used;
 }
 
+void PictureLoader::WhenReady(base::OnceClosure resume) {
+  if (in_flight_ || start_posted_ || !visible_.empty()) ready_.push_back(std::move(resume));
+  else std::move(resume).Run();
+}
+
 void PictureLoader::StartNext() {
   start_posted_ = false;
   if (in_flight_) return;
@@ -105,6 +110,8 @@ void PictureLoader::StartNext() {
         base::BindOnce(&PictureLoader::Finished, weak_.GetWeakPtr(), key, available));
     return;
   }
+  auto ready = std::move(ready_);
+  for (auto& resume : ready) std::move(resume).Run();
 }
 
 void PictureLoader::Finished(const Key& key, int64_t available, DecodedPicture picture) {

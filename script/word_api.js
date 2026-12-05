@@ -85,6 +85,10 @@
     return handle;
   }
 
+  function wordBookmark(name) {
+    return Object.freeze({name, getRanges: () => call({op: "bookmarkRanges", name}).map(range)});
+  }
+
   /** @returns {WordRange} */
   function range(target) {
     const read = () => call({op: "read", ...target});
@@ -102,8 +106,21 @@
       ...search(target),
       get text() { return read().text; },
       set text(value) { queue({op: "replace", ...target, text: value}); },
+      addBookmark(name) {
+        queue({op: "wordAddBookmark", ...target, name});
+        return wordBookmark(name);
+      },
       getHyperlinks: () => call({op: "wordHyperlinks", ...target}),
-      setHyperlink: ({bookmark}) => queue({op: "wordSetHyperlink", ...target, bookmark}),
+      setHyperlink(link) {
+        if (!link || Object.keys(link).length !== 1 || !("bookmark" in link || "url" in link))
+          throw new TypeError("Specify a bookmark or URL.");
+        queue({op: "wordSetHyperlink", ...target, bookmark: link.bookmark, url: link.url});
+      },
+      getFormatRuns: () => call({op: "wordFormatRuns", ...target}).map(span => ({...span,
+        range: range({...target, start: span.start, end: span.end})})),
+      setCharacterStyle: style => queue({op: "wordCharacterStyle", ...target, style}),
+      clearDirectFormatting: () => queue({op: "wordClearDirectFormatting", ...target}),
+      clearHyperlink: () => queue({op: "wordClearHyperlink", ...target}),
       font: Object.freeze(font),
       setFormat,
       insertParagraphs(paragraphs) {
@@ -192,34 +209,310 @@
     return entries ? table(entries) : null;
   }
 
+  function wordChartDisplay(options) {
+    if (!options || typeof options !== "object" || Array.isArray(options) ||
+        Object.keys(options).some(key => !["title", "legend", "dataLabels"].includes(key)))
+      throw new TypeError("Expected title, legend or dataLabels for the Word chart.");
+    return chartPatch(options, false);
+  }
+
+  function chartSeriesData(data) {
+    if (!data || !Array.isArray(data.categories) || !Array.isArray(data.series) ||
+        data.categories.some(value => typeof value !== "string") ||
+        data.series.some(item => typeof item?.name !== "string" || !Array.isArray(item.values) ||
+            item.values.some(value => !Number.isFinite(value))))
+      throw new TypeError("Supply category names and named series with finite numeric values.");
+    return {categories: [...data.categories], series: data.series.map(item => ({name: item.name, values: [...item.values]}))};
+  }
+
+  function categoryIconMethods(read, categories, write) {
+    return {
+      getCategoryIcons: read,
+      applyAppIcons() {
+        const names = categories();
+        if (!names?.length || names.length > 256) throw new RangeError("Expected 1–256 pie categories.");
+        const sources = call({op: "chartIconSources"});
+        const existing = new Map(read().map(point => [point.pointIndex, point.source]));
+        const key = name => name.normalize("NFKC").trim().toLowerCase().replace(/[ _-]/g, "");
+        const assignments = [];
+        names.forEach((name, category) => {
+          const keys = name.normalize("NFKC").split("/").map(key);
+          const matches = sources.filter(item => [item.name.replace(/\.(?:png|jpe?g)$/i, ""), ...(item.aliases || [])]
+              .some(alias => keys.includes(key(alias))));
+          const brands = matches.filter(item => item.id.startsWith("brand:"));
+          const choices = brands.length ? brands : matches;
+          const source = choices.length === 1 ? choices[0].id : null;
+          if (source || !existing.has(category)) assignments.push({category, source});
+        });
+        if (assignments.length) write({assignments});
+      },
+      setCategoryIcons(assignments) {
+        if (!Array.isArray(assignments) || !assignments.length || assignments.length > 256 ||
+            assignments.some(row => !row || !(typeof row.category === "string" ||
+                (Number.isSafeInteger(row.category) && row.category >= 0)) ||
+                !(row.source === null || (typeof row.source === "string" && row.source.length))))
+          throw new TypeError("Supply categories with source IDs, or null for icons to choose.");
+        write({assignments: assignments.map(({category, source}) => ({category, source}))});
+      },
+      setCategoryIcon(category, source) {
+        if (!(typeof category === "string" || (Number.isSafeInteger(category) && category >= 0)) ||
+            (source !== null && (typeof source !== "string" || !source.length)))
+          throw new TypeError("Specify a pie category name or index and an icon source ID or null.");
+        write({category, source: source ?? ""});
+      },
+    };
+  }
+
+  function legendHandles(entries, write) {
+    return entries.map(({index, name}) => Object.freeze({index, name, setTextFormat(format) {
+      if (!format || !Object.keys(format).length || Object.keys(format).some(k => !["bold","color"].includes(k)) ||
+          ("bold" in format && typeof format.bold !== "boolean") ||
+          ("color" in format && !/^#[0-9a-f]{6}$/i.test(format.color))) throw new TypeError("Supply bold or an RGB text color.");
+      write({index, name, ...format});
+    }}));
+  }
+
+  function seriesPaint(format) {
+    if (!format || !Object.keys(format).length || Object.keys(format).some(key => key !== "fill" && key !== "alpha") ||
+        ("fill" in format && (typeof format.fill !== "string" || !/^#[0-9a-f]{6}$/i.test(format.fill))) ||
+        ("alpha" in format && (!Number.isFinite(format.alpha) || format.alpha < 0 || format.alpha > 1)))
+      throw new TypeError("Specify an RGB fill or alpha from 0 to 1.");
+    return {...format};
+  }
+
+  function firstSliceAngle(degrees) {
+    if (!Number.isSafeInteger(degrees)) throw new RangeError("Specify the first slice angle in whole degrees.");
+    return ((degrees % 360) + 360) % 360;
+  }
+
+  function readPieAngle(format) {
+    if (format.firstSliceAngle == null) throw new TypeError("Choose a 2-D pie chart.");
+    return format.firstSliceAngle;
+  }
+
+  function chartLabels(options) {
+    if (!options || !Object.keys(options).length || Object.entries(options).some(([key, value]) => {
+      if (["showCategoryName", "showValue", "showPercentage"].includes(key)) return typeof value !== "boolean";
+      if (key === "position") return !["center", "insideEnd", "insideBase", "outsideEnd", "bestFit", "left", "right", "top", "bottom"].includes(value);
+      return !["separator", "numberFormat"].includes(key) || typeof value !== "string" ||
+          (key === "numberFormat" && !value.length);
+    })) throw new TypeError("Invalid chart data label settings.");
+    return {...options};
+  }
+
+  function pointMethods(read, write) {
+    return {
+      getFormat: () => read("format"),
+      getExplosion: () => read("explosion"),
+      setExplosion(percent) {
+        if (!Number.isInteger(percent) || percent < 0 || percent > 400)
+          throw new RangeError("Expected whole percent from 0 to 400.");
+        write("setExplosion", {percent});
+      },
+      setDataLabel: labels => write("setLabel", {labels: chartLabels(labels)}),
+    };
+  }
+
+  function chartSeriesHandles(items, write, pointActions) {
+    return items.map(series => {
+      const setFill = (format, sourceIndex) => {
+        write({seriesIndex: series.index, sourceIndex, ...seriesPaint(format)});
+      };
+      return Object.freeze({index: series.index, name: series.name, setFormat: format => setFill(format, undefined),
+        getPoints: () => series.values.flatMap((value, sourceIndex) => value === null ? [] : [Object.freeze({
+          sourceIndex, category: series.categories[sourceIndex] ?? "", value, setFormat: format => setFill(format, sourceIndex),
+          ...pointActions(series.index, sourceIndex),
+        })])});
+    });
+  }
+
+  const wordChartRevisions = new Map();
+  function wordChart(initial, add) {
+    let state = initial;
+    const receive = item => { state = item; };
+    if (add) queue(add, receive);
+    const current = () => {
+      if (!state) throw new Error("Sync before reading a newly inserted chart.");
+      return state;
+    };
+    const id = () => current().id;
+    return Object.freeze({
+      get id() { return id(); },
+      get title() { return current().title; },
+      get type() { return current().type; },
+      get canSetCategoryIcons() { return current().canSetCategoryIcons; },
+      getFirstSliceAngle: () => call({op: "wordBodyGetFirstSliceAngle", chart: id()}),
+      setFirstSliceAngle(degrees) {
+        queue({op: "wordBodySetFirstSliceAngle", get chart() { return id(); }, degrees: firstSliceAngle(degrees)});
+      },
+      ...categoryIconMethods(() => call({op: "wordBodyGetIcons", chart: id()}),
+          () => call({op: "wordBodyChartData", chart: id()}).categories,
+          patch => queue({op: "wordBodySetIcon", get chart() { return id(); }, ...patch})),
+      getLegendEntries() {
+        const chart = id(), revision = wordChartRevisions.get(chart);
+        return legendHandles(call({op: "wordBodyLegendEntries", chart}), patch =>
+          queue({op: "wordBodyLegendText", ...patch, get chart() {
+            if (revision !== wordChartRevisions.get(chart)) throw new Error("Read the legend again after replacing chart data.");
+            return chart;
+          }}));
+      },
+      getSeries() {
+        const data = this.readData();
+        const chart = id(), revision = wordChartRevisions.get(chart);
+        function chartId() {
+          if (revision !== wordChartRevisions.get(chart)) throw new Error("Read chart series again after replacing data.");
+          return chart;
+        }
+        return chartSeriesHandles(data.series.map((series, index) => ({...series, index, categories: data.categories})),
+            patch => queue({op: "wordBodySeriesFill", get chart() { return chartId(); }, ...patch}),
+            (seriesIndex, sourceIndex) => {
+              const request = (action, patch = {}) => ({op: "wordBodyPoint", get chart() { return chartId(); },
+                seriesIndex, sourceIndex, action, ...patch});
+              return {...pointMethods(action => call(request(action)), (action, patch) => queue(request(action, patch))),
+                setValue(value) {
+                  if (!Number.isFinite(value)) throw new TypeError("Specify a finite chart value.");
+                  queue(request("setValue", {value}));
+                },
+              };
+            });
+      },
+      before: () => wordPosition(undefined, id, false),
+      after: () => wordPosition(undefined, id, true),
+      readData: () => call({op: "wordBodyChartData", chart: id()}),
+      setData: data => queue({op: "wordBodySetData", get chart() { return id(); }, ...chartSeriesData(data)}, item => {
+        receive(item);
+        wordChartRevisions.set(item.id, (wordChartRevisions.get(item.id) ?? 0) + 1);
+      }),
+      update: options => queue({op: "wordBodyUpdate", get chart() { return id(); }, ...wordChartDisplay(options)}, receive),
+    });
+  }
+
+  function wordPosition(table, chart, after) {
+    // Anchors for new tables and charts become available when earlier queued writes run.
+    function request(op, payload) {
+      return {op, after, get table() { return table?.(); }, get chart() { return chart?.(); }, ...payload};
+    }
+    return Object.freeze({
+      insertParagraphs(paragraphs) {
+        if (!Array.isArray(paragraphs) || paragraphs.some(line => typeof line !== "string"))
+          throw new TypeError("Expected paragraph strings.");
+        queue(request("wordBodyParagraphs", {paragraphs: [...paragraphs]}));
+      },
+      insertChart({type, categories, series, ...display}) {
+        if (!["columnClustered", "pie"].includes(type)) throw new TypeError("Expected a pie or clustered column chart.");
+        const patch = Object.keys(display).length ? wordChartDisplay(display) : {};
+        return wordChart(null, request("wordBodyAddChart", {type, ...chartSeriesData({categories, series}), ...patch}));
+      },
+    });
+  }
+
   /** @returns {WordTable} */
   function tableHandle(rowCount, columnCount, anchor, original) {
     // A handle keeps its row key while queued insertions change physical positions.
     const order = Array.from({length: rowCount}, (_, row) => row);
     const addedRows = new Map(), addedColumns = new Map();
-    function resolve(row, col) {
-      const key = order[row];
-      const added = addedRows.get(key)?.[col];
+    const columnOrder = Array.from({length: columnCount}, (_, c) => c);
+    let nextRow = rowCount, nextColumn = columnCount;
+    const mergeOverrides = new Map();
+    const slot = (r, c) => order[r] + ":" + columnOrder[c];
+    function lookup(row, col) {
+      if (mergeOverrides.has(slot(row, col))) return mergeOverrides.get(slot(row, col));
+      const key = order[row], column = columnOrder[col];
+      if (key === undefined || column === undefined) return null;
+      const added = addedRows.get(key)?.get(column);
       if (added) return added;
-      const id = addedColumns.get(col)?.get(key);
-      return id === undefined ? original(key, col) : {key: id, ids: () => [id]};
+      if (addedColumns.has(column)) return addedColumns.get(column).get(key) ?? null;
+      return original(key, column);
     }
+    function resolve(row, col) {
+      const cell = lookup(row, col);
+      if (!cell?.covered) return cell;
+      const vertical = row > 0 && lookup(row - 1, col)?.key === cell.key;
+      return {...cell, vertical, covered: vertical || (col > 0 && lookup(row, col - 1)?.key === cell.key)};
+    }
+    function mergeRect(row, column, height, width, split) {
+      check(row, rowCount); check(column, columnCount);
+      if (![height,width].every(Number.isSafeInteger) || height < 1 || width < 1 ||
+          height > rowCount - row || width > columnCount - column || height * width > 65536)
+        throw new RangeError("Invalid Word table rectangle.");
+      if (width * height === 1) return;
+      const firstRow = order[row], firstCol = columnOrder[column];
+      queue({op: split ? "unmergeWordCell" : "mergeWordCells", get id() { return anchor(); },
+        get rows() { return rowCount; }, get columns() { return columnCount; },
+        get row() { return order.indexOf(firstRow); }, get column() { return columnOrder.indexOf(firstCol); },
+        height, width,
+      }, added => {
+        const r = order.indexOf(firstRow), c = columnOrder.indexOf(firstCol);
+        const seen = new Set(), ids = [];
+        for (let y = r; y < r + height; ++y) for (let x = c; x < c + width; ++x) {
+          const cell = resolve(y, x);
+          if (!cell) throw new RangeError("The selection includes an omitted cell.");
+          if (!seen.has(cell.key)) {
+            for (const id of cell.ids()) ids.push(id);
+            seen.add(cell.key);
+          }
+        }
+        const owner = {key: ids[0], ids: () => ids};
+        for (let i = 0; i < height * width; ++i) {
+          const id = added[i - 1];
+          mergeOverrides.set(slot(r + Math.floor(i / width), c + i % width),
+              !i ? owner : split ? {key: id, ids: () => [id]} : {...owner, covered: true});
+        }
+      });
+    }
+    function remove(column, index) {
+      const keys = column ? columnOrder : order;
+      check(index, keys.length);
+      const key = keys[index];
+      queue({op: column ? "deleteWordColumn" : "deleteWordRow", get id() { return anchor(); },
+        get rows() { return rowCount; }, get columns() { return columnCount; },
+        get index() {
+          const at = keys.indexOf(key);
+          check(at, keys.length);
+          if (keys.length === 1) throw new RangeError("Cannot delete the last row or column.");
+          return at;
+        }}, () => {
+          keys.splice(keys.indexOf(key), 1);
+          if (column) --columnCount;
+          else --rowCount;
+        });
+    }
+    /** @param {boolean} column @param {string[]} values @param {number=} relative @param {boolean=} after */
     function append(column, values, relative = undefined, after = false) {
-      const donor = () => relative === undefined ? rowCount - 1 : order.indexOf(relative);
-      const position = () => relative === undefined ? rowCount : donor() + Number(after);
-      queue({op: column ? "appendWordColumn" : relative === undefined ? "appendWordRow" : "insertWordRow",
+      const donor = () => {
+        const keys = column ? columnOrder : order;
+        const index = relative === undefined ? keys.length - 1 : keys.indexOf(relative);
+        check(index, keys.length);
+        return index;
+      };
+      const position = () => relative === undefined ? (column ? columnCount : rowCount) : donor() + Number(after);
+      const coveredAt = (row, at) => {
+        const left = at > 0 ? lookup(row, at - 1) : null;
+        const right = at < columnCount ? lookup(row, at) : null;
+        if (!left && !right) return null;
+        return left && right && left.key === right.key ? {...left, covered: true} : undefined;
+      };
+      queue({op: column ? (relative === undefined ? "appendWordColumn" : "insertWordColumn") : relative === undefined ? "appendWordRow" : "insertWordRow",
         get id() { return anchor(); }, get rows() { return rowCount; }, get columns() { return columnCount; }, values,
-        get position() { return column ? undefined : position(); }, get donor() { return column ? undefined : donor(); },
+        get position() { return position(); }, get donor() { return donor(); },
         get templates() {
           const at = position();
           if (!column && at < rowCount && values.some((text, c) => text && resolve(at, c)?.vertical))
             throw new RangeError("Cannot place text inside a continuing vertical merge.");
+          if (column && values.some((text, row) => text && coveredAt(row, at) !== undefined))
+            throw new RangeError("The new header would fall inside a merged or omitted cell.");
           return Array.from({length: column ? rowCount : columnCount}, (_, i) =>
-            resolve(column ? i : donor(), column ? columnCount - 1 : i)?.ids()[0] ?? null);
+            resolve(column ? i : donor(), column ? donor() : i)?.ids()[0] ?? null);
         },
       }, ids => {
         if (column) {
-          addedColumns.set(columnCount++, new Map(order.map((key, i) => [key, ids[i]])));
+          const at = position();
+          addedColumns.set(nextColumn, new Map(order.map((key, i) => {
+            const covered = coveredAt(i, at);
+            return [key, covered === undefined ? {key: ids[i], ids: () => [ids[i]]} : covered];
+          })));
+          columnOrder.splice(at, 0, nextColumn++);
+          ++columnCount;
           return;
         }
         const at = position();
@@ -227,17 +520,21 @@
           const next = at < rowCount ? resolve(at, col) : null;
           return next?.vertical ? next : {key: id, ids: () => [id]};
         });
-        addedRows.set(rowCount, cells);
-        order.splice(at, 0, rowCount++);
+        addedRows.set(nextRow, new Map(columnOrder.map((key, i) => [key, cells[i]])));
+        order.splice(at, 0, nextRow++);
+        ++rowCount;
       });
     }
     function check(index, size) {
       if (!Number.isSafeInteger(index) || index < 0 || index >= size) throw new RangeError("Cell outside this table.");
     }
     function format(cells, patch) {
-      if (!patch || Object.keys(patch).some(k => k !== "font" && k !== "fill"))
-        throw new TypeError("Expected a cell font or fill.");
-      queue({op: "tableCells", get cells() { return cells.map(cell => cell.ids()); }, fill: patch.fill,
+      if (!patch || Object.keys(patch).some(k => k !== "font" && k !== "fill" && k !== "verticalAlignment"))
+        throw new TypeError("Expected a cell font, fill or vertical alignment.");
+      const verticalAlignment = patch.verticalAlignment;
+      if (verticalAlignment !== undefined && !["top", "center", "bottom"].includes(verticalAlignment))
+        throw new TypeError("Expected top, center or bottom for vertical alignment.");
+      queue({op: "tableCells", get cells() { return cells.map(cell => cell.ids()); }, fill: patch.fill, verticalAlignment,
         font: patch.font === undefined ? undefined : {...patch.font}});
     }
     function namedColumns(names) {
@@ -277,8 +574,14 @@
 
     /** @type {WordTable} */
     const handle = Object.freeze({
+      before: () => wordPosition(anchor, undefined, false),
+      after: () => wordPosition(anchor, undefined, true),
+      mergeCells: ({row, column, rowCount: height, columnCount: width}) => mergeRect(row, column, height, width, false),
+      getLayout: () => call({op: "wordTableLayout", id: anchor()}),
       get rowCount() { return rowCount; },
       get columnCount() { return columnCount; },
+      deleteRow: index => remove(false, index),
+      deleteColumn: index => remove(true, index),
       appendColumn({header = ""} = {}) {
         if (typeof header !== "string") throw new TypeError("Expected a text header.");
         append(true, [header]);
@@ -293,12 +596,35 @@
         const names = this.readMatrix(0, 0, 1, columnCount)[0];
         const matches = names.flatMap((name, i) => name?.trim() === header.trim() ? [i] : []);
         if (matches.length > 1) throw new RangeError("The column header is ambiguous.");
-        if (!matches.length) return null;
-        const index = matches[0];
+        return matches.length ? this.getColumn(matches[0]) : null;
+      },
+      getColumn(column) {
+        check(column, columnCount);
+        const key = columnOrder[column];
+        const position = () => {
+          const at = columnOrder.indexOf(key);
+          check(at, columnCount);
+          return at;
+        };
         const table = this;
         return Object.freeze({
-          index,
+          get index() { return position(); },
+          getWidth: () => table.getLayout().columnWidths[position()],
+          insertBefore({header = ""} = {}) {
+            if (typeof header !== "string") throw new TypeError("Expected column header text.");
+            append(true, [header], key, false);
+          },
+          insertAfter({header = ""} = {}) {
+            if (typeof header !== "string") throw new TypeError("Expected column header text.");
+            append(true, [header], key, true);
+          },
+          setWidth(points) {
+            if (!Number.isFinite(points) || points < 0.05 || points > 1584) throw new RangeError("Invalid column width in points.");
+            queue({op: "wordColumnWidth", get id() { return anchor(); }, get index() { return position(); }, points,
+              get rows() { return rowCount; }, get columns() { return columnCount; }});
+          },
           setValues(values, {startRow = 1} = {}) {
+            const index = position();
             check(startRow, rowCount);
             if (!Array.isArray(values) || !values.length || values.length > 65536 || values.length > rowCount - startRow)
               throw new RangeError("Values must fit in the existing column.");
@@ -310,6 +636,7 @@
           },
           setFormat(patch) {
             const cells = new Map();
+            const index = position();
             for (let r = 0; r < rowCount; ++r) {
               const cell = resolve(r, index);
               if (cell) cells.set(cell.key, cell);
@@ -317,6 +644,11 @@
             format([...cells.values()], patch);
           },
         });
+      },
+      setAlignment(alignment) {
+        if (!["left", "center", "right"].includes(alignment)) throw new TypeError("Invalid table alignment.");
+        queue({op: "wordTableAlignment", get id() { return anchor(); }, alignment,
+          get rows() { return rowCount; }, get columns() { return columnCount; }});
       },
       setRepeatHeaderRows(count) {
         if (!Number.isSafeInteger(count) || count < 0) throw new RangeError("Invalid header row count.");
@@ -326,8 +658,26 @@
       getCell(row, col) {
         check(row, rowCount); check(col, columnCount);
         const cell = resolve(row, col);
-        return cell ? Object.freeze({getParagraphs: () => cell.ids().map(paragraph),
-          setFormat: patch => format([cell], patch)}) : null;
+        if (!cell) return null;
+        const rowKey = order[row], columnKey = columnOrder[col];
+        const reference = {ids() {
+          if (!order.includes(rowKey) || !columnOrder.includes(columnKey))
+            throw new RangeError("The cell's row or column has been deleted.");
+          return resolve(order.indexOf(rowKey), columnOrder.indexOf(columnKey)).ids();
+        }};
+        return Object.freeze({getParagraphs: () => reference.ids().map(paragraph),
+          unmerge() {
+            let r = order.indexOf(rowKey), c = columnOrder.indexOf(columnKey);
+            check(r, rowCount); check(c, columnCount);
+            const key = lookup(r, c)?.key;
+            while (r && lookup(r - 1, c)?.key === key) --r;
+            while (c && lookup(r, c - 1)?.key === key) --c;
+            let h = 1, w = 1;
+            while (r + h < rowCount && lookup(r + h, c)?.key === key) ++h;
+            while (c + w < columnCount && lookup(r, c + w)?.key === key) ++w;
+            mergeRect(r, c, h, w, true);
+          },
+          setFormat: patch => format([reference], patch)});
       },
       findRows(criteria) {
         const fields = [...namedValues(criteria)];
@@ -349,13 +699,18 @@
       getRow(row) {
         check(row, rowCount);
         const key = order[row];
+        const rowIndex = () => {
+          const at = order.indexOf(key);
+          check(at, rowCount);
+          return at;
+        };
         return Object.freeze({
-          get index() { return order.indexOf(key); },
+          get index() { return rowIndex(); },
           insertBefore(values) { insertRelative(key, values, false); },
           insertAfter(values) { insertRelative(key, values, true); },
           getValues(names) {
             const fields = namedColumns(names);
-            const position = order.indexOf(key);
+            const position = rowIndex();
             const cells = Array.from(fields.keys(), col => {
               const cell = resolve(position, col);
               return cell && !cell.covered ? cell.ids() : null;
@@ -365,7 +720,7 @@
           },
           setValues(record) {
             const cells = [], texts = [];
-            const position = order.indexOf(key);
+            const position = rowIndex();
             for (const [col, value] of namedValues(record)) {
               const cell = resolve(position, col);
               if (!cell || cell.covered) throw new RangeError("Cannot write an omitted or covered cell.");
@@ -374,7 +729,7 @@
             queue({op: "tableCells", get cells() { return cells.map(cell => cell.ids()); }, texts});
           },
           setFormat(patch) {
-            const position = order.indexOf(key);
+            const position = rowIndex();
             const cells = new Map();
             for (let col = 0; col < columnCount; ++col) {
               const cell = resolve(position, col);
@@ -485,8 +840,16 @@
     return handle;
   }
 
+  function mentionedWordObjects() {
+    return (metadata.mentions || []).map((ref, ordinal) => ref.type === "table" ?
+        {type: "table", table: table(call({op: "mentionedWordTable", ordinal}))} :
+        {type: "chart", chart: wordChart(call({op: "wordBodyChartById", chart: ref.key}), null)});
+  }
   /** @type {WordDocument} */
   const doc = Object.freeze({
+    getMentionedObject: () => mentionedWordObjects()[0] ?? null,
+    getMentionedObjects: mentionedWordObjects,
+    getIconSources: () => call({op: "chartIconSources"}),
     commands,
     body: Object.freeze({...search("body"), getParagraphs: () => (chaptersMoved ? call({op: "bodyIds"}) : metadata.body).map(paragraph),
       readParagraphs({fields = ["text", "editable", "alignment"], offset = 0, limit = metadata.body.length} = {}) {
@@ -496,6 +859,7 @@
         return call({op: "readParagraphs", fields, offset, limit});
       },
       getTables: () => call({op: "tables"}).map(table),
+      getCharts: () => call({op: "wordBodyCharts"}).map(item => wordChart(item, null)),
     }),
     sections: Object.freeze(Array.from({length: metadata.sections}, (_, index) => Object.freeze({
       getPageSetup: () => call({op: "getPageSetup", section: index}),
@@ -526,10 +890,10 @@
       reject: () => queue({op: "reviewRevision", id: item.id, type: item.type, accept: false}),
       paragraph: item.paragraphId === null ? null : paragraph(item.paragraphId),
     })),
-    getBookmarks: () => call({op: "bookmarks"}).map(name => Object.freeze({name,
-      getRanges: () => call({op: "bookmarkRanges", name}).map(range),
-    })),
+    getBookmarks: () => call({op: "bookmarks"}).map(wordBookmark),
     getChapters: () => call({op: "chapters"}).map(chapter),
+    getParagraphStyle: id => call({op: "paragraphStyle", style: id}),
+    getCharacterStyles: () => call({op: "characterStyles"}),
     getParagraphStyles: () => call({op: "paragraphStyles"}),
     updateTableOfContents: ({mode = "all"} = {}) => queue({op: "refreshToc", mode}),
     createDraft(paragraphs) { queue({op: "createDraft", paragraphs: draftParagraphs(paragraphs)}); },
@@ -579,6 +943,88 @@
     const columns = layout.columns.filter(column => fold(column.name) === fold(name));
     if (columns.length !== 1) throw new RangeError(columns.length ? "Ambiguous header: " + name : "Unknown header: " + name);
     return columns[0];
+  }
+
+  const tableSources = new WeakMap();
+
+  function indexTable(source, keys, columns, {matchCase = true, ignoreBlankKeys = true}) {
+    if (!Array.isArray(keys) || !keys.length || !Array.isArray(columns) ||
+        typeof matchCase !== "boolean" || typeof ignoreBlankKeys !== "boolean")
+      throw new TypeError("Supply key columns and valid comparison options.");
+    const names = [...keys, ...columns];
+    const projection = source.project(names);
+    const groups = new Map();
+    let cursor = null;
+    do {
+      const page = projection(cursor);
+      for (const {rowNumber, values} of page.rows) {
+        const key = values.slice(0, keys.length);
+        if (ignoreBlankKeys && key.some(v => v === null || v === "")) continue;
+        const token = JSON.stringify(key.map(v => typeof v === "string" && !matchCase ? v.toLowerCase() : v));
+        let group = groups.get(token);
+        if (!group) {
+          group = {key, rows: [], values: values.slice(keys.length)};
+          groups.set(token, group);
+        }
+        group.rows.push(rowNumber);
+      }
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+    return groups;
+  }
+
+  function resultPages(items) {
+    return Object.freeze({
+      readPage({limit = 100, cursor = null} = {}) {
+        if (!active) throw new Error("Document objects require an active run callback.");
+        const start = cursor ?? 0;
+        if (!Number.isSafeInteger(start) || start < 0 || start > items.length ||
+            !Number.isSafeInteger(limit) || limit < 1 || limit > 4096) throw new RangeError("Invalid result page.");
+        const end = Math.min(items.length, start + limit);
+        return {rows: items.slice(start, end), nextCursor: end < items.length ? end : null};
+      },
+    });
+  }
+
+  function compareTables(source, other, options) {
+    const reference = tableSources.get(other);
+    if (!reference) throw new TypeError("Select a workbook table or a table from the referenced workbook.");
+    const {keys} = options;
+    if (!Array.isArray(keys) || !keys.length) throw new TypeError("Supply key columns.");
+    const layout = source.current();
+    const keyIndices = new Set(keys.map(name => excelColumn(layout, name).index));
+    const columns = options.columns === undefined ?
+      layout.columns.filter(col => !keyIndices.has(col.index)).map(col => col.name) : options.columns;
+    const current = indexTable(source, keys, columns, options);
+    const previous = indexTable(reference, keys, columns, options);
+    const changes = [];
+    function compare(after, before) {
+      const key = (after ?? before).key;
+      if (after?.rows.length > 1 || before?.rows.length > 1) {
+        changes.push({kind: "duplicate", key, currentRows: after?.rows ?? [], referenceRows: before?.rows ?? []});
+      } else if (!before) {
+        changes.push({kind: "added", key, currentRow: after.rows[0]});
+      } else if (!after) {
+        changes.push({kind: "removed", key, referenceRow: before.rows[0]});
+      } else {
+        const fields = [];
+        for (let i = 0; i < columns.length; ++i) {
+          if (before.values[i] !== after.values[i])
+            fields.push({column: columns[i], before: before.values[i], after: after.values[i]});
+        }
+        if (fields.length) changes.push({kind: "changed", key, currentRow: after.rows[0], referenceRow: before.rows[0], fields});
+      }
+    }
+    for (const [token, group] of current) compare(group, previous.get(token));
+    for (const [token, group] of previous) if (!current.has(token)) compare(undefined, group);
+    return resultPages(changes);
+  }
+
+  function tableKeyColumns(key) {
+    if (typeof key === "string" && key) return {column: key};
+    if (Array.isArray(key) && key.length && key.every(name => typeof name === "string" && name))
+      return {columns: [...key]};
+    throw new TypeError("Supply a column name or a nonempty list of column names.");
   }
 
   function tableRecords(records) {
@@ -661,6 +1107,7 @@
   // earlier operations and translate handles to the indices expected by OOXML.
   const sheetOrder = Array.from({length: metadata.sheetCount || 0}, (_, i) => i);
   const slideOrder = (metadata.slides || []).map(s => s.index);
+  const insertedAfter = new Map();
   function tabs(entries, order) {
     const byId = new Map(entries.map(entry => [entry.index, entry]));
     return order.filter(id => byId.has(id)).map(id => byId.get(id));
@@ -679,6 +1126,7 @@
       if (kind === "rename") entry.name = value;
       if (kind === "hidden") entry.hidden = value;
       if (kind === "move") {
+        if (slides) insertedAfter.clear();
         const visible = slides ? order : tabs(metadata.sheets.filter(s => !s.hidden), order).map(s => s.index);
         const destination = order.indexOf(visible[value - 1]);
         order.splice(order.indexOf(entry.index), 1);
@@ -697,7 +1145,7 @@
       patch.title = options.title;
     }
     if (adding || "type" in options) {
-      if (!["columnClustered", "columnStacked"].includes(options.type)) throw new TypeError("Unknown column chart type.");
+      if (!["columnClustered", "columnStacked", "pie"].includes(options.type)) throw new TypeError("Unsupported chart type.");
       patch.type = options.type;
     }
     if ("placement" in options) {
@@ -733,12 +1181,7 @@
         throw new TypeError("Supply a legend position or visibility.");
       patch.legend = {...legend};
     }
-    if ("dataLabels" in options) {
-      const labels = options.dataLabels;
-      if (!labels || typeof labels.showValue !== "boolean" || Object.keys(labels).some(k => k !== "showValue"))
-        throw new TypeError("Expected dataLabels.showValue.");
-      patch.dataLabels = {showValue: labels.showValue};
-    }
+    if ("dataLabels" in options) patch.dataLabels = chartLabels(options.dataLabels);
     if (!Object.keys(patch).length) throw new TypeError("Supply at least one chart property.");
     return patch;
   }
@@ -749,6 +1192,7 @@
     return {sourceSheet: source.sheet, sourceAddress: source.address};
   }
 
+  const sheetChartSourceRevisions = new Map();
   function sheetChart(sheet, initial, add) {
     let state = initial;
     const receive = item => { state = item; };
@@ -764,22 +1208,45 @@
       get type() { return current().type; },
       get source() { const value = current().source; return value && Object.freeze({...value}); },
       get placement() { const value = current().placement; return value && Object.freeze({...value}); },
+      get canSetCategoryIcons() { return current().canSetCategoryIcons; },
+      ...categoryIconMethods(() => call({op: "sheetChartGetIcons", sheet, id: current().id}),
+          () => call({op: "sheetChartData", sheet, id: current().id})[0]?.categories,
+          patch => queue({op: "sheetChartSetIcon", sheet, get id() { return current().id; }, ...patch})),
       readData: () => call({op: "sheetChartData", sheet, id: current().id}),
+      getLegendEntries: () => legendHandles(call({op: "sheetLegendEntries", sheet, id: current().id}),
+        legendText => queue({op: "sheetEditChart", sheet, id: current().id, legendText})),
       getFormat: () => call({op: "sheetChartFormat", sheet, id: current().id}),
+      getFirstSliceAngle: () => readPieAngle(call({op: "sheetChartFormat", sheet, id: current().id})),
+      setFirstSliceAngle: degrees => edit({firstSliceAngle: firstSliceAngle(degrees)}),
       getSeries: () => call({op: "sheetChartSeries", sheet, id: current().id}).map(({id, name}) => {
-        const read = op => call({op, sheet, id: current().id, seriesId:id});
+        const chartId = current().id, key = sheet + ":" + chartId;
+        const revision = sheetChartSourceRevisions.get(key);
+        function request(op, patch) {
+          return {op, sheet, get id() {
+            if (revision !== sheetChartSourceRevisions.get(key)) throw new Error("Read chart series again after rebinding the source.");
+            return chartId;
+          }, seriesId: id, ...patch};
+        }
+        const read = op => call(request(op, {}));
         const paint = (format, sourceIndex) => {
-          if (!format || typeof format.fill !== "string" || !/^#[0-9a-f]{6}$/i.test(format.fill) ||
-              Object.keys(format).some(k => k !== "fill")) throw new TypeError("Expected a fill in #RRGGBB format.");
-          edit({seriesFormat: {id, fill: format.fill, sourceIndex}});
+          queue(request("sheetEditChart", {seriesFormat: {id, ...seriesPaint(format), sourceIndex}}), receive);
         };
         return Object.freeze({
           id, name, getFormat: () => read("sheetSeriesFormat"), setFormat: format => paint(format, undefined),
-          getPoints: () => read("sheetSeriesPoints").map(point => Object.freeze({...point,
-            setFormat: format => paint(format, point.sourceIndex)})),
+          getPoints: () => read("sheetSeriesPoints").map(point => {
+            const target = (action, patch = {}) => request("sheetPoint", {sourceIndex: point.sourceIndex, action, ...patch});
+            return Object.freeze({...point, setFormat: format => paint(format, point.sourceIndex),
+              ...pointMethods(action => call(target(action)), (action, patch) => queue(target(action, patch)))});
+          }),
         });
       }),
-      setSource: range => edit(chartSource(range)),
+      setSource(range) {
+        queue({op: "sheetEditChart", sheet, get id() { return current().id; }, ...chartSource(range)}, item => {
+          receive(item);
+          const key = sheet + ":" + item.id;
+          sheetChartSourceRevisions.set(key, (sheetChartSourceRevisions.get(key) ?? 0) + 1);
+        });
+      },
       update: options => edit(chartPatch(options, false)),
     });
   }
@@ -787,6 +1254,111 @@
   /** @returns {ExcelWorksheet} */
   function worksheet(entry) {
     const index = entry.index;
+    const layouts = () => call({op: "excelTables", sheet: index});
+    function tableHandleForSheet(table, initial) {
+      const target = {sheet: index, table};
+      let layout = initial;
+      let revision = tableRevision;
+      const current = () => {
+        if (!layout || revision !== tableRevision) {
+          layout = layouts().find(item => item.name === table);
+          if (!layout) throw new RangeError("The table is unavailable.");
+          revision = tableRevision;
+        }
+        return layout;
+      };
+      const rows = () => excelRows(index, current(), [], false, current);
+      const rangeAt = address => address === null ? null : worksheet(entry).getRange(address);
+      const source = {current, project(names) {
+        const layout = current();
+        const headers = names.map(name => excelColumn(layout, name).name);
+        if (new Set(headers).size !== headers.length) throw new RangeError("Select distinct key and value columns.");
+        const projection = excelRows(index, layout).selectColumns(headers);
+        const limit = Math.min(4096, Math.floor(65536 / names.length));
+        return cursor => projection.readPage({limit, cursor});
+      }};
+      const handle = Object.freeze({
+        findDuplicateKeys(keys, options = {}) {
+          const duplicates = [];
+          for (const {key, rows: rowNumbers} of indexTable(source, keys, [], options).values())
+            if (rowNumbers.length > 1) duplicates.push({key, rowNumbers});
+          return resultPages(duplicates);
+        },
+        compareByKey: (reference, options) => compareTables(source, reference, options),
+        name: table,
+        get address() { return current().address; },
+        get columnNames() { return Object.freeze(current().columns.map(col => col.name)); },
+        getColumn: name => rangeAt(excelColumn(current(), name).address),
+        visibleRows: () => excelRows(index, current(), [], true, current),
+        getFilters: () => call({op: "tableFilters", ...target}),
+        getSort: () => call({op: "tableSortState", ...target}),
+        getHeaderRange: () => rangeAt(current().header),
+        getTotalsRange: () => rangeAt(current().totals),
+        getStyleOptions: () => Object.freeze({...current().style}),
+        setStyleOptions(style) { queue({op: "tableAppearance", ...target, style: {...style}}, () => ++tableRevision); },
+        getDataRange: () => rangeAt(current().data),
+        where: condition => rows().where(condition),
+        groupBy: (key, col, metrics) => rows().groupBy(key, col, metrics),
+        crossTab: options => rows().crossTab(options),
+        summarize: (col, metrics) => rows().summarize(col, metrics),
+        selectColumns: names => rows().selectColumns(names),
+        updateRowsByKey(keyColumn, records) {
+          return rowEditResult({op: "tableUpdateByKey", ...target, ...tableKeyColumns(keyColumn), records: tableRecords(records)});
+        },
+        upsertRowsByKey(keyColumn, records) {
+          let counts;
+          const read = () => {
+            if (!counts) throw new Error("Call sync() before reading row counts.");
+            return counts;
+          };
+          queue({op: "tableUpsertByKey", ...target, ...tableKeyColumns(keyColumn), records: tableRecords(records)}, result => {
+            counts = result;
+            if (result.inserted) ++tableRevision;
+          });
+          return Object.freeze({get inserted() { return read().inserted; }, get modified() { return read().modified; },
+            get unchanged() { return read().unchanged; }});
+        },
+        appendRows(records) {
+          queue({op: "tableAppend", ...target, records: tableRecords(records)}, () => ++tableRevision);
+        },
+        setFilterValues(column, values) {
+          if (!Array.isArray(values) || !values.length || values.some(v => typeof v !== "string"))
+            throw new TypeError("Supply a nonempty array of display strings.");
+          queue({op: "tableFilter", ...target, column, values: [...values]});
+        },
+        setCustomFilter(column, criterion) {
+          const compound = "conditions" in criterion;
+          const logic = compound ? criterion.logic : "and";
+          const terms = compound ? criterion.conditions : [criterion];
+          if (compound && (!["and", "or"].includes(logic) || !Array.isArray(terms) || terms.length !== 2))
+            throw new TypeError("Supply two comparisons joined by AND or OR.");
+          const conditions = terms.map(({op, value}) => {
+            if (!["eq", "ne", "lt", "lte", "gt", "gte", "contains"].includes(op) ||
+                !(typeof value === "string" || Number.isFinite(value)) || (op === "contains" && typeof value !== "string"))
+              throw new TypeError("Supply a comparison and a text or finite numeric value.");
+            return {op, value};
+          });
+          queue({op: "tableCustomFilter", ...target, column, logic, conditions});
+        },
+        setTopBottomFilter(column, {direction, count, percent = false}) {
+          if (!["top", "bottom"].includes(direction) || typeof percent !== "boolean" ||
+              !Number.isInteger(count) || count < 1 || count > (percent ? 100 : 500))
+            throw new RangeError("Choose top or bottom and 1–500 items or 1–100 percent.");
+          queue({op: "tableTopBottomFilter", ...target, column, direction, count, percent});
+        },
+        setColorFilter(column, {by, color}) {
+          if (!["fill", "font"].includes(by) || typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color))
+            throw new TypeError("Choose fill or font and supply a #RRGGBB color.");
+          queue({op: "tableColorFilter", ...target, column, by, color});
+        },
+        reapplyFilters: () => queue({op: "tableReapplyFilters", ...target}),
+        clearFilter: column => queue({op: "tableClearFilter", ...target, column}),
+        sortBy: keys => queue({op: "tableSort", ...target, keys: keys.map(key => ({...key}))}),
+        reapplySort: () => queue({op: "tableReapplySort", ...target}),
+      });
+      tableSources.set(handle, source);
+      return handle;
+    }
     return Object.freeze({
       get name() { return entry.name; },
       rename: name => tabEdit("rename", entry, false, name),
@@ -796,6 +1368,19 @@
       addChart(options) {
         const patch = chartPatch(options, true);
         return sheetChart(index, null, {op: "sheetAddChart", sheet: index, ...patch, ...chartSource(options.source)});
+      },
+      getAutoFilter() {
+        const item = call({op: "sheetAutoFilter", sheet: index});
+        if (!item) return null;
+        const target = {sheet: index, address: item.address};
+        return Object.freeze({...item,
+          setFilterValues(column, values) {
+            if (!Array.isArray(values) || !values.length || values.some(v => typeof v !== "string"))
+              throw new TypeError("Specify display strings for filter values.");
+            queue({op: "setSheetFilterValues", ...target, column, values: [...values]});
+          },
+          clearFilter: column => queue({op: "clearSheetFilter", ...target, column}),
+        });
       },
       getFreezePanes: () => call({op: "sheetFreeze", sheet: index}),
       setFreezePanes({rows, columns}) {
@@ -843,94 +1428,13 @@
         if (!target) throw new RangeError("Unknown table: " + name);
         return target;
       },
-      getTables() {
-        const layouts = () => call({op: "excelTables", sheet: index});
-        return layouts().map(initial => {
-          const table = initial.name;
-          const target = {sheet: index, table};
-          let layout = initial;
-          let revision = tableRevision;
-          const current = () => {
-            if (revision !== tableRevision) {
-              layout = layouts().find(item => item.name === table);
-              if (!layout) throw new RangeError("The table is unavailable.");
-              revision = tableRevision;
-            }
-            return layout;
-          };
-          const rows = () => excelRows(index, current(), [], false, current);
-          const rangeAt = address => address === null ? null : this.getRange(address);
-          return Object.freeze({
-            name: table,
-            get address() { return current().address; },
-            get columnNames() { return Object.freeze(current().columns.map(col => col.name)); },
-            getColumn: name => rangeAt(excelColumn(current(), name).address),
-            visibleRows: () => excelRows(index, current(), [], true, current),
-            getFilters: () => call({op: "tableFilters", ...target}),
-            getSort: () => call({op: "tableSortState", ...target}),
-            getDataRange: () => rangeAt(current().data),
-            where: condition => rows().where(condition),
-            groupBy: (key, col, metrics) => rows().groupBy(key, col, metrics),
-            crossTab: options => rows().crossTab(options),
-            summarize: (col, metrics) => rows().summarize(col, metrics),
-            selectColumns: names => rows().selectColumns(names),
-            updateRowsByKey(keyColumn, records) {
-              if (typeof keyColumn !== "string") throw new TypeError("Supply a key column.");
-              return rowEditResult({op: "tableUpdateByKey", ...target, column: keyColumn, records: tableRecords(records)});
-            },
-            upsertRowsByKey(keyColumn, records) {
-              if (typeof keyColumn !== "string") throw new TypeError("Supply a key column.");
-              let counts;
-              const read = () => {
-                if (!counts) throw new Error("Call sync() before reading row counts.");
-                return counts;
-              };
-              queue({op: "tableUpsertByKey", ...target, column: keyColumn, records: tableRecords(records)}, result => {
-                counts = result;
-                if (result.inserted) ++tableRevision;
-              });
-              return Object.freeze({get inserted() { return read().inserted; }, get modified() { return read().modified; },
-                get unchanged() { return read().unchanged; }});
-            },
-            appendRows(records) {
-              queue({op: "tableAppend", ...target, records: tableRecords(records)}, () => ++tableRevision);
-            },
-            setFilterValues(column, values) {
-              if (!Array.isArray(values) || !values.length || values.some(v => typeof v !== "string"))
-                throw new TypeError("Supply a nonempty array of display strings.");
-              queue({op: "tableFilter", ...target, column, values: [...values]});
-            },
-            setCustomFilter(column, criterion) {
-              const compound = "conditions" in criterion;
-              const logic = compound ? criterion.logic : "and";
-              const terms = compound ? criterion.conditions : [criterion];
-              if (compound && (!["and", "or"].includes(logic) || !Array.isArray(terms) || terms.length !== 2))
-                throw new TypeError("Supply two comparisons joined by AND or OR.");
-              const conditions = terms.map(({op, value}) => {
-                if (!["eq", "ne", "lt", "lte", "gt", "gte", "contains"].includes(op) ||
-                    !(typeof value === "string" || Number.isFinite(value)) || (op === "contains" && typeof value !== "string"))
-                  throw new TypeError("Supply a comparison and a text or finite numeric value.");
-                return {op, value};
-              });
-              queue({op: "tableCustomFilter", ...target, column, logic, conditions});
-            },
-            setTopBottomFilter(column, {direction, count, percent = false}) {
-              if (!["top", "bottom"].includes(direction) || typeof percent !== "boolean" ||
-                  !Number.isInteger(count) || count < 1 || count > (percent ? 100 : 500))
-                throw new RangeError("Choose top or bottom and 1–500 items or 1–100 percent.");
-              queue({op: "tableTopBottomFilter", ...target, column, direction, count, percent});
-            },
-            setColorFilter(column, {by, color}) {
-              if (!["fill", "font"].includes(by) || typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color))
-                throw new TypeError("Choose fill or font and supply a #RRGGBB color.");
-              queue({op: "tableColorFilter", ...target, column, by, color});
-            },
-            reapplyFilters: () => queue({op: "tableReapplyFilters", ...target}),
-            clearFilter: column => queue({op: "tableClearFilter", ...target, column}),
-            sortBy: keys => queue({op: "tableSort", ...target, keys: keys.map(key => ({...key}))}),
-            reapplySort: () => queue({op: "tableReapplySort", ...target}),
-          });
-        });
+      getTables: () => layouts().map(initial => tableHandleForSheet(initial.name, initial)),
+      addTable(range, {name, hasHeaders = true}) {
+        const source = excelRanges.get(range);
+        if (!source || source.sheet !== index || typeof name !== "string" || !name.length || typeof hasHeaders !== "boolean")
+          throw new TypeError("Supply a range on this worksheet, a table name and a boolean header option.");
+        queue({op: "sheetAddTable", ...source, name, hasHeaders}, () => ++tableRevision);
+        return tableHandleForSheet(name, undefined);
       },
       writeMatrix(address, values) { writeExcelMatrix("sheetMatrix", {sheet: index, address}, values); },
       getUsedRange({contentsOnly = false} = {}) {
@@ -966,12 +1470,23 @@
             summarize: (metrics = ["sum", "average", "count"]) =>
                 call({op: "sheetSummary", ...target, metrics, visibleOnly: true}),
           }),
+          fillBlanks(value, {visibleOnly = false} = {}) {
+            if (!(typeof value === "boolean" || Number.isFinite(value) || (typeof value === "string" && value.length)) ||
+                typeof visibleOnly !== "boolean") throw new TypeError("Supply a nonempty literal and a boolean visibility option.");
+            let filled;
+            queue({op: "sheetFillBlanks", ...target, value, visibleOnly}, count => { filled = count; });
+            return Object.freeze({get filled() {
+              if (filled === undefined) throw new Error("Sync before reading the filled count.");
+              return filled;
+            }});
+          },
           clearContents({kind = "constants"} = {}) {
             if (kind !== "constants") throw new RangeError("Expected clearContents kind constants.");
             queue({op: "excelClearConstants", ...target});
           },
           crossTab: options => excelRows(index, headers(undefined)).crossTab(options),
           groupBy: (key, column, metrics) => excelRows(index, headers(undefined)).groupBy(key, column, metrics),
+          getCurrentRegion: () => this.getRange(call({op: "excelCurrentRegion", ...target})),
           getSuggestedAggregateRange: () => {
             const source = call({op: "excelAggregateRange", ...target});
             return source === null ? null : this.getRange(source);
@@ -988,6 +1503,12 @@
           },
           getFormat: () => call({op: "excelFormat", ...target}),
           getMergedAreas: () => call({op: "excelMergedAreas", ...target}),
+          addConditionalFormat(rule) {
+            if (!rule || !["cellIs", "duplicateValues"].includes(rule.type) || !rule.format ||
+                (!rule.format.fill && !rule.format.color)) throw new TypeError("Supply a conditional rule and its format.");
+            queue({op: "sheetAddConditional", ...target, type: rule.type, operator: rule.operator,
+              value: rule.value, fill: rule.format.fill, color: rule.format.color});
+          },
           getConditionalFormats: () => call({op: "excelConditionalFormats", ...target}),
           getHyperlinks: () => call({op: "excelHyperlinks", ...target}),
           getNotes: () => call({op: "excelNotes", ...target}),
@@ -996,8 +1517,20 @@
             queue({op: "autoFitColumns", ...target, maxWidth});
           },
           getFormulaErrors: () => call({op: "excelFormulaErrors", ...target}),
-          setDataValidation({type, choices, allowBlank = true}) {
-            if (type !== "list" || !Array.isArray(choices) || !choices.length || typeof allowBlank !== "boolean" ||
+          clearDataValidation: () => queue({op: "sheetClearValidation", ...target}),
+          setDataValidation(rule) {
+            const {type, allowBlank = true} = rule;
+            if (type !== "list") {
+              const {minimum, maximum} = rule;
+              if (!["whole", "decimal", "textLength"].includes(type) || typeof allowBlank !== "boolean" ||
+                  !Number.isFinite(minimum) || !Number.isFinite(maximum) || minimum > maximum ||
+                  (type !== "decimal" && (!Number.isSafeInteger(minimum) || !Number.isSafeInteger(maximum))) ||
+                  (type === "textLength" && minimum < 0)) throw new RangeError("Invalid inclusive validation bounds.");
+              queue({op:"sheetSetNumericValidation", ...target, type, minimum, maximum, allowBlank});
+              return;
+            }
+            const {choices} = rule;
+            if (!Array.isArray(choices) || !choices.length || typeof allowBlank !== "boolean" ||
                 choices.some(v => typeof v !== "string" || !v.length || /[,\u0000-\u001f]/.test(v)) ||
                 choices.join(",").replace(/"/g, '""').length > 255)
               throw new TypeError("Expected comma-free list choices within 255 characters.");
@@ -1026,8 +1559,19 @@
       },
     });
   }
+  function mentionedSheetObjects() {
+    const sheet = workbook.getActiveWorksheet();
+    return (metadata.mentions || []).map(ref => {
+      if (ref.type === "table") return {type: "table", table: sheet.getTable(ref.key)};
+      if (ref.type === "range") return {type: "range", range: sheet.getRange(ref.key)};
+      return {type: "chart", chart: sheetChart(metadata.section, call({op: "sheetChartById", sheet: metadata.section, id: ref.key}), null)};
+    });
+  }
   /** @type {ExcelWorkbook} */
   const workbook = Object.freeze({
+    getMentionedObject: () => mentionedSheetObjects()[0] ?? null,
+    getMentionedObjects: mentionedSheetObjects,
+    getIconSources: () => call({op: "chartIconSources"}),
     commands, sync,
     recalculate: () => queue({op: "recalculate"}),
     addWorksheet(name) {
@@ -1057,34 +1601,155 @@
       return metadata.selectionAddress ? this.getActiveWorksheet().getRange(metadata.selectionAddress) : null;
     },
   });
+  let nextTextBoxHandle = -2;
+  let nextChartHandle = -1000;
+  let nextSlideIndex = slideOrder.length;
+  function validSlideBounds(bounds) {
+    return !!bounds && [bounds.x, bounds.y, bounds.width, bounds.height].every(Number.isFinite) &&
+        Math.abs(bounds.x) <= 100000 && Math.abs(bounds.y) <= 100000 &&
+        bounds.width >= 1 && bounds.width <= 100000 && bounds.height >= 1 && bounds.height <= 100000;
+  }
+  const syncedRotations = new Map();
+  const syncedChartTitles = new Map();
   /** @returns {PresentationSlide} */
   function slide(entry) {
     const section = entry.index;
+    const mentionedObjects = () => call({op: "mentionedSlideObjects", section}).map(target =>
+        ({shape: shape(target.shape), chart: target.chart ? chart(target.chart) : null}));
     const setText = (id, text) => {
       if (typeof text !== "string") throw new TypeError("Expected slide text.");
       queue({op: "setShapeText", section, shape: id, text});
     };
+    const rotate = (op, id, degrees) => {
+      if (!Number.isFinite(degrees)) throw new TypeError("Specify a finite rotation in degrees.");
+      queue({op, section, shape: id, degrees}, angle => syncedRotations.set(id, angle));
+    };
+    const chart = item => Object.freeze({...item,
+      get title() { return syncedChartTitles.get(item.id) ?? item.title; },
+      getSeries: () => chartSeriesHandles(call({op: "slideChartData", section, shape: item.id}),
+        patch => queue({op: "slideChartFill", section, shape: item.id, ...patch}),
+        (seriesIndex, sourceIndex) => {
+          const target = {op: "slidePoint", section, shape: item.id, seriesIndex, sourceIndex};
+          return pointMethods(action => call({...target, action}), (action, patch) => queue({...target, action, ...patch}));
+        }),
+      getLegendEntries: () => legendHandles(call({op: "slideLegendEntries", section, shape: item.id}),
+        patch => queue({op: "slideLegendText", section, shape: item.id, ...patch})),
+      getFormat: () => call({op: "slideChartFormat", section, shape: item.id}),
+      getFirstSliceAngle: () => readPieAngle(call({op: "slideChartFormat", section, shape: item.id})),
+      setFirstSliceAngle: degrees => queue({op: "slideChartUpdate", section, shape: item.id, firstSliceAngle: firstSliceAngle(degrees)}),
+      update(options) {
+        if (!options || Object.keys(options).some(key => !["dataLabels", "legend"].includes(key)))
+          throw new TypeError("Supply legend or dataLabels for the slide chart.");
+        queue({op: "slideChartUpdate", section, shape: item.id, ...chartPatch(options, false)});
+      },
+      setTitle(title) {
+        if (typeof title !== "string" || !title.length) throw new TypeError("Supply a nonempty chart title.");
+        queue({op: "slideChartSetTitle", section, shape: item.id, title}, () => syncedChartTitles.set(item.id, title));
+      },
+      getTitleAlignment: () => call({op: "getSlideTitleAlignment", section, shape: item.id}),
+      setTitleAlignment(alignment) {
+        if (!["left", "center", "right"].includes(alignment)) throw new TypeError("Choose left, center or right for the chart title.");
+        queue({op: "setSlideTitleAlignment", section, shape: item.id, alignment});
+      },
+      ...categoryIconMethods(() => call({op: "getSlideCategoryIcons", section, shape: item.id}),
+          () => call({op: "slideChartData", section, shape: item.id})[0]?.categories,
+          patch => queue({op: "setSlideCategoryIcon", section, shape: item.id, ...patch})),
+      readData: () => call({op: "slideChartData", section, shape: item.id}),
+      setValues(points) {
+        if (!Array.isArray(points) || !points.length || points.length > 65536 ||
+            points.some(p => !p || !Number.isSafeInteger(p.seriesIndex) || !Number.isSafeInteger(p.pointIndex) ||
+                p.seriesIndex < 0 || p.pointIndex < 0 || !Number.isFinite(p.value)))
+          throw new TypeError("Specify existing series and point indices with finite numeric values.");
+        queue({op: "slideChartValues", section, shape: item.id, points: points.map(({seriesIndex, pointIndex, value}) =>
+            ({seriesIndex, pointIndex, value}))});
+      },
+    });
+    function findShapeText(id, text) {
+      if (typeof text !== "string" || !text.length) throw new TypeError("Supply nonempty search text.");
+      return call({op: "findShapeText", section, shape: id, text}).map(hit => Object.freeze({
+        text, setTextFormat(font) {
+          queue({op: "formatShapeRange", section, shape: id, ...hit, font: {...font}});
+        },
+      }));
+    }
     const shape = item => Object.freeze({...item,
+      findText: text => findShapeText(item.id, text),
+      setZOrder(direction) {
+        if (!["front", "back", "forward", "backward"].includes(direction)) throw new TypeError("Invalid stacking direction.");
+        queue({op: "shapeZOrder", section, shape: item.id, direction});
+      },
+      setTextFormat(font) {
+        if (!font || !Object.keys(font).length || Object.keys(font).some(key =>
+            !["bold", "italic", "name", "size", "color"].includes(key))) throw new TypeError("Invalid slide text format.");
+        queue({op: "formatShapeText", section, shape: item.id, font: {...font}});
+      },
+      setParagraphFormat(options) {
+        if (!options || Object.keys(options).length !== 1 || !["left", "center", "right"].includes(options.alignment))
+          throw new TypeError("Choose left, center or right for paragraph alignment.");
+        queue({op: "formatShapeText", section, shape: item.id, alignment: options.alignment});
+      },
+      getChildren: () => call({op: "shapeChildren", section, shape: item.id}).map(shape),
+      getCalloutTail: () => call({op: "getCalloutTail", section, shape: item.id}),
+      setCalloutTail({lengthScale}) {
+        if (!Number.isFinite(lengthScale) || lengthScale < 0 || lengthScale > 100)
+          throw new RangeError("Specify a tail length scale from 0 to 100.");
+        queue({op: "setCalloutTail", section, shape: item.id, lengthScale});
+      },
+      getShadow: () => call({op: "getShapeShadow", section, shape: item.id}),
+      setShadow(shadow) {
+        if (!shadow || !Object.keys(shadow).length || Object.keys(shadow).some(key =>
+            key === "color" ? typeof shadow.color !== "string" || !/^#[0-9a-f]{6}$/i.test(shadow.color) :
+            !["opacity", "blur", "offsetX", "offsetY"].includes(key) || !Number.isFinite(shadow[key])))
+          throw new TypeError("Supply valid outer shadow properties.");
+        queue({op: "setShapeShadow", section, shape: item.id, shadow: {...shadow}});
+      },
+      clearShadow: () => queue({op: "clearShapeShadow", section, shape: item.id}),
+      get rotation() { return syncedRotations.get(item.id) ?? item.rotation; },
+      setRotation: degrees => rotate("setShapeRotation", item.id, degrees),
+      rotateBy: degrees => rotate("rotateShapeBy", item.id, degrees),
+      getSize: () => call({op: "getShapeSize", section, shape: item.id}),
       setSize(size) {
         const keys = size && Object.keys(size);
-        if (!keys || keys.length !== 1 || !["width", "height"].includes(keys[0]) ||
-            !Number.isFinite(size[keys[0]]) || size[keys[0]] < 1 || size[keys[0]] > 100000)
-          throw new RangeError("Specify one picture dimension between 1 and 100000 DIP.");
+        if (!keys?.length || keys.some(k => !["width", "height"].includes(k) || !Number.isFinite(size[k]) || size[k] < 1 || size[k] > 100000))
+          throw new RangeError("Specify dimensions between 1 and 100000 DIP.");
         queue({op: "shapeSize", section, shape: item.id, ...size});
       },
+      setPosition(position) {
+        const keys = position && Object.keys(position);
+        if (!keys?.length || keys.some(k => !["x", "y"].includes(k) || !Number.isFinite(position[k])))
+          throw new TypeError("Specify a finite x or y coordinate.");
+        queue({op: "shapePosition", section, shape: item.id, ...position});
+      },
       setText: text => setText(item.id, text),
-      setOutline({color, width}) {
-        if (color === undefined && width === undefined)
-          throw new TypeError("Specify an outline color or width.");
-        if (color !== undefined && (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)))
+      getFill: () => call({op: "getShapeFill", section, shape: item.id}),
+      getOutline: () => call({op: "getShapeOutline", section, shape: item.id}),
+      setOutline({color, width, dash}) {
+        if (dash !== undefined && !["solid", "dash", "dot"].includes(dash))
+          throw new TypeError("Expected solid, dash or dot.");
+        if (color === undefined && width === undefined && dash === undefined)
+          throw new TypeError("Specify an outline color, width or dash style.");
+        if (color !== undefined && color !== null && (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)))
           throw new TypeError("Specify an outline color as #RRGGBB.");
         if (width !== undefined && (!Number.isFinite(width) || width < 0.1 || width > 512))
           throw new RangeError("Specify an outline width from 0.1 to 512 DIP.");
-        queue({op: "shapeOutline", section, shape: item.id, color, width});
+        queue({op: "shapeOutline", section, shape: item.id, color, width, dash});
       },
       setFill(fill) {
         if (typeof fill === "string") {
           queue({op: "shapeFill", section, shape: item.id, color: fill});
+          return;
+        }
+        if (fill && typeof fill === "object" && "alpha" in fill) {
+          if (!Number.isFinite(fill.alpha) || fill.alpha < 0 || fill.alpha > 1)
+            throw new RangeError("Fill alpha must be between zero and one.");
+          if (Object.keys(fill).length === 1) {
+            queue({op: "shapeFill", section, shape: item.id, alpha: fill.alpha});
+            return;
+          }
+        }
+        if (fill && typeof fill === "object" && "color" in fill) {
+          if ("bands" in fill || "gradient" in fill) throw new TypeError("Supply a single fill type.");
+          queue({op: "shapeFill", section, shape: item.id, color: fill.color, alpha: fill.alpha});
           return;
         }
         if (!fill || typeof fill !== "object" || ("gradient" in fill) === ("bands" in fill))
@@ -1096,7 +1761,7 @@
             !Number.isInteger(angle) || angle < 0 || angle >= 360 ||
             [...colors].some(color => typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color)))
           throw new TypeError("Use 2 to 16 #RRGGBB colors and an integer angle from 0 to 359.");
-        queue({op: "shapeFill", section, shape: item.id, [smooth ? "gradient" : "bands"]: [...colors], angle});
+        queue({op: "shapeFill", section, shape: item.id, [smooth ? "gradient" : "bands"]: [...colors], angle, alpha: fill.alpha});
       },
       moveBy({x, y}) {
         if (!Number.isSafeInteger(x) || !Number.isSafeInteger(y))
@@ -1105,36 +1770,68 @@
       },
       alignToSlide: axes => queue({op: "shapeAlign", section, shape: item.id, axes: {...axes}}),
     });
+    function addShape(preset, text, bounds) {
+      if (typeof text !== "string" || !validSlideBounds(bounds))
+        throw new TypeError("Specify text and slide bounds in DIP.");
+      const id = nextTextBoxHandle--;
+      queue({op: "addSlideTextBox", section, shape: id, text, bounds: {...bounds}, preset});
+      return shape({id, name: preset || "Text Box", type: preset ? "shape" : "textBox", geometry: preset || "rect",
+        text, bounds: {...bounds}, parentGroupId: null, rotation: 0, isTitle: false, isSmartArt: false,
+        canFill: true, canSetOutline: true, canSetZOrder: true, canAlign: true, canMove: true, canResize: true,
+        canRotate: true, canFormatText: true, canSetText: true, canSetShadow: true, canAdjustCalloutTail: false});
+    }
     return Object.freeze({
       get number() { return slideOrder.indexOf(section) + 1; },
       get name() { return entry.name; },
       get hidden() { return entry.hidden; },
+      insertAfter: (options = {}) => addPresentationSlide(options, section),
       moveTo: position => tabEdit("move", entry, true, position),
       setHidden: hidden => tabEdit("hidden", entry, true, hidden),
       rename: name => tabEdit("rename", entry, true, name),
+      getSize: () => ({width: metadata.slideWidth, height: metadata.slideHeight}),
+      alignShapes(ids, {horizontal, vertical}) {
+        queue({op: "alignShapes", section, ids: [...ids], horizontal, vertical});
+      },
+      distributeShapes(ids, {axis}) {
+        queue({op: "distributeShapes", section, ids: [...ids], axis});
+      },
       getShapes: () => call({op: "shapes", section}).map(shape),
-      getCharts: () => call({op: "slideCharts", section}).map(item => Object.freeze({...item,
-        readData: () => call({op: "slideChartData", section, shape: item.id}),
-        setValues(points) {
-          if (!Array.isArray(points) || !points.length || points.length > 65536 ||
-              points.some(p => !p || !Number.isSafeInteger(p.seriesIndex) || !Number.isSafeInteger(p.pointIndex) ||
-                  p.seriesIndex < 0 || p.pointIndex < 0 || !Number.isFinite(p.value)))
-            throw new TypeError("Specify existing series and point indices with finite numeric values.");
-          queue({op: "slideChartValues", section, shape: item.id, points: points.map(({seriesIndex, pointIndex, value}) =>
-              ({seriesIndex, pointIndex, value}))});
-        },
-      })),
+      addTextBox: ({text, bounds}) => addShape("", text, bounds),
+      addShape(type, bounds) {
+        if (!["rect", "roundRect", "ellipse"].includes(type)) throw new TypeError("Choose rect, roundRect or ellipse.");
+        return addShape(type, "", bounds);
+      },
+      getCharts: () => call({op: "slideCharts", section}).map(chart),
+      addChart({type, title = "", categories, series, bounds}) {
+        if (!["columnClustered", "pie"].includes(type) || typeof title !== "string") throw new TypeError("Expected a column or pie chart.");
+        const data = chartSeriesData({categories, series});
+        if (type === "pie" && data.series.length !== 1) throw new TypeError("A pie chart accepts one series.");
+        if (!data.categories.length || !data.series.length || data.series.some(s => s.values.length !== data.categories.length))
+          throw new TypeError("Supply one value per category in every series.");
+        const placement = bounds === undefined ? {x: metadata.slideWidth * .1, y: metadata.slideHeight * .1,
+          width: metadata.slideWidth * .8, height: metadata.slideHeight * .8} : bounds;
+        if (!validSlideBounds(placement)) throw new RangeError("Invalid chart bounds in DIP.");
+        const id = nextChartHandle--;
+        queue({op: "addSlideChart", section, shape: id, type, title, ...data, bounds: {...placement}});
+        return chart({id, title, name: title || "Chart", canFormat: true, canSetTitle: !!title, canSetCategoryIcons: type === "pie", canSetTitleAlignment: !!title});
+      },
       getSpeakerNotes: () => call({op: "speakerNotes", section}),
+      setSpeakerNotes(text) {
+        if (typeof text !== "string") throw new TypeError("Expected speaker notes text.");
+        queue({op: "setSpeakerNotes", section, text: text.replace(/\r\n?/g, "\n")});
+      },
       getTitleShape() {
         const item = call({op: "titleShape", section});
         return item === null ? null : shape(item);
       },
+      getMentionedObject: () => mentionedObjects()[0] ?? null,
+      getMentionedObjects: mentionedObjects,
       getSelectedShape() {
         const item = call({op: "selectedShape", section});
         return item === null ? null : shape(item);
       },
       getTextShapes: () => call({op: "slideShapes", section}).map(id => Object.freeze({
-        id,
+        id, findText: text => findShapeText(id, text),
         get text() { return call({op: "slideText", section, shape: id}); },
         setText: text => setText(id, text),
         replaceAll: (needle, replacement, options) => replace({section, shape: id}, needle, replacement, options),
@@ -1142,9 +1839,28 @@
       replaceAll: (needle, replacement, options) => replace({section}, needle, replacement, options),
     });
   }
+  function addPresentationSlide({name = ""} = {}, after = undefined) {
+    if (typeof name !== "string") throw new TypeError("Expected a slide name.");
+    const entry = {index: nextSlideIndex++, name, hidden: false};
+    function insertionIndex() {
+      if (after === undefined) return slideOrder.length;
+      const index = slideOrder.indexOf(insertedAfter.get(after) ?? after);
+      if (index < 0) throw new RangeError("Unknown insertion anchor.");
+      return index + 1;
+    }
+    queue({op: "addPresentationSlide", section: entry.index, name, after,
+      get destination() { return after === undefined ? undefined : insertionIndex(); }}, () => {
+      metadata.slides.push(entry);
+      slideOrder.splice(insertionIndex(), 0, entry.index);
+      if (after !== undefined) insertedAfter.set(after, entry.index);
+    });
+    return slide(entry);
+  }
   /** @type {SlidePresentation} */
   const presentation = Object.freeze({
     commands, sync,
+    getIconSources: () => call({op: "chartIconSources"}),
+    addSlide: (options = {}) => addPresentationSlide(options),
     getSlides: () => tabs(metadata.slides, slideOrder).map(slide),
     getSelectedSlide: () => slide(metadata.slides[metadata.section]),
   });
@@ -1164,8 +1880,36 @@
   });
   return async function invoke(script) {
     const report = ({text}) => { call({op: "report", text}); };
-    await script(Object.freeze(metadata.format === "xlsx" ? {excel: entry, commands, report} :
-        metadata.format === "pptx" ? {slides: entry, commands, report} : {word: entry, commands, report}));
+    const readReference = options => call({op: "readReference", options});
+    const reference = metadata.reference && Object.freeze({
+      info: metadata.reference,
+      getTable(name) {
+        if (metadata.reference.format !== "xlsx" || typeof name !== "string" || !name)
+          throw new TypeError("Specify a formal table in the referenced workbook.");
+        const handle = Object.freeze({name});
+        tableSources.set(handle, {project(names) {
+          if (!names.length || names.length > 1024) throw new RangeError("Select up to 1024 reference columns.");
+          const limit = Math.floor(1024 / names.length);
+          return cursor => readReference({action: "readTable", table: name, columns: names, limit, cursor});
+        }});
+        return handle;
+      },
+      read: (options = {}) => readReference(options),
+      getOutline: (options = {}) => readReference({...options, action: "getOutline"}),
+      findText: (text, options = {}) => readReference({...options, text, action: "findText"}),
+      getCharts: (options = {}) => readReference({...options, action: "getCharts"}),
+      readSection: options => readReference({...options, action: "readSection"}),
+      getTables: (options = {}) => readReference({...options, action: "getTables"}),
+      readTableMatrix: options => readReference({...options, action: "readTableMatrix"}),
+      readChart: options => readReference({...options, action: "readChart"}),
+      readRange: options => readReference({...options, action: "readRange"}),
+      readTable: options => readReference({...options, action: "readTable"}),
+      queryRows: options => readReference({...options, action: "queryRows"}),
+      crossTab: options => readReference({...options, action: "crossTab"}).matrix,
+      groupBy: options => readReference({...options, action: "groupBy"}),
+    });
+    await script(Object.freeze(metadata.format === "xlsx" ? {excel: entry, commands, report, reference} :
+        metadata.format === "pptx" ? {slides: entry, commands, report, reference} : {word: entry, commands, report, reference}));
     if (!completed || active || pending.length) throw new Error("Await the run callback before returning.");
   };
 })

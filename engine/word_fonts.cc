@@ -198,6 +198,46 @@ std::shared_ptr<WordFonts> WordFonts::Read(ooxml::Package& package, const std::s
   return parts.empty() && fonts->substitutes.empty() ? nullptr : fonts;
 }
 
+void WordFonts::ReadDrawingSubstitutes(const ooxml::Package& package) {
+  using namespace ooxml;
+  std::map<std::string, FontProfile> requested;
+  auto visit = [&](auto&& self, const Node& node) -> void {
+    if (node.Is(A, "buFont") || node.Is(A, "latin") || node.Is(A, "ea") || node.Is(A, "cs")) {
+      auto family = base::ToLowerASCII(node.Attr("typeface"));
+      if (family.empty() || family.starts_with('+') || (requested.size() >= 1024 && !requested.contains(family))) return;
+      const auto pitch = node.Attr("pitchFamily"), panose = node.Attr("panose");
+      if (pitch.empty() && panose.empty()) return;
+      auto& profile = requested[family];
+      int bits;
+      if (base::StringToInt(pitch, &bits) && bits >= 0 && bits <= 255) {
+        if ((bits & 3) == 1 || (bits & 3) == 2) profile.fixed = (bits & 3) == 1;
+        if (!profile.panose[0] && ((bits >> 4) == 1 || (bits >> 4) == 2)) {
+          profile.panose[0] = 2;
+          profile.panose[1] = (bits >> 4) == 1 ? 2 : 11;
+        }
+      }
+      std::array<uint8_t, 10> decoded;
+      if (base::HexStringToSpan(panose, decoded) && decoded.front() >= 2) profile.panose = decoded;
+      // OS/2 Unicode range bits for kana, hangul, and CJK ideographs.
+      if (node.Is(A, "ea")) profile.coverage[1] |= 1u << (59 - 32);
+      const auto charset = node.Attr("charset");
+      if (charset == "2") profile.coverage[4] |= 1u << 31;
+      if (charset == "128") profile.coverage[1] |= 3u << (49 - 32);
+      if (charset == "129") profile.coverage[1] |= 1u << (56 - 32);
+      return;
+    }
+    for (const auto& child : node.children) self(self, *child);
+  };
+  for (const auto& [path, part] : package.xml) if (part && part->root) visit(visit, *part->root);
+  std::optional<std::vector<std::pair<std::string, FontProfile>>> installed;
+  for (const auto& [family, profile] : requested) {
+    if ((!profile.fixed && !profile.panose[0] && !profile.coverage[1] && !profile.coverage[4]) || HasFamily(this, family)) continue;
+    if (!installed) installed = InstalledProfiles();
+    auto best = std::ranges::min_element(*installed, {}, [&](const auto& item) { return FontDistance(profile, item.second); });
+    if (best != installed->end()) substitutes.emplace(family, best->first);
+  }
+}
+
 const std::string& WordFonts::ResolveFamily(const std::string& family) const {
   auto it = substitutes.find(base::ToLowerASCII(family));
   return it == substitutes.end() ? family : it->second;

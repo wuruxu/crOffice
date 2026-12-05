@@ -15,6 +15,8 @@ namespace croffice::ooxml {
 
 enum class Ns { kOther, kWord, kSheet, kSheetAc, kSheet2010, kExcel2006, kPresentation, kDrawing, kChart, kChart2010, kChart2012, kChartEx, kMath, kOfficeRel, kPackageRel, kTypes };
 Ns Namespace(std::string_view uri);
+struct Node;
+std::string_view NamespaceForPrefix(const Node& scope, std::string_view prefix);
 
 struct Attribute {
   std::string name;
@@ -29,6 +31,7 @@ struct Node {
   std::vector<Attribute> attrs;
   std::vector<std::unique_ptr<Node>> children;
   raw_ptr<Node> parent = nullptr;
+  bool process_content = false;  // Expose the children while preserving the original XML envelope.
 
   std::string_view Local() const;
   bool Is(Ns ns, std::string_view local) const;
@@ -67,6 +70,7 @@ struct XmlPart {
   raw_ptr<Node> root = nullptr;
   size_t nodes = 0;
   bool streamed_rows = false;
+  bool has_must_understand = false;
   std::unique_ptr<BufferedWorksheetRows> opening_rows;
   std::unique_ptr<WorksheetIndex> row_index;
   bool ReadRows(const std::string& input, Node& data, bool retain,

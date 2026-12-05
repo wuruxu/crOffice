@@ -4,13 +4,24 @@
 #include "base/functional/callback.h"
 #include "crOffice/ai_command_timing.h"
 #include "crOffice/office_document.h"
+#include "crOffice/document_object_mention.h"
 
 namespace croffice {
+
+class DocumentReference;
+struct DocumentScriptResult;
+struct ChartIconChoice {
+  size_t matched = 0;
+  std::vector<std::u16string> missing;
+  // Empty slots leave those categories untouched. Images have already been decoded by the file picker.
+  base::OnceCallback<void(std::vector<std::string>, base::OnceCallback<void(DocumentScriptResult)>)> resume;
+};
 
 struct DocumentScriptResult {
   DocumentScriptResult();
   ~DocumentScriptResult();
   DocumentScriptResult(DocumentScriptResult&&);
+  std::unique_ptr<ChartIconChoice> icon_choice;
   std::string error;
   base::TimeTicks js_finished;
   int error_message = 0;
@@ -21,6 +32,8 @@ struct DocumentScriptResult {
   std::map<size_t, std::vector<gfx::Range>> word_feedback_ranges;
   std::map<size_t, Block> paragraphs;
   ScriptWordEdits word_edits;
+  std::map<std::string, WordBookmarkEdit> added_bookmarks;
+  std::vector<WordBodyEdit> word_body_edits;
   std::vector<WordRevisionDecision> revision_decisions;
   std::vector<WordTableResize> word_table_resizes;
   std::map<size_t, std::string> paragraph_styles;
@@ -28,11 +41,15 @@ struct DocumentScriptResult {
   std::optional<bool> refresh_toc;
   std::map<std::string, bool> comment_resolutions;
   std::map<size_t, WordCheckboxValue> form_values;
+  SlideObjectEdits slide_objects;
   std::map<int, SlideFillEdit> shape_fills;
   std::map<int, SlideOutlineEdit> shape_outlines;
+  std::map<size_t, std::u16string> speaker_note_edits;
   bool submitted_edits = false;
+  bool refresh_character_styles = false;
   std::map<int, gfx::Vector2d> shape_offsets;
   std::map<int, gfx::Size> picture_sizes;
+  std::map<int, SlideTransformEdit> shape_transforms;  // Final local size and angle per object.
   std::vector<WordChapterCut> chapter_moves;
   ScriptCells cells;
   std::map<SheetTrack, double> track_sizes;
@@ -63,26 +80,46 @@ struct WordScriptPage {
   std::string selected_chart_id;
   std::optional<CellAddress> sheet_view_origin;
   std::optional<int> selected_shape;
+  std::vector<DocumentObjectMention> mentioned_objects;
   bool shape_fillable = false;
   bool shape_alignable = false;
   bool shape_resizable = false;
+  bool shape_rotatable = false;
   std::optional<size_t> title;
   gfx::Range line = gfx::Range::InvalidRange();
   std::vector<CellRange> sheet_selection_areas;
   std::optional<size_t> table_anchor;
   std::optional<DocumentEdits::WorkbookTabs> workbook_tabs;
   bool form_fields_only = false;
+  struct ShapePaint {
+    std::optional<uint32_t> fill, stroke;  // Resolved ARGB colors.
+    bool picture = false, pattern = false;
+    SlideGradient gradient, stroke_gradient;
+    double width = 0;
+    std::string dash;
+  };
+  std::map<std::string, std::string> picture_icon_names;
+  std::map<int, ShapePaint> paints;
   std::map<int, std::shared_ptr<const OfficeChart>> charts;
+  struct BodyChart {
+    std::string id, type;
+    size_t block;
+    std::shared_ptr<const OfficeChart> chart;
+    std::optional<size_t> latest_data;
+    std::u16string title;
+    int first_slice_angle = 0;
+  };
+  std::vector<BodyChart> body_charts;
+  std::shared_ptr<const DocumentReference> reference;
 };
 
 std::u16string SheetDisplayText(const OfficeDocument& document, const Block& cell, const Calculation& calculated,
                                 std::optional<uint32_t>* color = nullptr, const DifferentialStyle* format = nullptr);
 
 // The worker owns the snapshot. Only the caller may commit the result.
-using DocumentScriptSource = std::variant<base::FilePath, std::string>;
-void RunDocumentScript(DocumentScriptSource source, const OfficeDocument& document, WordScriptPage page, Cursor cursor,
+void RunDocumentScript(std::string script, const OfficeDocument& document, WordScriptPage page, Cursor cursor,
                    std::optional<CharacterFormat> typing,
-                   base::OnceCallback<void(DocumentScriptResult)> reply, AiCommandTiming timing = {});
+                   base::OnceCallback<void(DocumentScriptResult)> reply, AiCommandTiming timing);
 
 }  // namespace croffice
 #endif

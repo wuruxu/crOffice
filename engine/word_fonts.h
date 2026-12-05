@@ -16,6 +16,7 @@ namespace ooxml { class Package; }
 struct WordFonts {
   struct Face { base::FilePath file; sk_sp<SkTypeface> typeface; };
   static std::shared_ptr<WordFonts> Read(ooxml::Package& package, const std::string& table);
+  void ReadDrawingSubstitutes(const ooxml::Package& package);
   static std::string MathFamily(const WordFonts* fonts, const std::string& requested);
   sk_sp<SkTypeface> Match(const std::string& family, bool bold, bool italic) const;
   const std::string& ResolveFamily(const std::string& family) const;

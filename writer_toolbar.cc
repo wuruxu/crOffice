@@ -323,7 +323,7 @@ class Toolbar : public WriterToolbar {
       } while (pos < static_cast<int32_t>(end));
     };
     if (block && selection.is_empty()) {
-      const auto& run = block->TypingAt(selection.start());
+      const auto& run = block->CaretStyleAt(selection.start());
       size_t offset = selection.start();
       for (const auto& item : block->runs) {
         if (&item == &run) break;

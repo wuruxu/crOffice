@@ -8,12 +8,38 @@
 
 #include "base/memory/raw_ref.h"
 #include "base/pickle.h"
+#include "base/strings/string_split.h"
 #include "crOffice/engine/xml_tokens.rs.h"
 
 namespace croffice::ooxml {
 namespace {
 std::string_view LocalName(std::string_view name) {
   return name.substr(name.find(':') + 1);
+}
+
+constexpr std::string_view kMc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+bool ShouldProcessContent(const Node& node) {
+  if (node.uri.empty() || node.uri == kMc || Namespace(node.uri) != Ns::kOther) return false;
+  bool ignore = false, process = false;
+  for (const Node* scope = &node; scope; scope = scope->parent) {
+    for (const auto& attr : scope->attrs) {
+      if (attr.uri != kMc) continue;
+      const auto local = std::string_view(attr.name).substr(attr.name.find(':') + 1);
+      if (local != "Ignorable" && local != "ProcessContent") continue;
+      for (auto token : base::SplitStringPiece(attr.value, base::kWhitespaceASCII,
+               base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+        if (local == "Ignorable") ignore |= NamespaceForPrefix(*scope, token) == node.uri;
+        else {
+          const auto colon = token.find(':');
+          const auto name = token.substr(colon == token.npos ? 0 : colon + 1);
+          if (name == node.Local() || name == "*")
+            process |= NamespaceForPrefix(*scope, colon == token.npos ? std::string_view() : token.substr(0, colon)) == node.uri;
+        }
+      }
+    }
+    if (ignore && process) return true;
+  }
+  return false;
 }
 
 void Escape(std::string_view value, bool attribute, std::string& output) {
@@ -65,6 +91,14 @@ void Emit(const Node& node, std::string& out) {
 }
 }  // namespace
 
+std::string_view NamespaceForPrefix(const Node& scope, std::string_view prefix) {
+  if (prefix == "xml") return "http://www.w3.org/XML/1998/namespace";
+  const std::string declaration = prefix.empty() ? "xmlns" : "xmlns:" + std::string(prefix);
+  for (const Node* n = &scope; n; n = n->parent)
+    for (const auto& attr : n->attrs) if (attr.name == declaration) return attr.value;
+  return {};
+}
+
 Ns Namespace(std::string_view uri) {
   if (uri == "http://schemas.microsoft.com/office/spreadsheetml/2009/9/main") return Ns::kSheet2010;
   if (uri == "http://schemas.microsoft.com/office/excel/2006/main") return Ns::kExcel2006;
@@ -103,14 +137,22 @@ bool Node::Is(Ns ns, std::string_view local) const {
   return Namespace(uri) == ns && Local() == local;
 }
 Node* Node::First(Ns ns, std::string_view local) const {
-  for (auto& child : children)
-    if (child->Is(ns, local)) return child.get();
+  for (const auto& child : children) {
+    if (child->process_content) {
+      if (auto* nested = child->First(ns, local)) return nested;
+    } else if (child->Is(ns, local)) return child.get();
+  }
   return nullptr;
 }
 std::vector<Node*> Node::All(Ns ns, std::string_view local) const {
   std::vector<Node*> result;
-  for (auto& child : children)
-    if (child->Is(ns, local)) result.push_back(child.get());
+  auto collect = [&](auto&& self, const Node& parent_node) -> void {
+    for (const auto& child : parent_node.children) {
+      if (child->process_content) self(self, *child);
+      else if (child->Is(ns, local)) result.push_back(child.get());
+    }
+  };
+  collect(collect, *this);
   return result;
 }
 std::string Node::Attr(std::string_view local, Ns ns) const {
@@ -148,12 +190,18 @@ std::unique_ptr<Node> Node::Clone(bool deep) const {
   copy->name = name;
   copy->uri = uri;
   copy->attrs = attrs;
+  copy->process_content = process_content;
   copy->text = text;
   if (deep)
     for (const auto& child : children) copy->Insert(child->Clone());
   return copy;
 }
 Node* Node::Insert(std::unique_ptr<Node> child, Node* before) {
+  if (before && before->parent != this) {
+    Node* owner = before->parent;
+    while (owner && owner != this && owner->process_content) owner = owner->parent;
+    if (owner == this && before->parent) return before->parent->Insert(std::move(child), before);
+  }
   child->parent = this;
   Node* result = child.get();
   auto pos = before ? std::ranges::find(children, before, &std::unique_ptr<Node>::get) : children.end();
@@ -168,7 +216,11 @@ Node* Node::Add(std::string_view local, Node* before) {
 }
 std::unique_ptr<Node> Node::Take(Node* child) {
   auto it = std::ranges::find(children, child, &std::unique_ptr<Node>::get);
-  if (it == children.end()) return nullptr;
+  if (it == children.end()) {
+    auto* owner = child ? child->parent.get() : nullptr;
+    while (owner && owner != this && owner->process_content) owner = owner->parent;
+    return owner == this && child->parent != this ? child->parent->Take(child) : nullptr;
+  }
   auto removed = std::move(*it);
   children.erase(it);
   removed->parent = nullptr;
@@ -389,6 +441,21 @@ std::unique_ptr<XmlPart> XmlPart::Parse(const std::string& input, size_t budget,
   const rust::Slice<const uint8_t> bytes(reinterpret_cast<const uint8_t*>(input.data()), input.size());
   auto part = std::make_unique<XmlPart>();
   rust::Vec<xml::Token> tokens;
+  // UTF-16 parts carry the same attributes, but their names are not ASCII byte strings.
+  const bool wide = input.size() >= 2 && (!input[0] || !input[1] || input.starts_with("\xff\xfe") ||
+                                           input.starts_with("\xfe\xff"));
+  auto has_attribute_name = [&](std::string_view name) {
+    if (!wide) return input.contains(name);
+    const bool little_endian = !input[1] || input.starts_with("\xff\xfe");
+    std::string encoded(name.size() * 2, '\0');
+    for (size_t i = 0; i < name.size(); ++i) encoded[2 * i + !little_endian] = name[i];
+    return input.contains(encoded);
+  };
+  const bool compatibility = has_attribute_name(":ProcessContent");
+  const bool check_required = has_attribute_name(":MustUnderstand");
+  // Row streaming indexes physical worksheet children. A compatibility wrapper
+  // can introduce logical rows/cells with namespace declarations from an ancestor.
+  if (compatibility || check_required) stream_rows = false;
   if (stream_rows && opening_sheet) {
     auto index = std::make_unique<WorksheetIndex>();
     tokens = xml::worksheet_index(bytes, budget, part->nodes, index->bodies);
@@ -408,6 +475,12 @@ std::unique_ptr<XmlPart> XmlPart::Parse(const std::string& input, size_t budget,
   if (!stream_rows) part->nodes = tokens.size();
   std::vector<Node*> nodes{&part->tree};
   AppendTokens({tokens.data(), tokens.size()}, 1, nodes);
+  if (compatibility) for (auto* node : nodes) node->process_content = ShouldProcessContent(*node);
+  if (check_required) part->has_must_understand = std::ranges::any_of(nodes, [](const Node* node) {
+    return std::ranges::any_of(node->attrs, [](const Attribute& attr) {
+      return attr.uri == kMc && LocalName(attr.name) == "MustUnderstand";
+    });
+  });
   for (const auto& child : part->tree.children)
     if (!child->name.empty() && child->name.front() != '?' && child->name.front() != '#') part->root = child.get();
   return part;

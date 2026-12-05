@@ -1,4 +1,4 @@
-#include "crOffice/engine/model.h"
+#include "crOffice/engine/chart_xml.h"
 
 #include <algorithm>
 #include <cmath>
@@ -8,7 +8,7 @@
 #include "base/strings/stringprintf.h"
 
 namespace croffice::ooxml {
-namespace {
+namespace chart_xml {
 constexpr Ns C = Ns::kChart;
 constexpr char kXmlns[] = "http://www.w3.org/2000/xmlns/";
 constexpr char kRels[] = "http://schemas.openxmlformats.org/package/2006/relationships";
@@ -26,13 +26,13 @@ Node* Before(Node* parent, std::string_view tags) {
   return nullptr;
 }
 
-Node* Element(Node* parent, std::string_view tag, std::string_view following = {}) {
+Node* Element(Node* parent, std::string_view tag, std::string_view following) {
   if (auto* child = Child(parent, tag)) return child;
   return parent->Add(tag, Before(parent, following));
 }
 
 // Declare the prefix locally: imported files can bind a, c or r differently.
-Node* Foreign(Node* parent, std::string tag, const std::string& uri, Node* before = nullptr) {
+Node* Foreign(Node* parent, std::string tag, const std::string& uri, Node* before) {
   auto child = std::make_unique<Node>();
   child->name = tag;
   child->uri = uri;
@@ -49,7 +49,7 @@ std::string NewPart(Package& pkg, const std::string& directory_of, std::string_v
 }
 
 bool LinkPart(Model& model, const std::string& owner, Node* reference, const std::string& rel_ns,
-              const std::string& role, const std::string& target) {
+              const std::string& role, const std::string& target, std::string_view attribute) {
   auto& pkg = *model.package;
   Relationships links;
   if (!pkg.ReadLinks(owner, links)) return false;
@@ -69,9 +69,11 @@ bool LinkPart(Model& model, const std::string& owner, Node* reference, const std
   rel->SetAttr("Id", id);
   rel->SetAttr("Type", rel_ns + "/" + role);
   rel->SetAttr("Target", "/" + target);
-  const std::string prefix = reference->name.starts_with("r:") ? "officeRel" : "r";
-  reference->SetAttr("xmlns:" + prefix, rel_ns, kXmlns);
-  reference->SetAttr(prefix + ":id", id, rel_ns);
+  if (reference) {
+    const std::string prefix = reference->name.starts_with("r:") ? "officeRel" : "r";
+    reference->SetAttr("xmlns:" + prefix, rel_ns, kXmlns);
+    reference->SetAttr(prefix + ":" + std::string(attribute), id, rel_ns);
+  }
   model.modified.insert(path);
   return true;
 }
@@ -215,7 +217,7 @@ void BindSeries(Model& model, Node* bars, const std::string& path, const SheetCo
     if (i < series.size()) {
       ser = series[i];
     } else {
-      ser = bars->Add("ser", Before(bars, " dLbls gapWidth overlap serLines axId extLst "));
+      ser = bars->Add("ser", Before(bars, " dLbls gapWidth overlap serLines axId firstSliceAng extLst "));
       while (used.contains(base::NumberToString(next))) ++next;
       ser->Add("idx")->SetAttr("val", base::NumberToString(next++));
       ser->Add("order")->SetAttr("val", base::NumberToString(i));
@@ -292,32 +294,110 @@ bool SetColumnAxes(Node* bars, const DocumentEdits::SheetChartEdit& edit, const 
   return !low || !high || (*low < *high && std::isfinite(*high - *low));
 }
 
-bool SetSeriesFill(Node* bars, const DocumentEdits::SheetChartEdit::SeriesFill& fill, const std::string& drawing_ns) {
+bool SetLegendText(Node* chart, const ChartLegendText& edit, const std::string& drawing_ns) {
+  auto* legend = Child(chart, "legend");
+  if (!legend) return false;
+  Node* entry = nullptr;
+  for (auto* item : legend->All(C, "legendEntry")) {
+    size_t index;
+    if (!base::StringToSizeT(Attr(Child(item, "idx"), "val"), &index)) return false;
+    if (index != edit.index) continue;
+    if (entry) return false;
+    entry = item;
+  }
+  if (!entry) {
+    entry = legend->Add("legendEntry", Before(legend, " layout overlay spPr txPr extLst "));
+    entry->Add("idx")->SetAttr("val", base::NumberToString(edit.index));
+  }
+  if (auto* deleted = Child(entry, "delete")) {
+    if (deleted->Attr("val") != "0" && deleted->Attr("val") != "false") return false;
+    entry->Take(deleted);
+  }
+  auto* text = Element(entry, "txPr", " extLst ");
+  if (!First(text, A, "bodyPr")) Foreign(text, "a:bodyPr", drawing_ns, text->children.empty() ? nullptr : text->children.front().get());
+  auto paragraphs = text->All(A, "p");
+  if (paragraphs.empty()) paragraphs.push_back(Foreign(text, "a:p", drawing_ns));
+  for (auto* paragraph : paragraphs) {
+    auto* props = Element(paragraph, "pPr", " r br fld endParaRPr ");
+    auto* font = Element(props, "defRPr", " extLst ");
+    if (edit.bold) font->SetAttr("b", *edit.bold ? "1" : "0");
+    if (edit.color) {
+      std::erase_if(font->children, [](const auto& node) {
+        return node->Is(A, "noFill") || node->Is(A, "solidFill") || node->Is(A, "gradFill") ||
+               node->Is(A, "blipFill") || node->Is(A, "pattFill") || node->Is(A, "grpFill");
+      });
+      auto* solid = Element(font, "solidFill", " effectLst effectDag highlight uLnTx uLn uFillTx uFill latin ea cs sym hlinkClick hlinkMouseOver rtl extLst ");
+      solid->Add("srgbClr")->SetAttr("val", base::StringPrintf("%06X", *edit.color));
+    }
+  }
+  return true;
+}
+
+bool SetPaintAlpha(Node* paint, int alpha) {
+  auto apply = [alpha](Node* parent) {
+    for (auto& node : parent->children) {
+      if (!node->Is(A, "srgbClr") && !node->Is(A, "schemeClr") && !node->Is(A, "scrgbClr") &&
+          !node->Is(A, "hslClr") && !node->Is(A, "sysClr") && !node->Is(A, "prstClr")) continue;
+      std::erase_if(node->children, [](const auto& item) {
+        return item->Is(A, "alpha") || item->Is(A, "alphaMod") || item->Is(A, "alphaOff");
+      });
+      node->Add("alpha")->SetAttr("val", base::NumberToString(alpha));
+      return true;
+    }
+    return false;
+  };
+  if (paint->Is(A, "solidFill")) return apply(paint);
+  auto* list = First(paint, A, "gsLst");
+  if (!list) return false;
+  const auto stops = list->All(A, "gs");
+  return !stops.empty() && std::ranges::all_of(stops, apply);
+}
+
+Node* SeriesById(Node* group, uint32_t requested) {
   Node* series = nullptr;
-  for (auto* candidate : bars->All(C, "ser")) {
+  for (auto* candidate : group->All(C, "ser")) {
     uint32_t id;
-    if (!base::StringToUint(Attr(Child(candidate, "idx"), "val"), &id) || id != fill.id) continue;
-    if (series) return false;
+    if (!base::StringToUint(Attr(Child(candidate, "idx"), "val"), &id) || id != requested) continue;
+    if (series) return nullptr;
     series = candidate;
   }
-  if (!series) return false;
-  Node* owner = series;
-  if (fill.point) {
-    Node* point = nullptr;
-    for (auto* candidate : series->All(C, "dPt")) {
-      size_t id;
-      if (!base::StringToSizeT(Attr(Child(candidate, "idx"), "val"), &id) || id != *fill.point) continue;
-      if (point) return false;
-      point = candidate;
-    }
-    if (!point) {
-      point = series->Add("dPt", Before(series, " dLbls trendline errBars cat val shape extLst "));
-      point->Add("idx")->SetAttr("val", base::NumberToString(*fill.point));
-    }
-    owner = point;
+  return series;
+}
+
+Node* IndexedElement(Node* parent, const char* name, size_t index, std::string_view following) {
+  Node* match = nullptr;
+  for (auto* candidate : parent->All(C, name)) {
+    size_t id;
+    if (!base::StringToSizeT(Attr(Child(candidate, "idx"), "val"), &id) || id != index) continue;
+    if (match) return nullptr;
+    match = candidate;
   }
+  if (!match) {
+    match = parent->Add(name, Before(parent, following));
+    match->Add("idx")->SetAttr("val", base::NumberToString(index));
+  }
+  return match;
+}
+
+bool SetSeriesFill(Node* bars, const ChartSeriesFill& fill, const std::string& drawing_ns) {
+  auto* series = SeriesById(bars, fill.id);
+  if (!series) return false;
+  auto* owner = fill.point ? IndexedElement(series, "dPt", *fill.point, " dLbls trendline errBars cat val shape extLst ") : series;
+  if (!owner) return false;
   auto* props = Element(owner, "spPr", fill.point ? " pictureOptions extLst " :
-      " invertIfNegative pictureOptions dPt dLbls trendline errBars cat val shape extLst ");
+      " invertIfNegative pictureOptions explosion dPt dLbls trendline errBars cat val shape extLst ");
+  if (fill.preserve_color && fill.alpha) {
+    for (auto tag : {"solidFill", "gradFill"})
+      if (auto* paint = First(props, A, tag)) return SetPaintAlpha(paint, *fill.alpha);
+    if (auto* image = First(props, A, "blipFill")) {
+      auto* blip = First(image, A, "blip");
+      if (!blip) return false;
+      if (auto* old = First(blip, A, "alphaModFix")) blip->Take(old);
+      blip->Add("alphaModFix", First(blip, A, "extLst"))->SetAttr("amt", base::NumberToString(*fill.alpha));
+      return true;
+    }
+    if (First(props, A, "pattFill") || First(props, A, "grpFill") || First(props, A, "noFill")) return false;
+  }
   // Replace only the fill choice. Per-point overrides, the outline and other effects survive.
   std::erase_if(props->children, [](const auto& child) {
     return child->Is(A, "noFill") || child->Is(A, "solidFill") || child->Is(A, "gradFill") ||
@@ -332,8 +412,9 @@ bool SetSeriesFill(Node* bars, const DocumentEdits::SheetChartEdit::SeriesFill& 
     }
   }
   auto* solid = Foreign(props, "a:solidFill", drawing_ns, before);
-  solid->Add("srgbClr")->SetAttr("val", base::StringPrintf("%06X", fill.rgb));
-  return true;
+  auto* color = solid->Add("srgbClr");
+  color->SetAttr("val", base::StringPrintf("%06X", fill.rgb));
+  return !fill.alpha || SetPaintAlpha(solid, *fill.alpha);
 }
 
 void AddAxes(Node* plot, Node* bars) {
@@ -350,18 +431,205 @@ void AddAxes(Node* plot, Node* bars) {
   }
 }
 
-}  // namespace
+void SetPresentation(Node* chart, const ChartPresentation& edit, const std::string& drawing_ns) {
+  if (edit.title) SetTitle(chart, *edit.title, drawing_ns);
+  if (edit.legend_visible == false) {
+    if (auto* legend = Child(chart, "legend")) chart->Take(legend);
+  } else if (edit.legend_position || edit.legend_visible) {
+    auto* legend = Element(chart, "legend", " plotVisOnly dispBlanksAs showDLblsOverMax extLst ");
+    if (edit.legend_position) {
+      Element(legend, "legendPos", " legendEntry layout overlay spPr txPr extLst ")->SetAttr("val", *edit.legend_position);
+      if (auto* layout = Child(legend, "layout"))
+        if (auto* manual = Child(layout, "manualLayout")) layout->Take(manual);
+    }
+  }
+}
 
-Node* WorksheetColumnBars(Node* chart) {
+bool SetChartDetails(Node* group, const ChartPresentation& edit) {
+  const bool pie = group->Is(C, "pieChart");
+  if (edit.first_slice_angle) {
+    const int angle = *edit.first_slice_angle;
+    if (!pie || angle < 0 || angle >= 360) return false;
+    Element(group, "firstSliceAng", " extLst ")->SetAttr("val", base::NumberToString(angle));
+  }
+  constexpr std::string_view after_labels = " trendline errBars cat val shape gapWidth overlap serLines axId firstSliceAng extLst ";
+  constexpr std::string_view label_fields = " numFmt spPr txPr dLblPos showLegendKey showVal showCatName showSerName showPercent showBubbleSize separator showLeaderLines leaderLines extLst ";
+  for (const auto& change : edit.details) {
+    auto* series = change.series ? SeriesById(group, *change.series) : nullptr;
+    if (change.series && !series) return false;
+    if (change.explosion) {
+      if (!series || !pie || *change.explosion < 0 || *change.explosion > 400) return false;
+      auto* point = IndexedElement(series, "dPt", change.point, " dLbls cat val extLst ");
+      if (!point) return false;
+      Element(point, "explosion", " spPr pictureOptions extLst ")->SetAttr("val", base::NumberToString(*change.explosion));
+      continue;
+    }
+    const auto& patch = change.labels;
+    if (patch.percentage && !pie) return false;
+    const bool show = patch.value.value_or(false) || patch.category.value_or(false) || patch.percentage.value_or(false);
+    auto apply = [&](Node* labels) {
+      if (auto* deleted = Child(labels, "delete")) {
+        if (!show && deleted->Attr("val") != "0" && deleted->Attr("val") != "false") return;
+        labels->Take(deleted);
+      }
+      auto field = [&](const char* tag) {
+        const auto tail = label_fields.substr(label_fields.find(std::string(" ") + tag + " ") + std::string_view(tag).size() + 1);
+        return Element(labels, tag, tail);
+      };
+      if (patch.value) field("showVal")->SetAttr("val", *patch.value ? "1" : "0");
+      if (patch.category) field("showCatName")->SetAttr("val", *patch.category ? "1" : "0");
+      if (patch.percentage) field("showPercent")->SetAttr("val", *patch.percentage ? "1" : "0");
+      if (patch.position) {
+        if (auto* layout = Child(labels, "layout"))
+          if (auto* manual = Child(layout, "manualLayout")) layout->Take(manual);
+        field("dLblPos")->SetAttr("val", *patch.position);
+      }
+      if (patch.separator) field("separator")->SetText(*patch.separator, true);
+      if (patch.number_format) {
+        auto* fmt = field("numFmt");
+        fmt->SetAttr("formatCode", *patch.number_format);
+        fmt->SetAttr("sourceLinked", "0");
+      }
+    };
+    if (series) {
+      auto* labels = Element(series, "dLbls", after_labels);
+      auto* label = IndexedElement(labels, "dLbl", change.point, " delete numFmt spPr txPr dLblPos showLegendKey showVal showCatName showSerName showPercent showBubbleSize separator showLeaderLines leaderLines extLst ");
+      if (!label) return false;
+      apply(label);
+    } else {
+      for (auto* owner : group->All(C, "ser")) {
+        if (auto* labels = Child(owner, "dLbls")) {
+          apply(labels);
+          for (auto* label : labels->All(C, "dLbl")) apply(label);
+        }
+      }
+      auto* labels = Element(group, "dLbls", after_labels);
+      apply(labels);
+      for (auto* label : labels->All(C, "dLbl")) apply(label);
+    }
+  }
+  return true;
+}
+
+// A centered, picture-filled data label stays attached to its category when the chart is resized or recalculated.
+bool WritePieIcons(Model& model, const std::string& part, const std::map<size_t, std::string>& icons,
+                   const std::map<std::string, std::string>& pngs, std::map<std::string, std::string>& replacements) {
+  constexpr Ns chart_ns = Ns::kChart;
+  auto& pkg = *model.package;
+  auto* group = EditableChartGroup(First(pkg.Part(part), chart_ns, "chart"));
+  if (!group || !group->Is(chart_ns, "pieChart") || group->All(chart_ns, "ser").size() != 1) return false;
+  auto* series = group->First(chart_ns, "ser");
+  const std::string drawing = group->uri.starts_with("http://purl.") ? "http://purl.oclc.org/ooxml/drawingml/main" :
+      "http://schemas.openxmlformats.org/drawingml/2006/main";
+  const std::string rel_ns = group->uri.starts_with("http://purl.") ? "http://purl.oclc.org/ooxml/officeDocument/relationships" :
+      "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  Relationships links;
+  if (!pkg.ReadLinks(part, links)) return false;
+  std::map<std::string, std::string> image_ids;
+  for (const auto& [rid, link] : links)
+    if (!link.external && link.Is("image")) image_ids.emplace(link.target, rid);
+  auto* labels = chart_xml::Element(series, "dLbls", " cat val extLst ");
+  std::map<size_t, Node*> points;
+  for (auto* label : labels->All(chart_ns, "dLbl")) {
+    size_t idx;
+    if (!base::StringToSizeT(Attr(First(label, chart_ns, "idx"), "val"), &idx) ||
+        !points.emplace(idx, label).second) return false;
+  }
+  for (const auto& [idx, source] : icons) {
+    if (auto it = points.find(idx); it != points.end()) {
+      // Only replace labels created by this API.
+      bool managed = false;
+      if (auto* extensions = it->second->First(chart_ns, "extLst")) for (auto* ext : extensions->All(chart_ns, "ext"))
+        for (const auto& child : ext->children)
+          managed |= child->uri == "urn:croffice:chart:category-icon:1" && child->Local() == "icon";
+      if (!managed) return false;
+      labels->Take(it->second);
+    }
+    if (source.empty()) continue;
+    std::string media;
+    if (source.starts_with("image:")) {
+      media = pkg.FindPart(source.substr(6));
+      if (media.empty() || (pkg.Type(media) != "image/png" && pkg.Type(media) != "image/jpeg")) return false;
+    } else {
+      auto bytes = pngs.find(source);
+      const bool imported = source.starts_with("import:") && base::ContainsOnlyChars(source.substr(7), "0123456789");
+      if (bytes == pngs.end() || (!imported && (!source.starts_with("brand:") ||
+          !base::ContainsOnlyChars(source.substr(6), "abcdefghijklmnopqrstuvwxyz-")))) return false;
+      const auto stem = pkg.main.substr(0, pkg.main.rfind('/') + 1) + "media/crOffice-" +
+          (imported ? "picture" : source.substr(6));
+      const bool jpeg = imported && bytes->second.starts_with("\xff\xd8");
+      const std::string mime = jpeg ? "image/jpeg" : "image/png";
+      for (size_t suffix = 0;; ++suffix) {
+        media = stem + (suffix ? "-" + base::NumberToString(suffix) : "") + (jpeg ? ".jpg" : ".png");
+        if (pkg.FindPart(media).empty()) {
+          if (!pkg.RegisterBinaryPart(media, mime)) return false;
+          replacements[media] = bytes->second;
+          model.modified.insert("[Content_Types].xml");
+          break;
+        }
+        if (pkg.Type(media) != mime) continue;
+        auto staged = replacements.find(media);
+        if (staged != replacements.end()) {
+          if (staged->second == bytes->second) break;
+        } else if (pkg.data->parts.contains(media) && pkg.data->PartSize(media) == bytes->second.size()) {
+          std::string storage;
+          const auto* original = pkg.data->ReadPart(media, storage);
+          if (original && *original == bytes->second) break;
+        }
+      }
+    }
+    auto* label = labels->Add("dLbl", chart_xml::Before(labels,
+        " delete numFmt spPr txPr dLblPos showLegendKey showVal showCatName showSerName showPercent showBubbleSize separator showLeaderLines leaderLines extLst "));
+    label->Add("idx")->SetAttr("val", base::NumberToString(idx));
+    // An ideographic space gives the picture fill an area even in readers that size labels to their text.
+    auto* rich = label->Add("tx")->Add("rich");
+    auto* body = chart_xml::Foreign(rich, "a:bodyPr", drawing);
+    for (auto inset : {"lIns", "rIns", "tIns", "bIns"}) body->SetAttr(inset, "0");
+    chart_xml::Foreign(rich, "a:lstStyle", drawing);
+    auto* run = chart_xml::Foreign(rich, "a:p", drawing)->Add("r");
+    auto* props = run->Add("rPr");
+    props->SetAttr("sz", "1800");
+    props->Add("noFill");
+    run->Add("t")->SetText("\u3000", true);
+    auto* paint = label->Add("spPr");
+    auto* fill = chart_xml::Foreign(paint, "a:blipFill", drawing);
+    auto* image = fill->Add("blip");
+    if (auto rid = image_ids.find(media); rid != image_ids.end()) {
+      image->SetAttr("xmlns:r", rel_ns, "http://www.w3.org/2000/xmlns/");
+      image->SetAttr("r:embed", rid->second, rel_ns);
+    } else {
+      const bool new_links = pkg.RelationshipPart(part).empty();
+      if (!chart_xml::LinkPart(model, part, image, rel_ns, "image", media, "embed")) return false;
+      if (new_links) model.modified.insert("[Content_Types].xml");
+      image_ids.emplace(media, image->Attr("embed", Ns::kOfficeRel));
+    }
+    fill->Add("stretch")->Add("fillRect");
+    chart_xml::Foreign(paint, "a:ln", drawing)->Add("noFill");
+    label->Add("dLblPos")->SetAttr("val", "ctr");
+    auto* extension = label->Add("extLst")->Add("ext");
+    extension->SetAttr("uri", "{56886C67-747B-43D0-9AE5-08E8900BF945}");
+    chart_xml::Foreign(extension, "co:icon", "urn:croffice:chart:category-icon:1")->SetAttr("source", source.starts_with("import:") ? "image:" + media : source);
+  }
+  if (labels->children.empty()) series->Take(labels);
+  model.modified.insert(part);
+  return true;
+}
+
+}  // namespace chart_xml
+
+using namespace chart_xml;
+
+Node* EditableChartGroup(Node* chart) {
   auto* plot = First(chart, C, "plotArea");
   auto* bars = First(plot, C, "barChart");
-  if (!bars || Attr(bars->First(C, "barDir"), "val") != "col") return nullptr;
+  if (!bars) bars = First(plot, C, "pieChart");
+  if (!bars || (bars->Is(C, "barChart") && Attr(bars->First(C, "barDir"), "val") != "col")) return nullptr;
   for (const auto& group : plot->children)
     if (group.get() != bars && group->Local().ends_with("Chart")) return nullptr;
   return bars;
 }
 
-bool Model::WriteSheetChart(const DocumentEdits::SheetChartEdit& edit) {
+bool Model::WriteSheetChart(const DocumentEdits::SheetChartEdit& edit, std::map<std::string, std::string>& replacements) {
   const bool create = edit.id.empty();
   if (edit.sheet >= worksheets.size() || doc->sheet_locked[edit.sheet] ||
       (create && (!edit.source || !edit.type || !edit.placement))) return false;
@@ -379,7 +647,7 @@ bool Model::WriteSheetChart(const DocumentEdits::SheetChartEdit& edit) {
         area.Height() > 32769 || area.CellCount() > 65536) return false;
   }
   if (edit.placement && (!edit.placement->IsValid() || edit.placement->Width() < 2 || edit.placement->Height() < 2)) return false;
-  if (edit.type && *edit.type != "columnClustered" && *edit.type != "columnStacked") return false;
+  if (edit.type && *edit.type != "columnClustered" && *edit.type != "columnStacked" && *edit.type != "pie") return false;
   const bool strict = sheet->uri.starts_with("http://purl.oclc.org/");
   const std::string ns = strict ? "http://purl.oclc.org/ooxml/" : "http://schemas.openxmlformats.org/";
   const auto drawing_base = ns + (strict ? "drawingml/" : "drawingml/2006/");
@@ -450,9 +718,13 @@ bool Model::WriteSheetChart(const DocumentEdits::SheetChartEdit& edit) {
     anchor->Add("clientData");
     auto* chart = package->Part(path)->Add("chart");
     auto* plot = chart->Add("plotArea");
-    auto* bars = plot->Add("barChart");
-    bars->Add("barDir")->SetAttr("val", "col");
-    AddAxes(plot, bars);
+    if (*edit.type == "pie") {
+      plot->Add("pieChart")->Add("varyColors")->SetAttr("val", "1");
+    } else {
+      auto* bars = plot->Add("barChart");
+      bars->Add("barDir")->SetAttr("val", "col");
+      AddAxes(plot, bars);
+    }
     chart->Add("legend")->Add("legendPos")->SetAttr("val", "r");
     chart->Add("plotVisOnly")->SetAttr("val", "1");
     modified.insert("[Content_Types].xml");
@@ -489,23 +761,20 @@ bool Model::WriteSheetChart(const DocumentEdits::SheetChartEdit& edit) {
   // titles or series, then register the new references for cache generation.
   if (edit.source || edit.title)
     std::erase_if(chart_sources, [&](const auto& entry) { return entry.second.part == path; });
-  if (edit.title) SetTitle(chart, *edit.title, drawing_ns);
-  if (edit.legend_visible == false) {
-    if (auto* legend = Child(chart, "legend")) chart->Take(legend);
-  } else if (edit.legend_position || edit.legend_visible) {
-    auto* legend = Element(chart, "legend", " plotVisOnly dispBlanksAs showDLblsOverMax extLst ");
-    if (edit.legend_position) {
-      Element(legend, "legendPos", " legendEntry layout overlay spPr txPr extLst ")->SetAttr("val", *edit.legend_position);
-      if (auto* layout = Child(legend, "layout"))
-        if (auto* manual = Child(layout, "manualLayout")) layout->Take(manual);
-    }
-  }
-  if (edit.type || edit.source || edit.label_values || edit.category_label_rotation ||
+  if (!edit.category_icons.empty() && !WritePieIcons(*this, path, edit.category_icons, edit.icon_pngs, replacements)) return false;
+  SetPresentation(chart, edit, drawing_ns);
+  if (edit.legend_text && !SetLegendText(chart, *edit.legend_text, drawing_ns)) return false;
+  if (edit.type || edit.source || !edit.details.empty() || edit.first_slice_angle || edit.category_label_rotation ||
       edit.category_label_interval || !edit.value_axis.empty() || edit.series_fill) {
-    auto* bars = WorksheetColumnBars(chart);
-    if (!bars || !SetColumnAxes(bars, edit, drawing_ns)) return false;
+    auto* bars = EditableChartGroup(chart);
+    if (!bars) return false;
+    const bool pie = bars->Is(C, "pieChart");
+    if ((edit.type && ((*edit.type == "pie") != pie)) ||
+        (pie && (edit.category_label_rotation || edit.category_label_interval || !edit.value_axis.empty() ||
+                 (edit.source && edit.source->cells.Width() != 2)))) return false;
+    if (!SetColumnAxes(bars, edit, drawing_ns)) return false;
     if (edit.series_fill && !SetSeriesFill(bars, *edit.series_fill, drawing_ns)) return false;
-    if (edit.type) {
+    if (edit.type && !pie) {
       const bool stacked = *edit.type == "columnStacked";
       Element(bars, "grouping", " varyColors ser dLbls gapWidth overlap serLines axId extLst ")->SetAttr("val", stacked ? "stacked" : "clustered");
       Element(bars, "overlap", " serLines axId extLst ")->SetAttr("val", stacked ? "100" : "0");
@@ -514,26 +783,7 @@ bool Model::WriteSheetChart(const DocumentEdits::SheetChartEdit& edit) {
       BindSeries(*this, bars, path, *edit.source);
       if (!WriteChartCaches({}, true, path)) return false;
     }
-    if (edit.label_values) {
-      const bool show = *edit.label_values;
-      auto set_value = [&](Node* labels) {
-        if (auto* deleted = Child(labels, "delete")) {
-          if (!show && deleted->Attr("val") != "0" && deleted->Attr("val") != "false") return;
-          labels->Take(deleted);
-        }
-        Element(labels, "showVal", " showCatName showSerName showPercent showBubbleSize separator showLeaderLines leaderLines extLst ")
-            ->SetAttr("val", show ? "1" : "0");
-      };
-      auto apply = [&](Node* labels) {
-        if (!labels) return;
-        set_value(labels);
-        for (const auto& child : labels->children)
-          if (child->Is(C, "dLbl")) set_value(child.get());
-      };
-      apply(show ? Element(bars, "dLbls", " gapWidth overlap serLines axId extLst ") : Child(bars, "dLbls"));
-      for (const auto& series : bars->children)
-        if (series->Is(C, "ser")) apply(Child(series.get(), "dLbls"));
-    }
+    if (!SetChartDetails(bars, edit)) return false;
   }
   modified.insert(path);
   return true;

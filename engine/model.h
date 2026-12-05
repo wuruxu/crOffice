@@ -25,6 +25,7 @@ std::vector<SlideGeometry::Path> CustomShapePaths(Node* geometry, gfx::SizeF siz
 std::optional<SlideGeometry::Kind> PresetShape(std::string_view preset);
 void ApplyPresetAdjustments(Node* preset, SlideGeometry& shape);
 gfx::Vector2dF DrawingLightDirection(Node* properties);
+std::optional<WordShading> DrawingPattern(std::string_view name, uint32_t foreground, uint32_t background);
 float ReadSoftEdge(Node* effects);
 void ReadLineDash(Node* line, DrawingLinePattern& pattern);
 
@@ -60,10 +61,13 @@ class Model {
   };
   std::vector<std::unique_ptr<Node>> imported_word_content;
   std::map<Node*, InlinePicture> imported_word_pictures;
+  struct ImportedImageParts { std::string bitmap, svg; };
+  std::map<Node*, ImportedImageParts> imported_drawing_parts;
   size_t imported_word_bytes = 0, imported_word_nodes = 0;
-  std::vector<std::unique_ptr<Node>> removed_toc_nodes;
+  std::vector<std::unique_ptr<Node>> removed_word_nodes;
   // Keep projected SmartArt shapes alive for the existing paragraph bindings.
   std::vector<std::unique_ptr<Node>> diagram_shapes;
+  std::map<Node*, int> diagram_font_floors;  // Hundredths of a point by layout-generated paragraph.
   std::map<Node*, std::pair<Binding, Binding>> diagram_paragraphs;
   std::map<size_t, Binding> diagram_data_bindings;
   size_t diagram_nodes = 0;
@@ -111,6 +115,7 @@ class Model {
   bool permission_text_only = false;
   std::set<Node*> permission_text;
   std::map<Node*, std::map<std::string, Node*>> vml_templates;
+  std::map<std::string, Node*> movable_word_drawings;
   bool page_story = false;
   size_t word_section = 0, word_table_serial = 0;
   bool has_footnotes = false;
@@ -133,11 +138,18 @@ class Model {
   bool WriteSlideAction(Node* root, const DocumentEdits::SlideAction& action);
   std::shared_ptr<const OfficeDocument> ReadWordDiagram(Node* ids, Node* theme, gfx::Size size);
   bool WritePictureSize(int shape, gfx::Size size);
+  bool AppendSlides(const SlideObjectEdits& edits);
+  bool WriteSlideObjects(const SlideObjectEdits& edits, std::map<std::string, std::string>& replacements);
+  std::map<int, raw_ptr<Node>> inherited_shape_effects;
+  bool WriteSlideTransform(const SlideTransformEdit& edit, gfx::Transform& delta);
   bool WriteShapeOffset(int shape, gfx::Vector2d delta);
   bool WriteShapeStyle(int shape, const SlideFillEdit* fill, const SlideOutlineEdit* outline);
   struct SlidePlacementBinding { Binding properties; gfx::Transform parent; };
   std::map<int, SlidePlacementBinding> move_bindings;
-  bool WriteSlideConnections(const std::map<int, gfx::Vector2d>& offsets);
+  bool WriteSlideConnections(const std::map<int, gfx::Vector2d>& offsets, const std::map<int, gfx::Transform>& transforms);
+  std::map<int, Binding> slide_chart_bindings, stacking_bindings;
+  struct SlideChartUsage { bool shared = false; std::weak_ptr<OfficeChart> first; };
+  std::map<std::string, SlideChartUsage> slide_chart_uses;
   std::map<int, Binding> fill_bindings, bend_bindings;
   std::map<int, Binding> diagram_fill_points;
   std::map<std::string, std::vector<int>> diagram_fill_parts;
@@ -152,19 +164,24 @@ class Model {
     std::optional<int> group;
     std::optional<SheetOperand> parent_label;
     std::string parent_error;
-    std::map<int, std::pair<SheetOperand, std::string>> row_labels;
+    std::map<int, std::pair<SheetOperand, std::string>> axis_labels;
   };
   bool ResizePivot(size_t sheet, CellRange old, CellRange result, int data_row, int data_column,
                    const std::vector<PivotTrack>& rows, const std::vector<PivotTrack>& columns);
+  bool FitPivotTracks(size_t sheet, CellRange range);
   bool WritePivotValue(size_t sheet, CellAddress address, std::optional<double> value, const std::string& error);
-  bool FinishWorkbook(bool completed);
+  bool FinishWorkbook(bool completed, bool sparse_cache);
   std::map<std::string, std::unique_ptr<OfficeDocument>> embedded_chart_workbooks;
   struct ChartSource { std::string part; raw_ptr<Node> reference; SheetCommand::RangeArgument range; };
   std::map<Node*, ChartSource> chart_sources;
   bool WriteChartCaches(const DocumentEdits& edits, bool all_sources = false, std::string_view only_part = {});
-  bool WriteListValidation(const DocumentEdits::ListValidation& edit);
+  bool WriteConditional(const DocumentEdits::ConditionalEdit& edit);
+  bool WriteValidation(const DocumentEdits::ValidationEdit& edit);
   bool WriteFreezePanes(const DocumentEdits::FreezePanes& edit);
-  bool WriteSheetChart(const DocumentEdits::SheetChartEdit& edit);
+  bool WriteWordBodyEdits(const std::vector<WordBodyEdit>& edits, std::map<std::string, std::string>& replacements);
+  bool WriteSheetChart(const DocumentEdits::SheetChartEdit& edit, std::map<std::string, std::string>& replacements);
+  bool SetTableAppearance(const DocumentEdits::TableAppearance& edit);
+  bool CreateSheetTable(const DocumentEdits::NewSheetTable& edit);
   bool ExtendTable(size_t sheet, CellAddress selection, bool select_row);
   bool WriteValueFilter(const SheetValueFilter& filter);
   bool ReapplySort(size_t sheet, const WorksheetStyles::Filter& filter);
@@ -192,6 +209,7 @@ class Model {
   const raw_ref<Package> package;
   const raw_ref<OfficeDocument> doc;
   Relationships links;
+  std::map<std::string, Relationships> word_story_relationships;
   std::vector<Binding> bindings;
   std::set<std::string> modified;
   std::string strings_part;
@@ -215,12 +233,14 @@ std::shared_ptr<OfficeChart> ReadChart(Model& model, const Relationships& links,
 
 std::string ThemeTypeface(Node* group, std::string_view slot, const std::string& language,
                           const std::string& alternate = {});
+void ResolveDrawingFonts(Node* scheme, const std::string& language, const std::string& alternate, Run& run);
 std::string ExternalOfficeLink(const std::string& address, const std::string& anchor = {});
 bool IsAlternate(const Node& node);
+bool CheckRequiredMarkup(Node& root, Package& package, const Relationships& links);
 bool SupportsWordShapeChoice(Node& choice);
 Node* SelectBranch(Node& alternate, Package* package = nullptr, const Relationships* links = nullptr);
 Node* ChartReference(Node* graphic_data);
-Node* WorksheetColumnBars(Node* chart);
+Node* EditableChartGroup(Node* chart);
 bool HasExtendedChart(Package& package, const Relationships& links, Node* reference);
 Node* First(Node* node, Ns ns, std::string_view local);
 std::optional<TextOverflow> ReadTextOverflow(Node* body);
@@ -232,6 +252,7 @@ std::optional<SkColor> PresetColor(std::string name);
 // fraction of the original color.
 SkColor MixDrawingColor(SkColor color, bool tint, float retained);
 uint32_t ApplyDrawingColorTransforms(Node* source, uint32_t color);
+SlideGradient ReadDrawingGradient(Node* gradient, base::FunctionRef<std::optional<uint32_t>(Node*)> color, Node* inherited = nullptr);
 double DrawingPercent(std::string_view value, double fallback, double low, double high);
 std::string EmbeddedImage(const Package& package, const Relationships& links, Node* blip, bool svg);
 std::string EmbeddedSvg(const Package& package, const Relationships& links, Node* blip);

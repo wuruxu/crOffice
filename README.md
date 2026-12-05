@@ -31,11 +31,13 @@ crOffice 是基于 Chromium Views 和 libcr 的 Linux 桌面 OOXML 编辑器。�
 
 Word、Excel 和 Slide 状态栏的“使用 Codex 编辑”入口可调用本机已登录的 Codex CLI。Codex 可查询当前文档类型的 SDK 清单，再直接返回 JavaScript 源码。crOffice 在 V8 中对文档快照执行脚本，并在提交前核对原标签和版本。执行期间切换到其他标签，结果会在回到原标签时处理。
 
+在聊天面板中可以输入“列出本机可见的网络接口名，填入当前工作表”，或“在线查找最新发布的数据，在幻灯片中注明来源和日期”。Codex 在本机只读沙箱中执行查询，并使用实时网页搜索获取公开资料。面板显示命令及输出摘要、搜索词或网页地址。文档修改通过 JS 接口提交，可以撤销。
+
 开发者参考见 `script/API.md`，类型声明见 `script/office.d.ts`。应用随包读取 `script/sdk.json`。更新接口后运行 `python3 script/generate_sdk.py` 同步参考文档和类型声明；使用 `--check` 校验产物，并检查 JS 接口与类型声明是否匹配。
 
 在 Word 中，可用 `page.replaceAll("WTL", "newWTL", {occurrence: "even", wholeWord: true})` 只替换当前页的偶数次整词匹配。在 `doc.sync()` 后读取返回对象的 `matched`、`replaced` 和 `pageNumber`。Excel 区域可以通过 `setFormat({numberFormat: "0.00%", horizontalAlignment: "center", wrapText: true})` 修改显示格式，通过 `summarize(["sum", "average", "count"])` 获取数值汇总。
 
-在 PPTX 中，**Ctrl+Alt+J** 和 Codex 使用同一套 Slide 接口。下面的脚本替换发出指令时选中的幻灯片里的文字，可一次撤销。
+在 PPTX 中，Codex 使用 Slide 接口。下面的脚本替换发出指令时选中的幻灯片里的文字，可一次撤销。
 
 ```js
 await office.slides.run(deck => {
@@ -47,7 +49,7 @@ await office.slides.run(deck => {
 
 ## Word JavaScript 脚本
 
-打开 DOCX，在正文中定位光标或选中文字，按 **Ctrl+Alt+J** 选择本机的 UTF-8 `.js` 文件。脚本在独立的 V8 上下文运行，工具栏照常工作。脚本成功返回后，已提交的修改在编辑器里一次生效，可以一次撤销，并用 Ctrl+S 保存。脚本异常或编辑目标已变化时，放弃整个脚本的修改。
+打开 DOCX，在正文中定位光标或选中文字，在“使用 Codex 编辑”面板中输入指令。Codex 返回的脚本在独立的 V8 上下文运行，工具栏照常工作。脚本成功返回后，已提交的修改在编辑器里一次生效，可以一次撤销，并用 Ctrl+S 保存。脚本异常或编辑目标已变化时，放弃整个脚本的修改。
 
 ```js
 await office.word.run(async doc => {
@@ -101,7 +103,7 @@ await office.word.run(async doc => {
 });
 ```
 
-整段赋值适用于普通文本页眉。含页码域或定位制表符时，用 `header.replaceAll("旧标题", "新标题")` 修改相邻文字，可保留域和制表符。操作失败时，窗口会显示原因。语法错误和常规 JavaScript 异常带有脚本文件名和位置，排队的编辑错误会指向发起编辑的那一行。
+整段赋值适用于普通文本页眉。含页码域或定位制表符时，用 `header.replaceAll("旧标题", "新标题")` 修改相邻文字，可保留域和制表符。操作失败时，聊天面板会显示原因。语法错误和常规 JavaScript 异常带有脚本位置，排队的编辑错误会指向发起编辑的那一行。
 
 ### 批量读取、页面设置和表格
 
@@ -126,7 +128,7 @@ doc.body.getTables()[0].getCell(0, 0).getParagraphs()[0].range.text = "项目名
 
 ## Excel JavaScript 脚本
 
-打开 XLSX，按 **Ctrl+Alt+J** 选择本机脚本。一次调用 `office.excel.run()` 对应一次脚本事务。用 `book.getActiveWorksheet()` 获取当前工作表，或用 `book.getWorksheets()` 枚举可见工作表，再用 `book.getWorksheet(name)` 按原名选择。
+打开 XLSX，在“使用 Codex 编辑”面板中输入指令。一次调用 `office.excel.run()` 对应一次脚本事务。用 `book.getActiveWorksheet()` 获取当前工作表，或用 `book.getWorksheets()` 枚举可见工作表，再用 `book.getWorksheet(name)` 按原名选择。
 
 ```js
 await office.excel.run(async book => {

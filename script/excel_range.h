@@ -12,6 +12,7 @@ std::optional<base::Value> ReadTableRules(const OfficeDocument& model, const She
                                           bool sort, std::string& error);
 std::optional<SheetOperand> ExcelKeyValue(const OfficeDocument& model, const Block& cell);
 bool HasExcelRowData(const Block& cell);
+std::optional<std::vector<std::u16string>> ReadExcelHeaders(const OfficeDocument& model, size_t sheet, CellRange header);
 
 std::optional<std::vector<int>> MatchingExcelRows(const OfficeDocument& model, const base::DictValue& request,
     size_t sheet, CellRange range, size_t limit, std::string& error);

@@ -1,5 +1,6 @@
 #include "crOffice/slide_video.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "base/functional/bind.h"
@@ -37,9 +38,21 @@ void SlideVideo::Start(std::string bytes) {
   player_->OpenSource(std::make_unique<media::MemoryDataSource>(std::move(bytes)));
 }
 
+std::optional<double> SlideVideo::Progress() const {
+  if (!duration_ || *duration_ <= start_) return {};
+  return std::clamp((position_ - start_) / (*duration_ - start_), 0., 1.);
+}
+
+void SlideVideo::SeekFraction(double fraction) {
+  if (!player_ || starting_ || seeking_start_ || finished_ || !Progress()) return;
+  end_timer_.Stop();
+  player_->Seek(start_ + (*duration_ - start_) * std::clamp(fraction, 0., 1.));
+}
+
 void SlideVideo::SetPaused(bool paused) {
   if (paused_ == paused || finished_) return;
   paused_ = paused;
+  repaint_.Run();
   if (paused) end_timer_.Stop();
   if (!player_ || starting_ || seeking_start_) return;
   if (paused) player_->Pause();
@@ -62,7 +75,8 @@ void SlideVideo::OnStateChanged(crplayer::PlayerState state) {
 
 void SlideVideo::OnMetadata(const crplayer::MediaMetadata& metadata) {
   if (!finished_ && metadata.duration.is_positive() && !metadata.duration.is_max()) {
-    if (start_ >= metadata.duration - trim_end_) {
+    duration_ = metadata.duration - trim_end_;
+    if (start_ >= *duration_) {
       FinishClip();
     } else if (trim_end_.is_positive()) {
       end_ = metadata.duration - trim_end_;

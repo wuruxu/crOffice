@@ -1,6 +1,7 @@
 #ifndef CROFFICE_ENGINE_SHEET_COMMANDS_H_
 #define CROFFICE_ENGINE_SHEET_COMMANDS_H_
 
+#include <algorithm>
 #include <chrono>
 #include <compare>
 #include <cstddef>
@@ -37,6 +38,10 @@ struct CellRange {
   CellAddress AddressAt(int index) const {
     return {first.row + index / Width(), first.column + index % Width()};
   }
+  CellRange Intersection(const CellRange& other) const {
+    return {{std::max(first.row, other.first.row), std::max(first.column, other.first.column)},
+            {std::min(last.row, other.last.row), std::min(last.column, other.last.column)}};
+  }
   bool IsValid() const;
   bool Contains(CellAddress cell) const;
   bool operator==(const CellRange&) const = default;
@@ -59,10 +64,20 @@ std::chrono::year_month_day ExcelCalendarDate(double serial, bool date1904);
 std::optional<std::string> ExcelTimestamp(double serial, bool date1904);
 std::optional<double> ExcelDateSerial(std::string_view iso, bool date1904);
 
-enum class Aggregate { kSum, kSumProduct, kMmult, kAverage, kMedian, kMin, kMax, kCount, kCountA, kCountIf, kSumIf, kCountIfs, kAbs, kSign, kRound, kRoundUp, kRoundDown, kInt, kTrunc, kMod, kPmt, kIpmt, kPpmt, kText, kLen, kTrim, kHyperlink, kFind, kSearch, kRegexTest, kRegexExtract, kRegexReplace, kSingle, kLeft, kRight, kVLookup, kHLookup, kXLookup, kIndex, kMatch, kXMatch, kFilter, kUnique, kSort, kSortBy, kSequence, kHStack, kVStack, kTranspose, kToRow, kToCol, kWrapRows, kWrapCols, kTextBefore, kTextAfter, kChooseRows, kChooseCols, kGetPivotData, kTake, kDrop, kRows, kColumns, kRow, kColumn, kIndirect, kOffset, kRange, kIndexAreas, kToday, kNow, kWorkday, kNetworkdays, kWorkdayIntl, kNetworkdaysIntl, kDate, kTime, kHour, kMinute, kSecond, kEDate, kEoMonth, kWeekday, kWeekNum, kIsoWeekNum, kSubstitute, kDay, kMonth, kYear, kMid, kReplace, kCountBlank, kAverageIf, kAverageIfs, kMaxIfs, kMinIfs, kSumIfs, kSubtotal, kAggregate, kMap, kByRow, kByCol, kScan, kReduce, kMirr, kXirr, kXnpv, kIrr, kNpv, kLet, kLetVariable, kTextSplit, kTextJoin, kConcat, kAnd, kOr, kNot, kFormulaText, kPhonetic, kIsBlank, kIsNumber, kIsText, kIsError, kIsNa, kIfs, kChoose, kSwitch, kIf, kIfError, kIfNa, kArithmetic, kUnevaluated };
+enum class Aggregate { kProduct, kLookup, kSum, kUpper, kLower, kDateValue, kTimeValue, kRandArray, kTextValue, kExact, kDatabaseGet, kNumberValue, kDatabaseSum, kDatabaseCount, kDatabaseCountA, kDatabaseAverage, kSumProduct, kMmult, kAverage, kMedian, kLarge, kSmall, kPercentileInc, kPercentileExc, kFrequency, kRankEq, kRankAvg, kPercentRankInc, kPercentRankExc, kIsFormula, kQuartileInc, kQuartileExc, kStdevS, kStdevP, kVarS, kVarP, kMin, kMax, kCount, kCountA, kCountIf, kSumIf, kCountIfs, kAbs, kSign, kRound, kRoundUp, kRoundDown, kInt, kTrunc, kMod, kPv, kFv, kRand, kRandBetween, kRate, kNper, kPmt, kIpmt, kPpmt, kText, kLen, kTrim, kHyperlink, kFind, kSearch, kRegexTest, kRegexExtract, kRegexReplace, kSingle, kLeft, kRight, kVLookup, kHLookup, kXLookup, kIndex, kMatch, kXMatch, kFilter, kUnique, kSort, kSortBy, kSequence, kHStack, kVStack, kTranspose, kToRow, kToCol, kExpand, kWrapRows, kWrapCols, kTextBefore, kTextAfter, kChooseRows, kChooseCols, kGetPivotData, kTake, kDrop, kRows, kColumns, kRow, kColumn, kIndirect, kOffset, kRange, kIndexAreas, kToday, kNow, kWorkday, kNetworkdays, kWorkdayIntl, kNetworkdaysIntl, kDate, kTime, kHour, kMinute, kSecond, kEDate, kEoMonth, kDays, kDateDif, kSheet, kSheets, kCorrel, kDays360, kCeilingMath, kFloorMath, kMRound, kPower, kSqrt, kYearFrac, kWeekday, kWeekNum, kIsoWeekNum, kSubstitute, kDay, kMonth, kYear, kMid, kReplace, kCountBlank, kAverageIf, kAverageIfs, kMaxIfs, kMinIfs, kSumIfs, kSubtotal, kAggregate, kMap, kByRow, kByCol, kScan, kReduce, kMirr, kXirr, kXnpv, kIrr, kNpv, kLet, kLetVariable, kTextSplit, kTextJoin, kConcat, kAnd, kOr, kNot, kFormulaText, kPhonetic, kIsBlank, kIsNumber, kIsLogical, kIsNonText, kIsRef, kIsText, kIsError, kIsErr, kErrorType, kIsNa, kIfs, kChoose, kSwitch, kIf, kIfError, kIfNa, kArithmetic, kUnevaluated };
 enum class SheetValue { kBlank, kNumber, kText, kDate, kOther, kError, kFormula };
 
 struct FormulaResult;
+
+inline bool IsElementwiseMath(Aggregate op) {
+  return op == Aggregate::kMRound || op == Aggregate::kPower || op == Aggregate::kSqrt || op == Aggregate::kFloorMath || op == Aggregate::kCeilingMath;
+}
+
+inline bool IsTypePredicate(Aggregate op) {
+  return op == Aggregate::kIsLogical || op == Aggregate::kIsNonText || op == Aggregate::kIsRef ||
+         op == Aggregate::kIsBlank || op == Aggregate::kIsNumber || op == Aggregate::kIsText ||
+         op == Aggregate::kIsError || op == Aggregate::kIsNa || op == Aggregate::kIsErr || op == Aggregate::kErrorType;
+}
 
 struct SheetCommand {
   Aggregate operation;

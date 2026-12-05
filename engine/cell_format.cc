@@ -15,6 +15,8 @@
 #include "third_party/icu/source/common/unicode/uloc.h"
 #include "third_party/icu/source/i18n/unicode/unumberformatter.h"
 #include "third_party/icu/source/i18n/unicode/udat.h"
+#include "third_party/icu/source/i18n/unicode/gregocal.h"
+#include "third_party/icu/source/i18n/unicode/timezone.h"
 #include "third_party/icu/source/i18n/unicode/unum.h"
 
 namespace croffice {
@@ -53,7 +55,7 @@ std::string_view Builtin(int id) {
     case 11: return "0.00E+00";
     case 12: return "# ?/?";
     case 13: return "# ??/??";
-    case 14: return "m/d/yy";
+    case 14: return "m/d/yyyy";
     case 15: return "d-mmm-yy";
     case 16: return "d-mmm";
     case 17: return "mmm-yy";
@@ -61,7 +63,7 @@ std::string_view Builtin(int id) {
     case 19: return "h:mm:ss AM/PM";
     case 20: return "h:mm";
     case 21: return "h:mm:ss";
-    case 22: return "m/d/yy h:mm";
+    case 22: return "m/d/yyyy h:mm";
     case 37: return "#,##0 ;(#,##0)";
     case 38: return "#,##0 ;[Red](#,##0)";
     case 39: return "#,##0.00;(#,##0.00)";
@@ -138,6 +140,25 @@ std::string DatePattern(std::string_view code, bool leap_day, int& fractional_di
   }
   return has_field ? pattern : std::string();
 }
+
+// Word's Korean calendar uses Gregorian months and the Dangun year numbering.
+class KoreanSolarCalendar final : public icu::GregorianCalendar {
+ public:
+  using GregorianCalendar::GregorianCalendar;
+  KoreanSolarCalendar* clone() const override { return new KoreanSolarCalendar(*this); }
+ protected:
+  int32_t handleGetExtendedYear(UErrorCode& status) override {
+    if (newerField(UCAL_EXTENDED_YEAR, UCAL_YEAR) == UCAL_EXTENDED_YEAR)
+      return internalGet(UCAL_EXTENDED_YEAR, 1970);
+    const int32_t year = internalGet(UCAL_YEAR, 1970 + 2333);
+    if (year < 1) { status = U_ILLEGAL_ARGUMENT_ERROR; return 0; }
+    return year - 2333;
+  }
+  void handleComputeFields(int32_t julian, UErrorCode& status) override {
+    GregorianCalendar::handleComputeFields(julian, status);
+    if (U_SUCCESS(status)) internalSet(UCAL_YEAR, internalGet(UCAL_EXTENDED_YEAR) + 2333);
+  }
+};
 
 // Word distinguishes month (M) from minute (m), and 12-hour from 24-hour time.
 std::u16string WordDatePattern(std::string_view code, bool era_calendar) {
@@ -321,6 +342,7 @@ struct NumberSection {
   double threshold = 0;
   std::optional<uint32_t> color;
 
+  int palette_index = -1;
   std::string locale;
   const char* Locale() const { return locale.empty() ? nullptr : locale.c_str(); }
 
@@ -373,6 +395,7 @@ NumberSection ReadSection(std::string_view code) {
         const auto lower = base::ToLowerASCII(tag);
         if (!lower.starts_with("color") || !base::StringToInt(std::string_view(lower).substr(5), &palette) ||
             palette < 1 || palette > 56) break;
+        section.palette_index = palette - 1;
       }
     }
     section.pattern.remove_prefix(end + 1);
@@ -591,7 +614,7 @@ std::optional<std::u16string> WordPropertyField::FormatClock(base::Time instant)
   return std::u16string(buffer.data(), length);
 }
 
-std::optional<std::u16string> WordFormChoices::FormatInput(std::u16string_view value, std::string* iso_date) const {
+std::optional<std::u16string> WordFormChoices::FormatInput(std::u16string_view value, std::string* iso_date, double* parsed_number, bool displayed_date) const {
   if (iso_date) iso_date->clear();
   if (input == Input::kText || value.empty()) return std::u16string(value);
   if (input == Input::kUpper || input == Input::kLower || input == Input::kTitle || input == Input::kFirstCapital) {
@@ -631,20 +654,32 @@ std::optional<std::u16string> WordFormChoices::FormatInput(std::u16string_view v
       number = unum_parseDouble(plain.get(), value.data(), value.size(), &pos, &status);
     }
     if (U_FAILURE(status) || pos != int32_t(value.size()) || !std::isfinite(number)) return {};
+    if (parsed_number) *parsed_number = number;
     if (format.empty()) return std::u16string(value);
     unum_setAttribute(target.get(), UNUM_ROUNDING_MODE, UNUM_ROUND_HALFUP);
     count = unum_formatDouble(target.get(), number, buffer.data(), buffer.size(), nullptr, &status);
   } else {
     const bool japanese = calendar == Calendar::kJapanese;
     const bool taiwan = calendar == Calendar::kTaiwan;
-    icu::Locale date_locale(locale ? locale : japanese ? "ja_JP" : taiwan ? "zh_TW" : calendar == Calendar::kHijri ? "ar" : nullptr);
-    if (date_picker) date_locale.setKeywordValue("calendar", japanese ? "japanese" : taiwan ? "roc" : calendar == Calendar::kHijri ? "islamic-civil" : "gregorian", status);
+    const bool korean = calendar == Calendar::kKorean, thai = calendar == Calendar::kThai;
+    icu::Locale date_locale(locale ? locale : korean ? "ko_KR" : thai ? "th_TH" : japanese ? "ja_JP" : taiwan ? "zh_TW" : calendar == Calendar::kHijri ? "ar" : nullptr);
+    if (date_picker) date_locale.setKeywordValue("calendar", thai ? "buddhist" : japanese ? "japanese" : taiwan ? "roc" : calendar == Calendar::kHijri ? "islamic-civil" : "gregorian", status);
     const auto picture = WordDatePattern(format, japanese || taiwan);
     if (!format.empty() && picture.empty()) return {};
     auto make = [&](std::u16string_view pattern) {
-      return std::unique_ptr<UDateFormat, decltype(&udat_close)>(udat_open(
+      auto formatter = std::unique_ptr<UDateFormat, decltype(&udat_close)>(udat_open(
           pattern.empty() ? UDAT_NONE : UDAT_PATTERN, pattern.empty() ? UDAT_SHORT : UDAT_PATTERN,
           date_locale.getName(), u"GMT", 3, pattern.data(), pattern.size(), &status), udat_close);
+      if (korean && U_SUCCESS(status)) {
+        KoreanSolarCalendar solar(*icu::TimeZone::getGMT(), date_locale, status);
+        solar.setGregorianChange(-8.64e15, status);
+        if (U_SUCCESS(status)) {
+          UDate century = udat_get2DigitYearStart(formatter.get(), &status);
+          udat_setCalendar(formatter.get(), reinterpret_cast<const UCalendar*>(&solar));
+          udat_set2DigitYearStart(formatter.get(), century, &status);
+        }
+      }
+      return formatter;
     };
     auto target = make(picture);
     if (U_FAILURE(status)) return {};
@@ -656,7 +691,13 @@ std::optional<std::u16string> WordFormChoices::FormatInput(std::u16string_view v
       return parsed;
     };
     std::optional<UDate> date;
-    if (date_picker && value.size() == 10 && value[4] == u'-' && value[7] == u'-') {
+    // Text typed into the control uses its display calendar, even for yyyy-MM-dd.
+    // Package values and selections from the date picker use ISO civil dates.
+    if (displayed_date && (thai || korean)) {
+      date = parse(target.get());
+      status = U_ZERO_ERROR;
+    }
+    if (!date && date_picker && value.size() == 10 && value[4] == u'-' && value[7] == u'-') {
       int year, month, day;
       if (base::StringToInt(value.substr(0, 4), &year) && base::StringToInt(value.substr(5, 2), &month) &&
           base::StringToInt(value.substr(8, 2), &day)) {
@@ -907,6 +948,23 @@ std::optional<int> OfficeDocument::InternNumberFormat(std::string value) {
   return id;
 }
 
+bool OfficeDocument::IsCalendarFormat(std::string_view code) {
+  if (code.empty() || code.size() > 256) return false;
+  auto parts = Sections(code);
+  if (parts.empty()) return false;
+  double serial = 1;
+  auto section = NumericSection(parts, serial);
+  if (!section) return false;
+  int fraction = 0;
+  const auto pattern = DatePattern(section->pattern, false, fraction, section->Locale());
+  bool quoted = false;
+  for (char c : pattern) {
+    if (c == '\'') quoted = !quoted;
+    else if (!quoted && (c == 'y' || c == 'M' || c == 'd' || c == 'E')) return true;
+  }
+  return false;
+}
+
 std::optional<std::u16string> OfficeDocument::FormatNumberCode(double value, std::string_view code, bool date1904) {
   if (code.empty() || code.size() > 256) return {};
   const auto parts = Sections(code);
@@ -961,14 +1019,17 @@ std::u16string OfficeDocument::CellDisplay(const Block& cell, std::optional<uint
     const bool stored = cell.HasStoredFormula();
     const bool text = text_result || cell.sheet_value == SheetValue::kText ||
                       (!stored && !cell.boolean_cell && cell.runs != cell.original);
-    return parts.size() == 4 && text ? TextSection(parts[3], raw).value_or(raw) : raw;
+    if (parts.size() != 4 || !text) return raw;
+    const auto section = ReadSection(parts[3]);
+    if (color) *color = section.palette_index >= 0 ? number_format_colors[section.palette_index] : section.color;
+    return TextSection(section.pattern, raw).value_or(raw);
   }
   double display = *number;
   auto chosen = NumericSection(parts, display);
   if (!chosen) return parts.size() == 1 ? raw : u"#####";
   const auto& section = *chosen;
-  if (color) *color = section.color;
-  if (section.pattern.empty() && section.color && !section.comparison.empty()) return base::NumberToString16(display);
+  if (color) *color = section.palette_index >= 0 ? number_format_colors[section.palette_index] : section.color;
+  if (section.pattern.empty() && (section.color || section.palette_index >= 0) && !section.comparison.empty()) return base::NumberToString16(display);
   return FormatCell(display, section.pattern, date1904, nullptr, section.Locale()).value_or(raw);
 }
 }  // namespace croffice

@@ -1,4 +1,5 @@
 #include "crOffice/engine/model.h"
+#include "crOffice/engine/chart_xml.h"
 
 #include "url/gurl.h"
 
@@ -60,7 +61,8 @@ bool Understands(Node* choice, std::string_view prefix, Package* package, const 
       if (a.value == "http://schemas.microsoft.com/office/word/2010/wordprocessingShape" ||
           a.value == "http://schemas.microsoft.com/office/word/2010/wordprocessingGroup")
         return SupportsWordShapeChoice(*choice);
-      if (a.value == "http://schemas.microsoft.com/office/powerpoint/2010/main") {
+      if (a.value == "http://schemas.microsoft.com/office/powerpoint/2010/main" ||
+          a.value == "http://schemas.microsoft.com/office/powerpoint/2015/09/main") {
         return SupportedSlideTransition(choice->First(P, "transition")) != nullptr;
       }
       Ns ns = Namespace(a.value);
@@ -89,7 +91,9 @@ bool Understands(Node* choice, std::string_view prefix, Package* package, const 
 Node* SupportedSlideTransition(Node* transition) {
   if (!transition) return nullptr;
   for (const auto& child : transition->children) {
-    for (auto name : {"fade", "push", "wipe", "split", "cover", "pull", "wheel", "blinds", "checker", "dissolve", "cut", "randomBar", "strips", "plus"})
+    if (child->uri == "http://schemas.microsoft.com/office/powerpoint/2015/09/main" &&
+        child->Local() == "morph" && child->Attr("option") == "byObject") return child.get();
+    for (auto name : {"fade", "push", "wipe", "split", "cover", "pull", "wheel", "blinds", "checker", "dissolve", "cut", "randomBar", "strips", "plus", "zoom", "circle", "diamond", "wedge"})
       if (child->Is(P, name)) return child.get();
   }
   return nullptr;
@@ -142,6 +146,16 @@ std::string ThemeTypeface(Node* group, std::string_view slot, const std::string&
   return {};
 }
 
+void ResolveDrawingFonts(Node* scheme, const std::string& language, const std::string& alternate, Run& run) {
+  for (auto* family : {&run.family, &run.east_asian_family, &run.complex_family}) {
+    if (!family->starts_with("+mj-") && !family->starts_with("+mn-")) continue;
+    auto* group = First(scheme, A, family->starts_with("+mj-") ? "majorFont" : "minorFont");
+    *family = ThemeTypeface(group, family->ends_with("-lt") ? "latin" : family->ends_with("-ea") ? "ea" : "cs",
+                            language, alternate);
+  }
+  run.high_ansi_family = run.family;
+}
+
 std::string ExternalOfficeLink(const std::string& address, const std::string& anchor) {
   GURL url(address);
   if (!url.is_valid() || !(url.SchemeIsHTTPOrHTTPS() || url.SchemeIs("mailto"))) return {};
@@ -173,6 +187,52 @@ Node* SelectBranch(Node& alternate, Package* package, const Relationships* links
   return fallback;
 }
 
+bool CheckRequiredMarkup(Node& root, Package& package, const Relationships& links) {
+  auto supported = [&](Node& node, std::string_view prefix) {
+    const auto uri = NamespaceForPrefix(node, prefix);
+    switch (Namespace(uri)) {
+      case Ns::kWord: case Ns::kSheet: case Ns::kPresentation: case Ns::kDrawing: case Ns::kChart:
+      case Ns::kMath: case Ns::kTypes: case Ns::kOfficeRel: case Ns::kPackageRel: return true;
+      default: break;
+    }
+    if (uri == kMc || uri == "http://www.w3.org/XML/1998/namespace") return true;
+    constexpr std::string_view transitional = "http://schemas.openxmlformats.org/drawingml/2006/";
+    constexpr std::string_view strict = "http://purl.oclc.org/ooxml/drawingml/";
+    if (uri.starts_with(transitional) || uri.starts_with(strict)) {
+      const auto suffix = uri.substr(uri.starts_with(transitional) ? transitional.size() : strict.size());
+      if (suffix == "picture" || suffix == "diagram" || suffix == "wordprocessingDrawing" ||
+          suffix == "spreadsheetDrawing" || suffix == "chartDrawing") return true;
+    }
+    return Understands(&node, prefix, &package, &links);
+  };
+  std::map<std::string_view, size_t> ignored;
+  auto visit = [&](auto& self, Node& node) -> bool {
+    if (node.name.empty() || node.name.front() == '#') return true;
+    std::vector<std::string_view> added;
+    for (const auto& a : node.attrs) if (a.uri == kMc && a.name.ends_with(":Ignorable"))
+      for (auto token : base::SplitStringPiece(a.value, base::kWhitespaceASCII, base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+        const auto uri = NamespaceForPrefix(node, token);
+        if (!uri.empty() && !supported(node, token)) { ++ignored[uri]; added.push_back(uri); }
+      }
+    bool ok = true;
+    if (!ignored.contains(node.uri) || node.process_content) {
+      if (!ignored.contains(node.uri)) {
+        for (const auto& a : node.attrs) if (a.uri == kMc && a.name.ends_with(":MustUnderstand"))
+          for (auto token : base::SplitStringPiece(a.value, base::kWhitespaceASCII, base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY))
+            if (!supported(node, token)) return false;
+      }
+      if (IsAlternate(node)) {
+        if (auto* selected = SelectBranch(node, &package, &links)) ok = self(self, *selected);
+      } else {
+        for (const auto& child : node.children) if (!self(self, *child)) { ok = false; break; }
+      }
+    }
+    for (auto uri : added) if (!--ignored[uri]) ignored.erase(uri);
+    return ok;
+  };
+  return visit(visit, root);
+}
+
 Node* First(Node* node, Ns ns, std::string_view local) {
   return node ? node->First(ns, local) : nullptr;
 }
@@ -194,6 +254,56 @@ double DrawingPercent(std::string_view value, double fallback, double low, doubl
   double number;
   if (!base::StringToDouble(value, &number) || !std::isfinite(number)) return fallback;
   return std::clamp(number / (percent ? 100.0 : 100000.0), low, high);
+}
+
+SlideGradient ReadDrawingGradient(Node* gradient, base::FunctionRef<std::optional<uint32_t>(Node*)> color, Node* inherited) {
+  SlideGradient result;
+  if (!gradient) return result;
+  auto* stops = First(gradient, A, "gsLst");
+  if (!stops) stops = First(inherited, A, "gsLst");
+  if (!stops) return result;
+  auto* path = First(gradient, A, "path");
+  auto* linear = First(gradient, A, "lin");
+  if (!path && !linear) {
+    path = First(inherited, A, "path");
+    linear = First(inherited, A, "lin");
+  }
+  if (path) {
+    using Path = SlideGradient::Path;
+    const auto type = Attr(path, "path");
+    result.path = type == "circle" ? Path::kCircle : type == "rect" ? Path::kRectangle : Path::kShape;
+    auto* rect = First(path, A, "fillToRect");
+    auto edge = [&](const char* key) { return DrawingPercent(Attr(rect, key), .5, -100, 100); };
+    const double left = edge("l"), top = edge("t");
+    result.focus = gfx::RectF(left, top, std::max(0., 1 - left - edge("r")), std::max(0., 1 - top - edge("b")));
+  }
+  for (auto* stop : stops->All(A, "gs")) {
+    if (auto stop_color = color(stop))
+      result.stops.emplace_back(DrawingPercent(stop->Attr("pos"), 0, 0, 1), *stop_color);
+  }
+  std::stable_sort(result.stops.begin(), result.stops.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+  if (result.stops.empty()) return result;
+  if (result.stops.front().first > 0) result.stops.insert(result.stops.begin(), {0, result.stops.front().second});
+  if (result.stops.back().first < 1) result.stops.emplace_back(1, result.stops.back().second);
+  int angle = 0;
+  base::StringToInt(Attr(linear, "ang"), &angle);
+  result.angle = angle / 60000.;
+  result.scaled = (Attr(linear, "scaled") == "1" || Attr(linear, "scaled") == "true");
+  auto flip = Attr(gradient, "flip");
+  if (flip.empty()) flip = Attr(inherited, "flip");
+  result.tile_flip_x = flip == "x" || flip == "xy";
+  result.tile_flip_y = flip == "y" || flip == "xy";
+  auto* tile = First(gradient, A, "tileRect");
+  if (!tile) tile = First(inherited, A, "tileRect");
+  if (tile) {
+    auto edge = [&](const char* side) { return DrawingPercent(tile->Attr(side), 0, -100, 100); };
+    const double l = edge("l"), t = edge("t"), w = 1 - l - edge("r"), h = 1 - t - edge("b");
+    if (w > 0 && h > 0) result.tile = gfx::RectF(l, t, w, h);
+  }
+  auto rotation = Attr(gradient, "rotWithShape");
+  if (rotation.empty()) rotation = Attr(inherited, "rotWithShape");
+  result.rotate_with_shape = rotation != "0" && rotation != "false";
+  return result;
 }
 
 std::string EmbeddedImage(const Package& package, const Relationships& links, Node* blip, bool svg) {
@@ -219,12 +329,80 @@ std::string EmbeddedSvg(const Package& package, const Relationships& links, Node
   return svg;
 }
 
+std::optional<WordShading> DrawingPattern(std::string_view name, uint32_t foreground, uint32_t background) {
+  WordShading result;
+  result.background = background;
+  result.foreground = foreground;
+  result.coverage = 1;
+  if (name.starts_with("pct")) {
+    if (!base::StringToInt(name.substr(3), &result.coverage) || result.coverage < 0 || result.coverage > 100) return {};
+    result.pattern = WordShading::kPercent;
+  } else if (name == "cross") result.pattern = WordShading::kCross;
+  else if (name == "diagCross") result.pattern = WordShading::kDiagonalCross;
+  else {
+    if (name.starts_with("dk") || name.starts_with("wd")) result.coverage = 3;
+    if (name == "dashHorz" || name == "dashVert") {
+      result.pattern = WordShading::kTile;
+      result.tile = name == "dashHorz" ? 0x000000f00000000fULL : 0x1010101001010101ULL;
+    } else if (name == "dnDiag" || (name != "dashDnDiag" && name.ends_with("DnDiag"))) result.pattern = WordShading::kDown;
+    else if (name == "upDiag" || (name != "dashUpDiag" && name.ends_with("UpDiag"))) result.pattern = WordShading::kUp;
+    else if (name == "horz" || name.ends_with("Horz")) result.pattern = WordShading::kHorizontal;
+    else if (name == "vert" || name.ends_with("Vert")) result.pattern = WordShading::kVertical;
+    else {
+      // A preset tile can be reused by the shape and slide-background painters.
+      // Each byte describes one horizontal row, starting at its low bit.
+      static constexpr std::pair<std::string_view, std::array<uint8_t, 8>> tiles[] = {
+        {"smConfetti", {0x21,0x04,0x40,0x12,0x80,0x08,0x42,0x10}},
+        {"lgConfetti", {0x03,0x03,0x60,0x60,0x0c,0x0c,0xc0,0xc0}},
+        {"smCheck", {0x33,0x33,0xcc,0xcc,0x33,0x33,0xcc,0xcc}},
+        {"lgCheck", {0x0f,0x0f,0x0f,0x0f,0xf0,0xf0,0xf0,0xf0}},
+        {"smGrid", {0xff,0x11,0x11,0x11,0xff,0x11,0x11,0x11}},
+        {"lgGrid", {0xff,1,1,1,1,1,1,1}}, {"dotGrid", {0x11,0,0,0,0x11,0,0,0}},
+        {"dotDmnd", {0x11,0,0x44,0,0x11,0,0x44,0}},
+        {"openDmnd", {0x10,0x28,0x44,0x82,0x01,0x82,0x44,0x28}},
+        {"solidDmnd", {0x10,0x38,0x7c,0xfe,0xff,0xfe,0x7c,0x38}},
+        {"horzBrick", {0xff,1,1,1,0xff,0x10,0x10,0x10}},
+        {"diagBrick", {0x11,0x22,0x44,0x88,0x11,0x2a,0x44,0xa8}},
+        {"dashDnDiag", {1,2,4,0,0x10,0x20,0x40,0}},
+        {"dashUpDiag", {0x80,0x40,0x20,0,8,4,2,0}},
+        {"zigZag", {0x01,0x82,0x44,0x28,0x10,0x28,0x44,0x82}},
+        {"wave", {0,0x83,0x44,0x38,0,0x38,0x44,0x83}},
+        {"plaid", {0xff,0xff,0x33,0x33,0xff,0x33,0x33,0x33}},
+        {"trellis", {0x99,0x5a,0x3c,0xff,0x99,0xa5,0xc3,0xff}},
+        {"weave", {0x81,0x42,0x24,0x18,0x18,0x24,0x42,0x81}},
+        {"divot", {0,0x05,0x02,0,0,0x50,0x20,0}},
+        {"shingle", {0xff,0x10,0x08,0x04,0xff,1,0x80,0x40}},
+        {"sphere", {0x3c,0x42,0x81,0x91,0xa1,0xc1,0x42,0x3c}},
+      };
+      auto tile = std::ranges::find(tiles, name, [](const auto& item) { return item.first; });
+      if (tile == std::end(tiles)) return {};
+      result.pattern = WordShading::kTile;
+      for (size_t row = 0; row < tile->second.size(); ++row)
+        result.tile |= uint64_t(tile->second[row]) << (8 * row);
+    }
+  }
+  return result;
+}
+
 void ReadPictureEffects(InlinePicture& picture, Node* blip,
                         base::FunctionRef<std::optional<uint32_t>(Node*)> resolve) {
   if (!blip) return;
   for (const auto& effect : blip->children) {
     if (effect->Is(A, "alphaModFix")) {
       picture.color_effects.emplace_back(InlinePicture::AlphaMod{static_cast<float>(DrawingPercent(effect->Attr("amt"), 1, 0, 1))});
+    } else if (effect->Is(A, "alphaRepl") && !effect->Attr("a").empty()) {
+      picture.color_effects.emplace_back(InlinePicture::AlphaReplace{static_cast<float>(DrawingPercent(effect->Attr("a"), 1, 0, 1))});
+    } else if (effect->Is(A, "alphaBiLevel") && !effect->Attr("thresh").empty()) {
+      picture.color_effects.emplace_back(InlinePicture::AlphaBiLevel{DrawingPercent(effect->Attr("thresh"), .5, 0, 1)});
+    } else if (effect->Is(A, "alphaCeiling") || effect->Is(A, "alphaFloor")) {
+      // The renderer uses an inclusive threshold on an eight-bit alpha channel.
+      picture.color_effects.emplace_back(InlinePicture::AlphaBiLevel{effect->Is(A, "alphaFloor") ? 1. : 1. / 255.});
+    } else if (effect->Is(A, "clrRepl")) {
+      for (const auto& child : effect->children) {
+        if (Namespace(child->uri) != A) continue;
+        if (auto color = resolve(child.get())) picture.color_effects.emplace_back(InlinePicture::ColorReplacement{*color});
+        break;
+      }
     } else if (effect->Is(A, "clrChange")) {
       auto endpoint = [&](const char* tag) -> std::optional<uint32_t> {
         if (auto* parent = effect->First(A, tag)) for (const auto& child : parent->children)
@@ -269,7 +447,8 @@ std::optional<SlideGeometry::Kind> PresetShape(std::string_view preset) {
   static constexpr std::pair<std::string_view, Kind> presets[] = {
       {"actionButtonForwardNext", Kind::kActionNext}, {"actionButtonBackPrevious", Kind::kActionPrevious},
       {"actionButtonHome", Kind::kActionHome}, {"sun", Kind::kSun}, {"star5", Kind::kStar5}, {"hexagon", Kind::kHexagon}, {"rect", Kind::kRectangle}, {"roundRect", Kind::kRoundedRectangle}, {"ellipse", Kind::kEllipse},
-      {"line", Kind::kLine}, {"straightConnector1", Kind::kLine}, {"bentConnector3", Kind::kLine}, {"bentConnector4", Kind::kLine}, {"curvedConnector3", Kind::kLine}, {"triangle", Kind::kTriangle},
+      {"line", Kind::kLine}, {"straightConnector1", Kind::kLine}, {"bentConnector2", Kind::kLine}, {"bentConnector5", Kind::kLine}, {"curvedConnector2", Kind::kLine},
+      {"curvedConnector4", Kind::kLine}, {"curvedConnector5", Kind::kLine}, {"bentConnector3", Kind::kLine}, {"bentConnector4", Kind::kLine}, {"curvedConnector3", Kind::kLine}, {"triangle", Kind::kTriangle},
       {"diamond", Kind::kDiamond}, {"rightArrow", Kind::kRightArrow}, {"chevron", Kind::kChevron},
       {"leftArrow", Kind::kLeftArrow}, {"upArrow", Kind::kUpArrow}, {"downArrow", Kind::kDownArrow},
       {"leftRightArrow", Kind::kLeftRightArrow}, {"parallelogram", Kind::kParallelogram},
@@ -286,6 +465,12 @@ void ApplyPresetAdjustments(Node* preset, SlideGeometry& shape) {
   using Kind = SlideGeometry::Kind;
   const Kind kind = shape.kind;
   const auto type = Attr(preset, "prst");
+  using Route = SlideGeometry::ConnectorRoute;
+  if (type == "bentConnector2") shape.route = Route::kBent2;
+  if (type == "bentConnector5") shape.route = Route::kBent5;
+  if (type == "curvedConnector2") shape.route = Route::kCurved2;
+  if (type == "curvedConnector4") shape.route = Route::kCurved4;
+  if (type == "curvedConnector5") shape.route = Route::kCurved5;
   if (type == "bentConnector4") shape.route = SlideGeometry::ConnectorRoute::kBent4;
   if (type == "curvedConnector3") shape.route = SlideGeometry::ConnectorRoute::kCurved3;
   shape.adjustment = kind == Kind::kStar5 ? .19098f : .5f;
@@ -304,6 +489,7 @@ void ApplyPresetAdjustments(Node* preset, SlideGeometry& shape) {
       const float guide_value = kind == Kind::kPie ? std::clamp(value, 0, 21599999) / 60000.f : value / 100000.f;
       if (name == "adj" || name == "adj1") shape.adjustment = guide_value;
       if (name == "adj2") shape.head_adjustment = guide_value;
+      if (name == "adj3" && (shape.route == Route::kBent5 || shape.route == Route::kCurved5)) shape.third_adjustment = guide_value;
       if (name == "adj3" && kind == Kind::kCallout) shape.corner = guide_value;
     }
   }
@@ -891,15 +1077,17 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
     model.DetachSharedFormulas(edits.blocks);
   } else if (root->Is(P, "presentation") && ContentType(package, package.main, "presentationml.presentation.main")) {
     doc.format = "pptx";
-    if (!model.Slides(root)) return false;
+    if (!model.Slides(root) || (!edits.slide_objects.slides.empty() && !model.AppendSlides(edits.slide_objects))) return false;
   } else {
     return false;
   }
 
+  for (const auto& [slide, text] : edits.speaker_note_edits)
+    if (doc.format != "pptx" || !model.WriteNote({NoteKind::kSpeaker, slide}, text, {})) return false;
   if (edits.note_text && !model.WriteNote(edits.note_text->first, edits.note_text->second, edits.note_sections)) return false;
   WordFieldValues saved_dates;
   if (!doc.last_word_save.is_null() && doc.has_property_fields && !doc.filling_forms)
-    saved_dates = OfficeDocument::SavedPropertyValues(doc.blocks, doc.last_word_save, doc.path);
+    saved_dates = OfficeDocument::SavedPropertyValues(doc.blocks, doc.last_word_save, doc.path, doc.word_revision);
   auto write_field = [&](const auto& position, const auto& value) {
     const auto [block, run] = position;
     if (doc.format != "docx" || doc.track_revisions || block >= doc.blocks.size() ||
@@ -1019,17 +1207,104 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
     if (doc.format != "xlsx" || (outline.kind != Kind::kRowOutline && outline.kind != Kind::kColumnOutline) ||
         !model.WriteSheetAction(root, outline)) return false;
   }
+  if (edits.slide_last_view || edits.slide_outline_collapse) {
+    if (doc.format != "pptx" || package.signed_package) return false;
+    auto* rel = Related(model.links, "viewProps");
+    std::string path;
+    if (rel) path = rel->target;
+    else {
+      const std::string dir = package.main.substr(0, package.main.rfind('/') + 1);
+      size_t n = 0;
+      do { path = dir + "viewProps" + (n ? base::NumberToString(n) : "") + ".xml"; ++n; }
+      while (!package.FindPart(path).empty());
+      const std::string xml = "<p:viewPr xmlns:p=\"" + root->uri + "\"/>";
+      if (!package.AddPart(path, xml, "application/vnd.openxmlformats-officedocument.presentationml.viewProps+xml")) return false;
+      auto relpath = package.RelationshipPart(package.main);
+      auto* rels = package.Part(relpath);
+      if (!rels) return false;
+      auto* link = rels->Add("Relationship");
+      n = 1;
+      while (model.links.contains("rId" + base::NumberToString(n))) ++n;
+      link->SetAttr("Id", "rId" + base::NumberToString(n));
+      const bool strict = root->uri.starts_with("http://purl.oclc.org/");
+      link->SetAttr("Type", strict ? "http://purl.oclc.org/ooxml/officeDocument/relationships/viewProps" :
+          "http://schemas.openxmlformats.org/officeDocument/2006/relationships/viewProps");
+      link->SetAttr("Target", "/" + path);
+      model.modified.insert(relpath);
+      model.modified.insert("[Content_Types].xml");
+    }
+    auto* view = package.Part(path);
+    if (!view || !view->Is(P, "viewPr")) return false;
+    if (edits.slide_last_view) view->SetAttr("lastView", *edits.slide_last_view);
+    if (edits.slide_outline_collapse) {
+      const auto [section, collapse] = *edits.slide_outline_collapse;
+      auto target = std::ranges::find_if(doc.slide_by_part, [&](const auto& item) { return item.second == section; });
+      if (target == doc.slide_by_part.end()) return false;
+      Relationships relations;
+      if (!package.ReadLinks(path, relations)) return false;
+      auto* outline = view->First(P, "outlineViewPr");
+      if (!outline) {
+        outline = chart_xml::Element(view, "outlineViewPr", " notesTextViewPr sorterViewPr notesViewPr gridSpacing extLst ");
+        auto* common = outline->Add("cViewPr");
+        auto* scale = common->Add("scale");
+        const std::string drawing = root->uri.starts_with("http://purl.oclc.org/") ?
+            "http://purl.oclc.org/ooxml/drawingml/main" : "http://schemas.openxmlformats.org/drawingml/2006/main";
+        for (const char* axis : {"sx", "sy"}) {
+          auto* fraction = scale->Add(axis);
+          fraction->name = std::string("a:") + axis;
+          fraction->uri = drawing;
+          fraction->SetAttr("xmlns:a", drawing);
+          fraction->SetAttr("n", "1");
+          fraction->SetAttr("d", "1");
+        }
+        auto* origin = common->Add("origin");
+        origin->SetAttr("x", "0");
+        origin->SetAttr("y", "0");
+      }
+      auto* list = outline->First(P, "sldLst");
+      if (!list) list = outline->Add("sldLst", outline->First(P, "extLst"));
+      const std::string ns = root->uri.starts_with("http://purl.oclc.org/") ?
+          "http://purl.oclc.org/ooxml/officeDocument/relationships" : "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+      Node* entry = nullptr;
+      std::string id;
+      for (auto* node : list->All(P, "sld")) {
+        auto it = relations.find(node->Attr("id", Ns::kOfficeRel));
+        if (it != relations.end() && it->second.Is("slide") && it->second.target == target->first) { entry = node; break; }
+      }
+      if (!entry) {
+        for (const auto& [key, link] : relations)
+          if (!link.external && link.Is("slide") && link.target == target->first) { id = key; break; }
+        entry = list->Add("sld");
+        if (id.empty()) {
+          if (!chart_xml::LinkPart(model, path, entry, ns, "slide", target->first)) return false;
+          model.modified.insert("[Content_Types].xml");
+        } else {
+          entry->SetAttr("xmlns:r", ns, "http://www.w3.org/2000/xmlns/");
+          entry->SetAttr("r:id", id, ns);
+        }
+      }
+      entry->SetAttr("collapse", collapse ? "1" : "0");
+    }
+    model.modified.insert(path);
+  }
   if (edits.slide_action && (doc.format != "pptx" || !model.WriteSlideAction(root, *edits.slide_action))) return false;
+  if (!edits.slide_objects.empty() && (doc.format != "pptx" || !model.WriteSlideObjects(edits.slide_objects, replacements))) return false;
   for (const auto& [shape, size] : edits.picture_sizes)
     if (doc.format != "pptx" || !model.WritePictureSize(shape, size)) return false;
+  // Transform around the resized object's center before applying translations.
+  // Connector endpoints receive their slide-space translation separately.
+  std::map<int, gfx::Transform> transform_deltas;
+  for (const auto& transform : edits.slide_transform_edits) {
+    if (doc.format != "pptx" || !model.WriteSlideTransform(transform, transform_deltas[transform.shape])) return false;
+  }
   for (const auto& [shape, offset] : edits.shape_offsets)
     if (doc.format != "pptx" || !model.WriteShapeOffset(shape, offset)) return false;
   for (const auto& [shape, bend] : edits.connector_bends) {
     if (doc.format != "pptx" || !model.WriteConnectorBend(shape, bend)) return false;
     doc.connector_bends.at(shape) = bend;
   }
-  if ((!edits.shape_offsets.empty() || !edits.picture_sizes.empty() || !doc.fitted_slide_sizes.empty() || !edits.connector_bends.empty()) &&
-      !model.WriteSlideConnections(edits.shape_offsets)) return false;
+  if ((!transform_deltas.empty() || !edits.shape_offsets.empty() || !edits.picture_sizes.empty() || !doc.fitted_slide_sizes.empty() || !edits.connector_bends.empty()) &&
+      !model.WriteSlideConnections(edits.shape_offsets, transform_deltas)) return false;
   for (const auto& [shape, fill] : edits.shape_fills) {
     auto outline = edits.shape_outlines.find(shape);
     if (doc.format != "pptx" || !model.WriteShapeStyle(shape, &fill,
@@ -1045,6 +1320,8 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
   for (const auto& [track, size] : edits.track_sizes)
     if (doc.format != "xlsx" || !model.WriteTrackSize(track, size, edits.automatic_track_sizes.contains(track))) return false;
   if (!edits.lookup_arrays.empty() && (doc.format != "xlsx" || !model.WriteLookupArrays(edits))) return false;
+  if (edits.table_appearance && (doc.format != "xlsx" || !model.SetTableAppearance(*edits.table_appearance))) return false;
+  if (edits.new_sheet_table && (doc.format != "xlsx" || !model.CreateSheetTable(*edits.new_sheet_table))) return false;
   if (edits.extend_table) {
     const auto [sheet, at] = *edits.extend_table;
     if (doc.format != "xlsx") return false;
@@ -1064,17 +1341,22 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
   const bool filter_changed = edits.filter && (!edits.filter->reapply_sort || !model.modified.empty());
   const bool reordered = edits.sheet_action && (edits.sheet_action->kind == DocumentEdits::SheetAction::Kind::kMove ||
       edits.sheet_action->kind == DocumentEdits::SheetAction::Kind::kRename);
-  const bool package_recalculation = filter_changed || edits.extend_table || reordered ||
+  const bool package_recalculation = filter_changed || edits.new_sheet_table || edits.extend_table || reordered ||
+      (edits.sheet_action && edits.sheet_action->kind == DocumentEdits::SheetAction::Kind::kCustomView) ||
       (edits.refresh_pivots && !model.modified.empty());
   if (doc.format == "xlsx" && (edits.save_completed_calculation || !edits.blocks.empty() ||
       !edits.lookup_arrays.empty() || package_recalculation) &&
-      !model.FinishWorkbook(edits.save_completed_calculation && !package_recalculation)) return false;
+      !model.FinishWorkbook(edits.save_completed_calculation && !package_recalculation,
+                            std::ranges::any_of(edits.lookup_arrays, [](const auto& item) { return item.second.sequence.has_value(); }))) return false;
   if (doc.format == "xlsx" && !model.WriteChartCaches(edits)) return false;
-  if (edits.list_validation && (doc.format != "xlsx" || !model.WriteListValidation(*edits.list_validation))) return false;
+  if (edits.conditional_edit && (doc.format != "xlsx" || !model.WriteConditional(*edits.conditional_edit))) return false;
+  if (edits.validation_edit && (doc.format != "xlsx" || !model.WriteValidation(*edits.validation_edit))) return false;
   if (edits.freeze_panes && (doc.format != "xlsx" || !model.WriteFreezePanes(*edits.freeze_panes))) return false;
-  if (edits.sheet_chart && (doc.format != "xlsx" || !model.WriteSheetChart(*edits.sheet_chart))) return false;
+  if (!edits.word_body_edits.empty() && (doc.format != "docx" || !model.WriteWordBodyEdits(edits.word_body_edits, replacements))) return false;
+  if (edits.sheet_chart && (doc.format != "xlsx" || !model.WriteSheetChart(*edits.sheet_chart, replacements))) return false;
   for (const auto& workbook : edits.chart_workbooks)
     if ((doc.format != "pptx" && !doc.can_edit_word_charts) || !WriteChartWorkbook(package, workbook, replacements)) return false;
+  if (!package.unsupported_part.empty()) return false;
   for (const auto& path : model.modified)
     replacements.emplace(path, package.xml.at(path)->Serialize());
   return true;

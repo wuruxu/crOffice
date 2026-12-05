@@ -3,6 +3,7 @@
 #include "crOffice/engine/model.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 
 #include "base/json/json_writer.h"
@@ -246,6 +247,13 @@ class RangeOperation {
         if (table.sheet != sheet_) continue;
         auto item = Headers(table.range, table.range.first.row + table.headers, table.range.last.row - table.totals,
                             table.column_names);
+        auto row = [&](int number, int count) {
+          return count ? base::Value(Address({{number, table.range.first.column}, {number + count - 1, table.range.last.column}})) : base::Value();
+        };
+        item.Set("header", row(table.range.first.row, table.headers));
+        item.Set("totals", row(table.range.last.row + 1 - table.totals, table.totals));
+        item.Set("style", base::DictValue().Set("name", table.style_name).Set("showRowStripes", table.striped_rows)
+            .Set("showColumnStripes", table.striped_columns).Set("showFirstColumn", table.first_column).Set("showLastColumn", table.last_column));
         item.Set("name", table.display_name);
         tables.Append(std::move(item));
       }
@@ -255,6 +263,7 @@ class RangeOperation {
     const auto parsed = addr ? CellRange::Parse(*addr) : std::nullopt;
     if (!parsed) return Fail("Expected an A1 range.");
     const CellRange range = *parsed;
+    if (op == "excelCurrentRegion") return CurrentRegion(range);
     if (op == "excelAggregateRange") {
       if (range.first != range.last) return Fail("Choose a single aggregate destination cell.");
       const auto source = model_.SuggestAggregateRange(sheet_, range.first);
@@ -263,19 +272,9 @@ class RangeOperation {
     if (op == "excelHeaders") {
       const auto header = req_.FindInt("headerRow").value_or(range.first.row);
       if (header < range.first.row || header > range.last.row) return Fail("Header row is outside the range.");
-      std::vector<std::u16string> names(range.Width());
-      size_t payload = 0;
-      if (!model_.VisitSheetCells(sheet_, {{header, range.first.column}, {header, range.last.column}},
-          [&](const Block& cell) {
-            const auto value = ValueOf(model_, cell);
-            if (!value) return false;
-            if (auto* s = std::get_if<std::u16string>(&*value)) {
-              names[cell.column - range.first.column] = *s;
-              payload += s->size();
-            }
-            return payload <= kPayloadLimit / 2;
-          })) return Fail("Cannot read headers.");
-      return base::Value(Headers(range, header + 1, range.last.row, names));
+      auto names = ReadExcelHeaders(model_, sheet_, {{header, range.first.column}, {header, range.last.column}});
+      if (!names) return Fail("Cannot read headers.");
+      return base::Value(Headers(range, header + 1, range.last.row, *names));
     }
     if (op == "excelMergedAreas") {
       base::ListValue areas;
@@ -420,6 +419,7 @@ class RangeOperation {
   }
 
   Result Query(CellRange range);
+  Result CurrentRegion(CellRange range);
   Result CrossTab(CellRange range);
   Result AdjustDecimals(CellRange range);
   Result ConditionalFormats(CellRange range);
@@ -438,6 +438,46 @@ class RangeOperation {
   std::u16string& summary_;
   std::string& error_;
 };
+
+Result RangeOperation::CurrentRegion(CellRange range) {
+  // Probe indexed bands, stopping at the first completely empty row or column.
+  // A later expansion on the other axis can expose a new neighbor.
+  auto expand = [&](bool rows, bool forward) {
+    int& edge = rows ? (forward ? range.last.row : range.first.row) :
+                       (forward ? range.last.column : range.first.column);
+    const int limit = rows ? (forward ? 1048576 : 1) : (forward ? 16383 : 0);
+    const int step = forward ? 1 : -1;
+    while (edge != limit) {
+      constexpr int kBand = 64;
+      std::array<bool, kBand> occupied{};
+      const int count = std::min(kBand, std::abs(limit - edge));
+      CellRange band = range;
+      (rows ? band.first.row : band.first.column) = edge + (forward ? 1 : -count);
+      (rows ? band.last.row : band.last.column) = edge + (forward ? count : -1);
+      int found = 0;
+      if (!model_.VisitSheetCells(sheet_, band, [&](const Block& cell) {
+            const int offset = ((rows ? cell.row : cell.column) - edge) * step - 1;
+            if (HasExcelRowData(cell) && !occupied[offset]) {
+              occupied[offset] = true;
+              ++found;
+            }
+            return found != count;
+          }) && found != count) return false;
+      int contiguous = 0;
+      while (contiguous < count && occupied[contiguous]) ++contiguous;
+      edge += step * contiguous;
+      if (contiguous < count) break;
+    }
+    return true;
+  };
+  CellRange before;
+  do {
+    before = range;
+    if (!expand(true, false) || !expand(true, true) || !expand(false, false) || !expand(false, true))
+      return Fail("Cannot read the current region.");
+  } while (range != before);
+  return base::Value(Address(range));
+}
 
 Result RangeOperation::AdjustDecimals(CellRange range) {
   const auto delta = req_.FindInt("delta");
@@ -739,8 +779,15 @@ Result RangeOperation::DataValidation(CellRange range) {
     if (exceeded) return Fail("The validation choice list exceeds the script limit.");
     if (complete && resolved) choices = base::Value(std::move(items));
   }
-  return base::Value(base::DictValue().Set("type", rule->type_name).Set("allowBlank", rule->allow_blank)
-      .Set("choices", std::move(choices)));
+  base::DictValue result;
+  result.Set("type", rule->type_name);
+  result.Set("allowBlank", rule->allow_blank);
+  result.Set("choices", std::move(choices));
+  const bool between = rule->type != CellValidation::Type::kAny && (rule->comparison == "between" || rule->comparison == "notBetween");
+  result.Set("operator", rule->comparison.empty() ? base::Value() : base::Value(rule->comparison));
+  result.Set("minimum", between && !rule->first_ref && rule->lower_expression.empty() ? base::Value(rule->first) : base::Value());
+  result.Set("maximum", between && !rule->second_ref && rule->upper_expression.empty() ? base::Value(rule->second) : base::Value());
+  return base::Value(std::move(result));
 }
 
 Result RangeOperation::Search(CellRange range, bool replace) {
@@ -856,6 +903,22 @@ Result RangeOperation::Copy(CellRange destination) {
 }
 
 }  // namespace
+
+std::optional<std::vector<std::u16string>> ReadExcelHeaders(const OfficeDocument& model, size_t sheet, CellRange header) {
+  if (!header.IsValid() || header.Height() != 1) return {};
+  std::vector<std::u16string> names(header.Width());
+  size_t payload = 0;
+  if (!model.VisitSheetCells(sheet, header, [&](const Block& cell) {
+        const auto value = ValueOf(model, cell);
+        if (!value) return false;
+        if (auto* text = std::get_if<std::u16string>(&*value)) {
+          names[cell.column - header.first.column] = *text;
+          payload += text->size();
+        }
+        return payload <= kPayloadLimit / 2;
+      })) return {};
+  return names;
+}
 
 std::optional<SheetOperand> ExcelKeyValue(const OfficeDocument& model, const Block& cell) {
   if (IsLiteralText(model, cell)) return cell.CellValueText();

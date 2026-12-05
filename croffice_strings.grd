@@ -94,6 +94,7 @@
       <include name="IDR_CROFFICE_TOOL_DECREASE_DECIMALS" file="icons/elementary/numberformatdecdecimals.svg" type="BINDATA" />
       <include name="IDR_CROFFICE_TOOL_ALIGN_TO_SLIDE" file="icons/elementary/objectalignleft.svg" type="BINDATA" />
       <include name="IDR_CROFFICE_SDK_CATALOG" file="script/sdk.json" type="BINDATA" />
+      <include name="IDR_CROFFICE_CHART_ICONS" file="icons/chart_brands.json" type="BINDATA" />
     </includes>
     <messages first_id="31000">
       <message name="IDS_CROFFICE_OPEN" desc="Office editor: open">Open…</message>
@@ -109,6 +110,7 @@
       <message name="IDS_CROFFICE_SLIDE" desc="Office editor: slide">Slide</message>
       <message name="IDS_CROFFICE_OPENING" desc="Office editor: opening">Opening…</message>
       <message name="IDS_CROFFICE_SAVING" desc="Office editor: saving">Saving…</message>
+      <message name="IDS_CROFFICE_REQUIRED_MARKUP" desc="Open error shown with the name of the OOXML part requiring an unsupported feature">This document part requires an unsupported feature.</message>
       <message name="IDS_CROFFICE_OPEN_TOO_DEEP" desc="Document opening error when XML nesting exceeds the parser limit">This document exceeds the supported XML nesting depth.</message>
       <message name="IDS_CROFFICE_OPEN_ERROR" desc="Office editor: open error">Could not open the Office document.</message>
       <message name="IDS_CROFFICE_SAVE_ERROR" desc="Office editor: save error">Could not save the document.</message>
@@ -199,13 +201,11 @@
       <message name="IDS_CROFFICE_WARN_CELL" desc="Spreadsheet cell validation">This value breaks the cell’s rule. Keep it anyway?</message>
       <message name="IDS_CROFFICE_INFO_CELL" desc="Spreadsheet cell validation">This value differs from the suggested input.</message>
       <message name="IDS_CROFFICE_KEEP_VALUE" desc="Spreadsheet cell validation">Keep value</message>
-      <message name="IDS_CROFFICE_RUN_SCRIPT" desc="Document script file chooser title">Run script</message>
       <message name="IDS_CROFFICE_SCRIPT_ARGUMENT" desc="Word script diagnostic">Check the arguments passed to the script operation.</message>
       <message name="IDS_CROFFICE_SCRIPT_TABLE_ANCHOR" desc="Word table insertion requires an editable body paragraph">Place the cursor in an editable body paragraph before inserting a table.</message>
       <message name="IDS_CROFFICE_SCRIPT_READ_ONLY" desc="Word script diagnostic">The script tried to edit protected content.</message>
       <message name="IDS_CROFFICE_SCRIPT_RANGE" desc="Word script diagnostic">The text range has changed. Get a new range and try again.</message>
       <message name="IDS_CROFFICE_SCRIPT_FAILED" desc="Word script error">The script could not be applied.</message>
-      <message name="IDS_CROFFICE_SCRIPT_STALE" desc="Word script target changed">The document or selection changed. Run the script again.</message>
       <message name="IDS_CROFFICE_STRIKE" desc="Toggle strikethrough on the selected text">Strikethrough</message>
       <message name="IDS_CROFFICE_HIGHLIGHT" desc="Apply the last highlight color or choose a highlight color">Text Highlight</message>
       <message name="IDS_CROFFICE_ALIGN_JUSTIFIED" desc="Justify command">Justify</message>
@@ -254,7 +254,14 @@
       <message name="IDS_CROFFICE_FIT_SLIDE" desc="Fit and center the whole slide in the editing viewport">Fit slide to window</message>
       <message name="IDS_CROFFICE_PLAY_FROM_SLIDE" desc="Thumbnail context menu action that starts playback at this exact slide">Start slide show from this slide</message>
       <message name="IDS_CROFFICE_CODEX_TITLE" desc="Codex panel title" translateable="false">Codex</message>
+      <message name="IDS_CROFFICE_CODEX_RESIZE_INPUT" desc="Tooltip and accessible name of the horizontal handle above the Codex input box">Drag to resize the input box. Double-click to restore its default height.</message>
       <message name="IDS_CROFFICE_CODEX_SEND" desc="Codex editing conversation">Send</message>
+      <message name="IDS_CROFFICE_CODEX_LOCAL_COMMAND" desc="Local shell activity in the Codex conversation">Local command</message>
+      <message name="IDS_CROFFICE_CODEX_WEB_SEARCH" desc="Online search activity in the Codex conversation">Web search</message>
+      <message name="IDS_CROFFICE_ICON_MISSING" desc="Interactive chart icon selection">Ready to apply: <ph name="COUNT">$1<ex>5</ex></ph>. Missing icon: <ph name="CATEGORY">$2<ex>Snapchat</ex></ph>.</message>
+      <message name="IDS_CROFFICE_ICON_APPLY" desc="Interactive chart icon selection">Apply available icons</message>
+      <message name="IDS_CROFFICE_ICON_CHOOSE" desc="Interactive chart icon selection">Choose image…</message>
+      <message name="IDS_CROFFICE_ICON_INVALID" desc="Interactive chart icon selection">Choose a valid PNG or JPEG (up to 4 MiB and 16 megapixels per image, 32 MiB total).</message>
       <message name="IDS_CROFFICE_CODEX_APPLYING" desc="Codex editing conversation">Applying edit…</message>
       <message name="IDS_CROFFICE_CODEX_CANCELLED" desc="Codex editing conversation">Edit cancelled.</message>
       <message name="IDS_CROFFICE_CODEX_DRAFT_CREATED" desc="Codex editing conversation">New document created.</message>
@@ -401,6 +408,47 @@
       <message name="IDS_CROFFICE_AI_MARKER" desc="Badge on the editing assistant's visual cursor">✦ AI</message>
       <message name="IDS_CROFFICE_AI_VISIBLE_EDITS" desc="Number of visible Word changes highlighted after an AI edit">AI · New rows: <ph name="rows">$1<ex>2</ex></ph> · Edited cells: <ph name="cells">$2<ex>2</ex></ph> · Paragraphs: <ph name="paragraphs">$3<ex>0</ex></ph></message>
       <message name="IDS_CROFFICE_NOTE_UPDATE_FAILED" desc="Error when saving a footnote, endnote, or speaker note">Could not update the note.</message>
+      <message name="IDS_CROFFICE_NOTES_PAGE" desc="PowerPoint notes page">Notes page</message>
+      <message name="IDS_CROFFICE_PRINT_NOTES_PAGE" desc="PowerPoint notes page">Print notes page</message>
+      <message name="IDS_CROFFICE_PRINT_NOTES_FAILED" desc="PowerPoint notes page">Could not print the notes page.</message>
+      <message name="IDS_CROFFICE_PRINT_SHEET" desc="Document printing">Print worksheet</message>
+      <message name="IDS_CROFFICE_PRINT_NOTES_PAGES" desc="PowerPoint printing">Print notes pages</message>
+      <message name="IDS_CROFFICE_PRINT_HANDOUTS" desc="PowerPoint printing">Print handouts</message>
+      <message name="IDS_CROFFICE_SLIDES_PER_PAGE" desc="PowerPoint printing">Slides per page</message>
+      <message name="IDS_CROFFICE_SLIDE_RANGE" desc="PowerPoint printing">Slide range</message>
+      <message name="IDS_CROFFICE_HANDOUT_THREE" desc="Document printing">Print handouts (3 slides per page)</message>
+      <message name="IDS_CROFFICE_HANDOUT_SIX" desc="Document printing">Print handouts (6 slides per page)</message>
+      <message name="IDS_CROFFICE_PRINT_FAILED" desc="Document printing">Could not print the document.</message>
+      <message name="IDS_CROFFICE_AI_SETTINGS" meaning="Codex AI settings" desc="Codex settings page">AI</message>
+      <message name="IDS_CROFFICE_CODEX_MODEL" meaning="Codex AI settings" desc="Codex settings page">Codex model</message>
+      <message name="IDS_CROFFICE_CODEX_EFFORT" meaning="Codex AI settings" desc="Codex settings page">Reasoning effort</message>
+      <message name="IDS_CROFFICE_CODEX_DEFAULT" meaning="Codex AI settings" desc="Codex settings page">Default</message>
+      <message name="IDS_CROFFICE_CODEX_MODELS_LOADING" meaning="Codex AI settings" desc="Codex settings page">Loading Codex models…</message>
+      <message name="IDS_CROFFICE_CODEX_MODELS_UNAVAILABLE" meaning="Codex AI settings" desc="Codex settings page">Could not load the Codex model list.</message>
+      <message name="IDS_CROFFICE_EFFORT_NONE" meaning="Codex AI settings" desc="Codex settings page">None</message>
+      <message name="IDS_CROFFICE_EFFORT_MINIMAL" meaning="Codex AI settings" desc="Codex settings page">Minimal</message>
+      <message name="IDS_CROFFICE_EFFORT_LOW" meaning="Codex AI settings" desc="Codex settings page">Low</message>
+      <message name="IDS_CROFFICE_EFFORT_MEDIUM" meaning="Codex AI settings" desc="Codex settings page">Medium</message>
+      <message name="IDS_CROFFICE_EFFORT_HIGH" meaning="Codex AI settings" desc="Codex settings page">High</message>
+      <message name="IDS_CROFFICE_EFFORT_EXTRA_HIGH" meaning="Codex AI settings" desc="Codex settings page">Extra high</message>
+      <message name="IDS_CROFFICE_EFFORT_MAX" meaning="Codex AI settings" desc="Codex settings page">Maximum</message>
+      <message name="IDS_CROFFICE_EFFORT_ULTRA" meaning="Codex AI settings" desc="Codex settings page">Ultra</message>
+      <message name="IDS_CROFFICE_MENTION_EMPTY" desc="Document mention in the Codex composer">No matching open documents</message>
+      <message name="IDS_CROFFICE_MENTION_UNAVAILABLE" desc="Document mention in the Codex composer">The referenced document is unavailable. Remove the mention and choose an open document.</message>
+      <message name="IDS_CROFFICE_OPEN_READ_ONLY" desc="Office document command">Open as read-only?</message>
+      <message name="IDS_CROFFICE_READ_ONLY" desc="Office document command">Read-only</message>
+      <message name="IDS_CROFFICE_SLIDE_SORTER" desc="Office document command">Slide sorter</message>
+      <message name="IDS_CROFFICE_READ_ONLY_DESTINATION" desc="Office document command">Choose a different file to save your changes.</message>
+      <message name="IDS_CROFFICE_OUTLINE_VIEW" desc="Presentation view command">Outline view</message>
+      <message name="IDS_CROFFICE_CUSTOM_VIEWS" desc="Workbook view command">Custom views</message>
+      <message name="IDS_CROFFICE_OBJECT_CHART" desc="Document chart object in the mention list">Chart</message>
+      <message name="IDS_CROFFICE_OBJECT_MENTION_EMPTY" desc="Object mention in the Codex composer">No matching objects</message>
+      <message name="IDS_CROFFICE_OBJECT_MENTION_STALE" desc="Object mention in the Codex composer">The referenced object is unavailable here. Remove its mention and choose it again.</message>
+      <message name="IDS_CROFFICE_WORD_COUNT" desc="Word document statistics">Word count</message>
+      <message name="IDS_CROFFICE_COUNT_NOTES" desc="Word document statistics">Include footnotes and endnotes</message>
+      <message name="IDS_CROFFICE_COUNT_WORDS" desc="Word document statistics">Words</message>
+      <message name="IDS_CROFFICE_COUNT_CHARACTERS" desc="Word document statistics">Characters without spaces</message>
+      <message name="IDS_CROFFICE_COUNT_WITH_SPACES" desc="Word document statistics">Characters with spaces</message>
     </messages>
   </release>
 </grit>

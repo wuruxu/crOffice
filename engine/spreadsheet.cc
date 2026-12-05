@@ -1,4 +1,5 @@
 #include "crOffice/engine/model.h"
+#include "crOffice/engine/chart_xml.h"
 
 #include "base/base64.h"
 #include "base/command_line.h"
@@ -10,6 +11,7 @@
 #include "base/strings/stringprintf.h"
 
 #include "ui/gfx/color_utils.h"
+#include "ui/gfx/font_list.h"
 
 #include "base/i18n/case_conversion.h"
 #include "base/i18n/string_compare.h"
@@ -252,6 +254,7 @@ void ReadFilterVisibility(OfficeDocument& doc, size_t sheet, Node* filter, const
     if (!range->IsValid()) return;
   }
   auto& saved = doc.worksheet_styles[sheet].filters.emplace_back(WorksheetStyles::Filter{*range, part});
+  saved.worksheet_filter = filter->parent && filter->parent->Is(S, "worksheet");
   auto* state = First(filter, S, "sortState");
   if (!state && filter->parent) state = filter->parent->First(S, "sortState");
   if (state && !SheetFlag(state, "columnSort")) {
@@ -621,6 +624,7 @@ void ReadSheetNotes(Package& package, const Relationships& links, Node* workshee
 
 struct SheetColors {
   raw_ptr<Node> scheme = nullptr;
+  raw_ptr<Node> fonts = nullptr;
   std::vector<Node*> palette;
   explicit SheetColors(Model& model) {
     auto* link = Related(model.links, "styles");
@@ -628,7 +632,7 @@ struct SheetColors {
     if (auto* theme = Related(model.links, "theme")) {
       auto* elements = First(model.package->Part(theme->target), A, "themeElements");
       scheme = First(elements, A, "clrScheme");
-      auto* fonts = First(elements, A, "fontScheme");
+      fonts = First(elements, A, "fontScheme");
       model.doc->header_body_font = Attr(First(First(fonts, A, "minorFont"), A, "latin"), "typeface");
       model.doc->header_heading_font = Attr(First(First(fonts, A, "majorFont"), A, "latin"), "typeface");
     }
@@ -671,27 +675,27 @@ struct SheetColors {
         colors[row][slot] = {Theme(slot, tints[row]), SheetThemeColor{slot, tints[row]}};
     }
   }
+  std::optional<uint32_t> Indexed(size_t index, double tint = 0) const {
+    constexpr std::array defaults{
+        "000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF",
+        "000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF",
+        "800000", "008000", "000080", "808000", "800080", "008080", "C0C0C0", "808080",
+        "9999FF", "993366", "FFFFCC", "CCFFFF", "660066", "FF8080", "0066CC", "CCCCFF",
+        "000080", "FF00FF", "FFFF00", "00FFFF", "800080", "800000", "008080", "0000FF",
+        "00CCFF", "CCFFFF", "CCFFCC", "FFFF99", "99CCFF", "FF99CC", "CC99FF", "FFCC99",
+        "3366FF", "33CCCC", "99CC00", "FFCC00", "FF9900", "FF6600", "666699", "969696",
+        "003366", "339966", "003300", "333300", "993300", "993366", "333399", "333333"};
+    if (index < palette.size()) return Tinted(palette[index]->Attr("rgb"), tint);
+    if (palette.empty() && index < defaults.size()) return Tinted(defaults[index], tint);
+    return {};
+  }
   std::optional<uint32_t> operator()(Node* n) const {
     if (!n) return {};
     const double tint = ParseSheetNumber(n->Attr("tint")).value_or(0);
     size_t index;
     if (base::StringToSizeT(n->Attr("theme"), &index)) return Theme(index, tint);
-    auto value = n->Attr("rgb");
-    if (base::StringToSizeT(n->Attr("indexed"), &index)) {
-      constexpr std::array defaults{
-          "000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF",
-          "000000", "FFFFFF", "FF0000", "00FF00", "0000FF", "FFFF00", "FF00FF", "00FFFF",
-          "800000", "008000", "000080", "808000", "800080", "008080", "C0C0C0", "808080",
-          "9999FF", "993366", "FFFFCC", "CCFFFF", "660066", "FF8080", "0066CC", "CCCCFF",
-          "000080", "FF00FF", "FFFF00", "00FFFF", "800080", "800000", "008080", "0000FF",
-          "00CCFF", "CCFFFF", "CCFFCC", "FFFF99", "99CCFF", "FF99CC", "CC99FF", "FFCC99",
-          "3366FF", "33CCCC", "99CC00", "FFCC00", "FF9900", "FF6600", "666699", "969696",
-          "003366", "339966", "003300", "333300", "993300", "993366", "333399", "333333"};
-      if (index < palette.size()) value = palette[index]->Attr("rgb");
-      else if (palette.empty() && index < defaults.size()) value = defaults[index];
-      else return {};
-    }
-    return Tinted(value, tint);
+    if (base::StringToSizeT(n->Attr("indexed"), &index)) return Indexed(index, tint);
+    return Tinted(n->Attr("rgb"), tint);
   }
 };
 
@@ -712,6 +716,9 @@ void ReadSheetRun(Node* t, Run& run, const SheetColors& rgb) {
   if (auto* i = props->First(S, "i")) run.sheet_italic = SheetFlag(i, "val", true);
   if (auto* u = props->First(S, "u")) run.sheet_underline = ReadUnderline(u);
   if (auto* strike = props->First(S, "strike")) run.sheet_strike = SheetFlag(strike, "val", true);
+  auto align = Attr(props->First(S, "vertAlign"), "val");
+  if (align == "superscript") run.baseline = Run::Baseline::kSuperscript;
+  if (align == "subscript") run.baseline = Run::Baseline::kSubscript;
   run.family = Attr(props->First(S, "rFont"), "val");
   if (auto pts = ParseSheetNumber(Attr(props->First(S, "sz"), "val")))
     run.size = static_cast<int>(std::clamp(*pts, 1., 409.) * 4 / 3 + .5);
@@ -1042,6 +1049,7 @@ DifferentialStyle ReadDifferentialStyle(Node* item, const SheetColors& rgb, Fill
   if (auto* align = item->First(S, "alignment")) {
     style.horizontal = align->Attr("horizontal");
     style.vertical = align->Attr("vertical");
+    if (!align->Attr("justifyLastLine").empty()) style.justify_last_line = SheetFlag(align, "justifyLastLine");
     if (!align->Attr("wrapText").empty()) style.wrap = SheetFlag(align, "wrapText");
   }
   if (auto* border = item->First(S, "border")) {
@@ -1114,9 +1122,11 @@ bool ReadCellStyles(Model& model, const SheetColors& rgb) {
       auto* alignment = xf->First(S, "alignment");
       if (!SheetFlag(xf, "applyAlignment", alignment && !parent))
         alignment = SheetFlag(parent, "applyAlignment", true) ? First(parent, S, "alignment") : nullptr;
+      style.indent = Units(Attr(alignment, "indent"), 1, 0, 0, 250);
       style.reading_order = Units(Attr(alignment, "readingOrder"), 1, 0, 0, 2);
       style.horizontal = Attr(alignment, "horizontal");
       style.vertical = Attr(alignment, "vertical");
+      if (!Attr(alignment, "justifyLastLine").empty()) style.justify_last_line = SheetFlag(alignment, "justifyLastLine");
       style.wrap_text = SheetFlag(alignment, "wrapText");
       style.explicit_wrap = !Attr(alignment, "wrapText").empty();
       style.shrink_to_fit = SheetFlag(alignment, "shrinkToFit");
@@ -1185,6 +1195,7 @@ bool ReadCellStyles(Model& model, const SheetColors& rgb) {
         if (!xf.font_name.empty()) entry.style.font_family = xf.font_name;
         entry.style.underline = xf.underline;
         entry.style.strike = xf.strike;
+        entry.style.justify_last_line = xf.justify_last_line;
         entry.style.wrap = xf.wrap_text;
         entry.style.vertical = std::move(xf.vertical);
         entry.style.horizontal = std::move(xf.horizontal);
@@ -1211,7 +1222,8 @@ void ReadSheetDrawings(Model& model, Node* worksheet, const std::string& path, s
   auto members = [&](auto& visit, Node* parent, auto&& yield) -> void {
     if (!parent) return;
     for (auto& item : parent->children) {
-      if (IsAlternate(*item)) visit(visit, SelectBranch(*item, &*model.package, &assets), yield);
+      if (item->process_content) visit(visit, item.get(), yield);
+      else if (IsAlternate(*item)) visit(visit, SelectBranch(*item, &*model.package, &assets), yield);
       else if (item->uri == root->uri) yield(item.get());
     }
   };
@@ -1350,18 +1362,21 @@ void ReadSheetDrawings(Model& model, Node* worksheet, const std::string& path, s
       if (frame) {
         auto* data = First(First(frame, A, "graphic"), A, "graphicData");
         auto* reference_node = ChartReference(data);
-        d.picture.chart = ReadChart(model, assets, reference_node, [&](Node* fill, size_t accent) {
+        auto chart = ReadChart(model, assets, reference_node, [&](Node* fill, size_t accent) {
           if (fill) return paint(fill);
           auto color = colors.Theme(4 + accent);
           return color ? std::optional(SK_ColorBLACK | *color) : std::nullopt;
         }, colors.scheme, nullptr, section);
-        if (!d.picture.chart) continue;
+        if (!chart) continue;
+        chart->can_set_category_icons &= !SheetFlag(worksheet->First(S, "sheetProtection"), "objects");
+        d.picture.chart = std::move(chart);
         d.chart_id = Attr(nv, "id");
         if (reference_node->Is(Ns::kChart, "chart")) {
           const auto& part = assets.at(reference_node->Attr("id", Ns::kOfficeRel)).target;
-          if (auto* bars = WorksheetColumnBars(First(model.package->Part(part), Ns::kChart, "chart"))) {
+          if (auto* bars = EditableChartGroup(First(model.package->Part(part), Ns::kChart, "chart"))) {
             const auto grouping = Attr(bars->First(Ns::kChart, "grouping"), "val");
-            if (grouping == "stacked") d.chart_type = SheetDrawing::ChartType::kStackedColumn;
+            if (bars->Is(Ns::kChart, "pieChart")) d.chart_type = SheetDrawing::ChartType::kPie;
+            else if (grouping == "stacked") d.chart_type = SheetDrawing::ChartType::kStackedColumn;
             else if (grouping == "clustered" || grouping.empty()) d.chart_type = SheetDrawing::ChartType::kClusteredColumn;
           }
         }
@@ -1402,7 +1417,15 @@ void ReadSheetDrawings(Model& model, Node* worksheet, const std::string& path, s
           auto* theme = First(style, A, ref);
           return paint(direct ? direct : !First(pr, A, "noFill") && Attr(theme, "idx") != "0" ? theme : nullptr);
         };
-        d.fill = color(props, "fillRef");
+        if (auto* gradient = First(props, A, "gradFill")) {
+          geometry->gradient = ReadDrawingGradient(gradient, paint);
+        } else if (auto* pattern = First(props, A, "pattFill")) {
+          geometry->pattern_fill = DrawingPattern(pattern->Attr("prst"),
+              paint(First(pattern, A, "fgClr")).value_or(SK_ColorBLACK),
+              paint(First(pattern, A, "bgClr")).value_or(SK_ColorWHITE));
+        } else {
+          d.fill = color(props, "fillRef");
+        }
         d.light_direction = DrawingLightDirection(props);
         auto* bevel = First(First(props, A, "sp3d"), A, "bevelT");
         if (Attr(bevel, "prst") == "coolSlant")
@@ -1426,29 +1449,64 @@ void ReadSheetDrawings(Model& model, Node* worksheet, const std::string& path, s
         d.vertical = Attr(bp, "anchor");
         d.wrap_text = Attr(bp, "wrap") != "none";
         d.text_overflow = ReadTextOverflow(bp).value_or(TextOverflow::kOverflow);
+        auto apply_font = [&](Node* properties, Run& run) {
+          if (!properties) return;
+          auto inherit = [](std::string value, std::string& target) {
+            if (!value.empty()) target = std::move(value);
+          };
+          inherit(Attr(First(properties, A, "latin"), "typeface"), run.family);
+          inherit(Attr(First(properties, A, "ea"), "typeface"), run.east_asian_family);
+          inherit(Attr(First(properties, A, "cs"), "typeface"), run.complex_family);
+          inherit(properties->Attr("lang"), run.language);
+          inherit(properties->Attr("altLang"), run.east_asian_language);
+          run.size = Units(properties->Attr("sz"), 75, run.size, 1, 512);
+          run.bold = SheetFlag(properties, "b", run.bold);
+          run.italic = SheetFlag(properties, "i", run.italic);
+          if (auto underline = properties->Attr("u"); !underline.empty())
+            run.sheet_underline = underline == "none" ? SheetUnderline::kNone : SheetUnderline::kSingle;
+          if (auto* fill = First(properties, A, "solidFill")) run.rgb = paint(fill);
+          else if (First(properties, A, "noFill")) run.rgb = SK_ColorTRANSPARENT;
+        };
+        auto* list = First(body, A, "lstStyle");
+        Run default_font;
+        default_font.size = 15;
+        default_font.drawing_text = true;
+        auto* font_ref = First(style, A, "fontRef");
+        const auto index = Attr(font_ref, "idx");
+        if (index == "major" || index == "minor") {
+          const std::string prefix = index == "major" ? "+mj-" : "+mn-";
+          default_font.family = prefix + "lt";
+          default_font.east_asian_family = prefix + "ea";
+          default_font.complex_family = prefix + "cs";
+        }
+        default_font.rgb = paint(font_ref);
+        apply_font(First(First(list, A, "defPPr"), A, "defRPr"), default_font);
         if (body) for (auto* para : body->All(A, "p")) {
           if (!d.paragraphs.empty()) d.runs.emplace_back().text = u"\n";
           auto* paragraph_props = First(para, A, "pPr");
+          const auto level = Units(Attr(paragraph_props, "lvl"), 1, 0, 0, 8);
+          auto* level_props = First(list, A, "lvl" + std::to_string(level + 1) + "pPr");
+          Run paragraph_font = default_font;
+          apply_font(First(level_props, A, "defRPr"), paragraph_font);
+          apply_font(First(paragraph_props, A, "defRPr"), paragraph_font);
           auto alignment = Attr(paragraph_props, "algn");
           if (alignment.empty()) {
-            const auto level = Units(Attr(paragraph_props, "lvl"), 1, 0, 0, 8);
-            auto* list = First(body, A, "lstStyle");
-            alignment = Attr(First(list, A, "lvl" + std::to_string(level + 1) + "pPr"), "algn");
+            alignment = Attr(level_props, "algn");
             if (alignment.empty()) alignment = Attr(First(list, A, "defPPr"), "algn");
           }
           auto& paragraph = d.paragraphs.emplace_back(d.runs.size(), d.runs.size(), std::move(alignment));
           for (const auto& item : para->children) {
-            if (item->Is(A, "br")) { d.runs.emplace_back().text = u"\n"; continue; }
-            if (!item->Is(A, "r")) continue;
-            auto& run = d.runs.emplace_back();
-            run.text = base::UTF8ToUTF16(Value(First(item.get(), A, "t")));
-            auto* rp = First(item.get(), A, "rPr");
-            run.family = Attr(First(rp, A, "latin"), "typeface");
-            run.size = Units(Attr(rp, "sz"), 75, 15, 1, 512);
-            run.bold = SheetFlag(rp, "b");
-            run.italic = SheetFlag(rp, "i");
-            if (!Attr(rp, "u").empty() && Attr(rp, "u") != "none") run.sheet_underline = SheetUnderline::kSingle;
-            run.rgb = paint(First(rp, A, "solidFill"));
+            const bool line_break = item->Is(A, "br");
+            if (!line_break && !item->Is(A, "r")) continue;
+            auto& run = d.runs.emplace_back(paragraph_font);
+            run.text = line_break ? u"\n" : base::UTF8ToUTF16(Value(First(item.get(), A, "t")));
+            apply_font(First(item.get(), A, "rPr"), run);
+            ResolveDrawingFonts(colors.fonts, run.language, run.east_asian_language, run);
+          }
+          if (d.text_link && d.runs.size() == paragraph.first_run) {
+            auto& run = d.runs.emplace_back(paragraph_font);
+            apply_font(First(para, A, "endParaRPr"), run);
+            ResolveDrawingFonts(colors.fonts, run.language, run.east_asian_language, run);
           }
           paragraph.end_run = d.runs.size();
         }
@@ -1567,6 +1625,11 @@ void ReadPrintPage(Package& package, const std::string& path, Node* worksheet, c
                    WorksheetStyles::PrintPage& page) {
   auto* setup = worksheet->First(S, "pageSetup");
   auto* options = worksheet->First(S, "printOptions");
+  auto dpi = [&](std::string_view axis) {
+    unsigned value;
+    return base::StringToUint(Attr(setup, axis), &value) && value > 0 && value <= 9600 ? int(value) : 96;
+  };
+  page.dpi = {dpi("horizontalDpi"), dpi("verticalDpi")};
   const auto comments = Attr(setup, "cellComments");
   using Comments = WorksheetStyles::PrintPage::Comments;
   if (comments == "asDisplayed") page.comments = Comments::kAsDisplayed;
@@ -1576,6 +1639,8 @@ void ReadPrintPage(Package& package, const std::string& path, Node* worksheet, c
   if (errors == "blank") page.errors = Errors::kBlank;
   else if (errors == "dash") page.errors = Errors::kDash;
   else if (errors == "NA") page.errors = Errors::kNA;
+  page.black_and_white = SheetFlag(setup, "blackAndWhite");
+  page.draft = SheetFlag(setup, "draft");
   page.center_horizontal = SheetFlag(options, "horizontalCentered");
   page.center_vertical = SheetFlag(options, "verticalCentered");
   page.headings = SheetFlag(options, "headings");
@@ -1583,6 +1648,7 @@ void ReadPrintPage(Package& package, const std::string& path, Node* worksheet, c
   page.fit = SheetFlag(First(worksheet->First(S, "sheetPr"), S, "pageSetUpPr"), "fitToPage");
   page.fit_width = Units(Attr(setup, "fitToWidth"), 1, 1, 0, 65535);
   page.fit_height = Units(Attr(setup, "fitToHeight"), 1, 1, 0, 65535);
+  // MS-OI29500 2.1.589: Excel ignores brk@min/max and uses a full-axis break.
   auto read_breaks = [&](const char* tag, int limit, int base, std::set<int>& breaks) {
     if (auto* list = worksheet->First(S, tag)) for (auto* brk : list->All(S, "brk")) {
       int id;
@@ -1759,6 +1825,14 @@ void ReadSparklines(Node* worksheet, const OfficeDocument& doc, size_t section, 
       color("colorNegative", group.negative_color);
       color("colorMarkers", group.marker_color);
       color("colorAxis", group.axis_color);
+      auto marker = [&](const char* flag, const char* tag) -> std::optional<uint32_t> {
+        if (!SheetFlag(node, flag)) return {};
+        return colors(node->First(ns, tag)).value_or(group.marker_color);
+      };
+      group.first_color = marker("first", "colorFirst");
+      group.last_color = marker("last", "colorLast");
+      group.high_color = marker("high", "colorHigh");
+      group.low_color = marker("low", "colorLow");
       group.hidden = SheetFlag(node, "displayHidden");
       group.rtl = SheetFlag(node, "rightToLeft");
       group.negative = SheetFlag(node, "negative");
@@ -1770,21 +1844,29 @@ void ReadSparklines(Node* worksheet, const OfficeDocument& doc, size_t section, 
       group.group_max = node->Attr("maxAxisType") == "group";
       if (node->Attr("minAxisType") == "custom") group.minimum = ParseSheetNumber(node->Attr("manualMin"));
       if (node->Attr("maxAxisType") == "custom") group.maximum = ParseSheetNumber(node->Attr("manualMax"));
-      for (auto* item : items->All(ns, "sparkline")) {
-        auto dest = CellBoundReference::Parse(Value(item->First(Ns::kExcel2006, "sqref")));
-        auto expression = Value(item->First(Ns::kExcel2006, "f"));
+      auto resolve_source = [&](Node* formula) -> std::optional<WorksheetStyles::SparklineGroup::Member> {
+        const std::string expression = Value(formula);
         std::string_view ref = expression;
         size_t sheet = section;
-        if (!dest || !ResolveSheetQualifier(ref, doc, sheet)) continue;
-        auto coords = ReferenceRange(ref, sheet);
+        if (!ResolveSheetQualifier(ref, doc, sheet)) return {};
         std::optional<CellRange> range;
-        if (coords) range = CellRange{coords->first.address, coords->last.address};
+        if (auto coords = ReferenceRange(ref, sheet)) range = CellRange{coords->first.address, coords->last.address};
         else if (auto named = doc.DefinedRange(sheet, ref)) { sheet = named->sheet; range = named->cells; }
         if (!range || !range->IsValid() || (range->Width() > 1 && range->Height() > 1) ||
-            range->CellCount() > int64_t(4 * kMaxDocumentBlocks - points)) continue;
+            range->CellCount() > int64_t(4 * kMaxDocumentBlocks - points)) return {};
+        return WorksheetStyles::SparklineGroup::Member{sheet, *range};
+      };
+      if (SheetFlag(node, "dateAxis")) {
+        group.dates = resolve_source(node->First(Ns::kExcel2006, "f"));
+        if (group.dates) points += group.dates->range.CellCount();
+      }
+      for (auto* item : items->All(ns, "sparkline")) {
+        auto dest = CellBoundReference::Parse(Value(item->First(Ns::kExcel2006, "sqref")));
+        auto source = resolve_source(item->First(Ns::kExcel2006, "f"));
+        if (!dest || !source) continue;
         if (!styles.sparklines.emplace(dest->address, std::pair(styles.sparkline_groups.size(), group.members.size())).second) continue;
-        points += range->CellCount();
-        group.members.push_back({sheet, *range});
+        points += source->range.CellCount();
+        group.members.push_back(*source);
       }
       if (!group.members.empty()) styles.sparkline_groups.push_back(std::move(group));
     }
@@ -2094,7 +2176,7 @@ void ReadConditionalFormats(Node* worksheet, WorksheetStyles& styles, const Offi
         if (type != "dataBar" && type != "iconSet" && type != "colorScale") continue;
         auto* options = rule->First(x14, type);
         if (!options) continue;
-        if (type != "colorScale" && linked_ids.contains(id)) extensions.emplace(id, options);
+        if (rule->Attr("priority").empty() && type != "colorScale" && linked_ids.contains(id)) extensions.emplace(id, options);
       }
       if (standalone) groups.push_back(group);
     }
@@ -2112,7 +2194,6 @@ void ReadConditionalFormats(Node* worksheet, WorksheetStyles& styles, const Offi
     styles.conditional_ranges.emplace_back(std::move(ranges));
     for (auto* rule : group->All(extension ? x14 : S, "cfRule")) {
       const auto type = rule->Attr("type");
-      const bool linked = extension && linked_ids.contains(base::ToLowerASCII(rule->Attr("id")));
       ConditionalCellRule condition{};
       if (!base::StringToInt(rule->Attr("priority"), &condition.priority) || condition.priority < 1) continue;
       size_t id;
@@ -2123,7 +2204,7 @@ void ReadConditionalFormats(Node* worksheet, WorksheetStyles& styles, const Offi
       auto formulas = rule->All(extension ? xm : S, extension ? "f" : "formula");
       const bool explainable = type == "expression" || type == "cellIs" || type == "duplicateValues" || type == "uniqueValues";
       const bool stop_if_true = SheetFlag(rule, "stopIfTrue");
-      if (!linked) {
+      {
         auto& info = styles.conditional_formats.emplace_back(WorksheetStyles::ConditionalFormatInfo{
             group_index, condition.priority, stop_if_true, false, type, rule->Attr("operator")});
         const auto* style = condition.inline_style.get();
@@ -2135,8 +2216,7 @@ void ReadConditionalFormats(Node* worksheet, WorksheetStyles& styles, const Offi
         if (explainable)
           for (const auto* node : formulas) info.formulas.push_back(node->Value());
       }
-      if (extension && type != "expression" && type != "cellIs" && type != "colorScale" &&
-          ((type != "dataBar" && type != "iconSet") || linked)) continue;
+
       auto formula = [&](size_t i, std::string& out, Calculation* literal = nullptr) {
         if (i >= formulas.size()) return false;
         auto raw = formulas[i]->Value();
@@ -2170,6 +2250,10 @@ void ReadConditionalFormats(Node* worksheet, WorksheetStyles& styles, const Offi
         if (!formula(0, condition.first, &condition.literal_thresholds[0])) continue;
         if ((condition.comparison == "between" || condition.comparison == "notBetween") &&
             !formula(1, condition.second, &condition.literal_thresholds[1])) continue;
+      } else if (extension && !formulas.empty() &&
+                 (type == "containsText" || type == "notContainsText" || type == "beginsWith" || type == "endsWith" ||
+                  type == "containsBlanks" || type == "notContainsBlanks" || type == "containsErrors" || type == "notContainsErrors")) {
+        if (!formula(0, condition.expression)) continue;
       } else if (type == "containsText" || type == "notContainsText" || type == "beginsWith" || type == "endsWith") {
         condition.comparison = type;
         const auto it = std::ranges::find_if(rule->attrs, [](const Attribute& a) { return a.name == "text" && a.uri.empty(); });
@@ -2291,7 +2375,7 @@ void ReadConditionalFormats(Node* worksheet, WorksheetStyles& styles, const Offi
         }
         if (condition.scale.size() != limits.size()) continue;
       } else continue;
-      if (!linked) styles.conditional_formats.back().supported = explainable;
+      styles.conditional_formats.back().supported = explainable;
       condition.stop = stop_if_true;
       condition.range_group = group_index;
       styles.conditions.push_back(std::move(condition));
@@ -2605,8 +2689,10 @@ bool Model::Workbook(Node* root) {
       }
     }
   }
+  doc->read_only_recommended = SheetFlag(root->First(S, "fileSharing"), "readOnlyRecommended");
   doc->workbook_structure_locked = package->signed_package || SheetFlag(root->First(S, "workbookProtection"), "lockStructure");
   const SheetColors rgb(*this);
+  for (size_t i = 0; i < doc->number_format_colors.size(); ++i) doc->number_format_colors[i] = rgb.Indexed(8 + i);
   rgb.PopulatePalette(doc->sheet_palette);
   if (!ReadCellStyles(*this, rgb)) return false;
   auto* calc = root->First(S, "calcPr");
@@ -2691,13 +2777,15 @@ bool Model::Workbook(Node* root) {
   for (size_t tab = 0; tab < tabs.size(); ++tab) {
     auto* sheet = tabs[tab];
     auto link = links.find(sheet->Attr("id", Ns::kOfficeRel));
+    const auto tab_name = base::i18n::FoldCase(DecodeSheetString(sheet->Attr("name")));
+    doc->workbook_tab_numbers.emplace(tab_name, tab + 1);
     if (link == links.end() || (!link->second.Is("worksheet") && !link->second.Is("chartsheet"))) {
       doc->other_tab_names.insert(base::i18n::FoldCase(DecodeSheetString(sheet->Attr("name"))));
       continue;
     }
     sheet_for_tab[tab] = worksheet_index;
     const size_t index = worksheet_index++;
-    const auto tab_name = base::i18n::FoldCase(DecodeSheetString(sheet->Attr("name")));
+    doc->section_tab_numbers.push_back(tab + 1);
     if (link->second.Is("chartsheet")) doc->other_tab_names.insert(tab_name);
     else doc->sheet_by_name.emplace(tab_name, index);
     const auto state = sheet->Attr("state");
@@ -2733,13 +2821,28 @@ bool Model::Workbook(Node* root) {
         int col = range->first.column;
         definition.part = rel->second.target;
         definition.display_name = DecodeSheetString(table->Attr("displayName"));
+        if (auto* style = First(table, S, "tableStyleInfo")) {
+          definition.style_name = style->Attr("name");
+          definition.striped_rows = SheetFlag(style, "showRowStripes");
+          definition.striped_columns = SheetFlag(style, "showColumnStripes");
+          definition.first_column = SheetFlag(style, "showFirstColumn");
+          definition.last_column = SheetFlag(style, "showLastColumn");
+        }
         std::map<unsigned, SheetTable::QueryField> fields;
         if (table->Attr("tableType") == "queryTable") {
           Relationships table_links;
           if (package->ReadLinks(definition.part, table_links)) {
             auto* query_link = Related(table_links, "queryTable");
             auto* query = query_link ? package->Part(query_link->target) : nullptr;
-            auto* query_fields = First(First(query, S, "queryTableRefresh"), S, "queryTableFields");
+            auto* refresh = First(query, S, "queryTableRefresh");
+            auto unbound = [&](const char* attribute) {
+              unsigned count;
+              return base::StringToUint(Attr(refresh, attribute), &count) && count < 16384 &&
+                     count <= static_cast<unsigned>(range->Width()) ? static_cast<int>(count) : 0;
+            };
+            definition.unbound_left = unbound("unboundColumnsLeft");
+            definition.unbound_right = unbound("unboundColumnsRight");
+            auto* query_fields = First(refresh, S, "queryTableFields");
             if (query_fields && base::StringToUint(query->Attr("connectionId"), &definition.connection_id)) {
               auto connection = connection_names.find(definition.connection_id);
               if (connection != connection_names.end()) definition.connection_name = connection->second;
@@ -3382,7 +3485,16 @@ bool Model::Workbook(Node* root) {
           const bool if_na = base::StartsWith(trimmed, "IFNA(", base::CompareCase::INSENSITIVE_ASCII) ||
               base::StartsWith(trimmed, "_xlfn.IFNA(", base::CompareCase::INSENSITIVE_ASCII);
           const bool index_array = base::StartsWith(trimmed, "INDEX(", base::CompareCase::INSENSITIVE_ASCII);
-          if (dynamic || axis || if_na || index_array || base::StartsWith(trimmed, "MMULT(", base::CompareCase::INSENSITIVE_ASCII) || base::StartsWith(trimmed, "TRANSPOSE(", base::CompareCase::INSENSITIVE_ASCII)) {
+          const bool type_test = base::StartsWith(trimmed, "IS", base::CompareCase::INSENSITIVE_ASCII) ||
+              base::StartsWith(trimmed, "ERROR.TYPE(", base::CompareCase::INSENSITIVE_ASCII);
+          const bool math = base::StartsWith(trimmed, "POWER(", base::CompareCase::INSENSITIVE_ASCII) ||
+              base::StartsWith(trimmed, "MROUND(", base::CompareCase::INSENSITIVE_ASCII) ||
+              base::StartsWith(trimmed, "SQRT(", base::CompareCase::INSENSITIVE_ASCII) ||
+              base::StartsWith(trimmed, "FLOOR.MATH(", base::CompareCase::INSENSITIVE_ASCII) ||
+              base::StartsWith(trimmed, "_xlfn.FLOOR.MATH(", base::CompareCase::INSENSITIVE_ASCII) ||
+              base::StartsWith(trimmed, "CEILING.MATH(", base::CompareCase::INSENSITIVE_ASCII) ||
+              base::StartsWith(trimmed, "_xlfn.CEILING.MATH(", base::CompareCase::INSENSITIVE_ASCII);
+          if (dynamic || axis || if_na || index_array || type_test || math || base::StartsWith(trimmed, "FREQUENCY(", base::CompareCase::INSENSITIVE_ASCII) || base::StartsWith(trimmed, "MMULT(", base::CompareCase::INSENSITIVE_ASCII) || base::StartsWith(trimmed, "TRANSPOSE(", base::CompareCase::INSENSITIVE_ASCII)) {
             auto displayed = DisplayCellFormula(expression);
             parsed = ParseCellArithmetic(base::UTF16ToUTF8(std::u16string_view(displayed).substr(1)), *doc, section, true, address);
           }
@@ -3392,7 +3504,7 @@ bool Model::Workbook(Node* root) {
             fixed = nested && parsed->MaySpill() &&
                 (((*nested)->operation == Aggregate::kRow && area->Width() == 1) ||
                  ((*nested)->operation == Aggregate::kColumn && area->Height() == 1) ||
-                 (*nested)->operation == Aggregate::kIfNa || (*nested)->operation == Aggregate::kMmult || (*nested)->operation == Aggregate::kTranspose || (*nested)->operation == Aggregate::kIndex);
+                 IsElementwiseMath((*nested)->operation) || IsTypePredicate((*nested)->operation) || (*nested)->operation == Aggregate::kIfNa || (*nested)->operation == Aggregate::kFrequency || (*nested)->operation == Aggregate::kMmult || (*nested)->operation == Aggregate::kTranspose || (*nested)->operation == Aggregate::kIndex);
           }
           const bool spill = dynamic && ((parsed && parsed->MaySpill()) ||
               base::StartsWith(expression, "_xlfn._xlws.FILTER(", base::CompareCase::INSENSITIVE_ASCII) ||
@@ -3401,7 +3513,9 @@ bool Model::Workbook(Node* root) {
               base::StartsWith(expression, "FILTER(", base::CompareCase::INSENSITIVE_ASCII) ||
               base::StartsWith(expression, "_xlfn.XLOOKUP(", base::CompareCase::INSENSITIVE_ASCII) ||
               base::StartsWith(expression, "XLOOKUP(", base::CompareCase::INSENSITIVE_ASCII));
-          if ((fixed || spill) && area && area->first == address && area->CellCount() <= int64_t(kMaxDocumentBlocks)) {
+          if ((fixed || spill) && area && area->first == address && (area->CellCount() <= int64_t(kMaxDocumentBlocks) ||
+              (spill && (base::StartsWith(trimmed, "SEQUENCE(", base::CompareCase::INSENSITIVE_ASCII) ||
+                         base::StartsWith(trimmed, "_xlfn.SEQUENCE(", base::CompareCase::INSENSITIVE_ASCII))))) {
             styles.lookup_arrays.emplace(address, *area);
             if (area->Height() > 1)
               for (int col = address.column; col <= area->last.column; ++col)
@@ -3735,6 +3849,15 @@ bool Model::Workbook(Node* root) {
   if (has_first_tab && !doc->opening_tab_slot && !doc->visible_sheets.empty())
     doc->opening_tab_slot = doc->visible_sheets.size() - 1;
   if (preview && (!preview->section || !std::ranges::binary_search(doc->visible_sheets, *preview->section))) return false;
+  if (!preview && doc->sheet_tables.empty()) {
+    if (auto* views = root->First(S, "customWorkbookViews")) {
+      for (auto* entry : views->All(S, "customWorkbookView")) {
+        auto guid = entry->Attr("guid");
+        auto name = DecodeSheetString(entry->Attr("name"));
+        if (!guid.empty() && !name.empty()) doc->custom_workbook_views.emplace_back(std::move(guid), std::move(name));
+      }
+    }
+  }
   if (!preview) AddValidationInputs();
   return true;
 }
@@ -4198,7 +4321,7 @@ bool Model::WriteLookupArrays(const DocumentEdits& edits) {
   for (const auto& [key, array] : edits.lookup_arrays) {
     const auto& values = array.values;
     const auto& [sheet, origin] = key;
-    const auto end = array.AddressAt(origin, std::max(0, int(values.size()) - 1));
+    const auto end = array.Range(origin).last;
     if (sheet >= worksheets.size() || !CellRange{origin, end}.IsValid()) return false;
     auto* xml = package->Part(worksheets[sheet]);
     auto* data = First(xml, S, "sheetData");
@@ -4252,7 +4375,31 @@ bool Model::WriteLookupArrays(const DocumentEdits& edits) {
     if (fixed && (!formula || previous == arrays.end() || values.empty() ||
         CellRange{origin, end} != previous->second || formula->Attr("t") != "array")) return false;
     if (previous != arrays.end()) {
-      for (int offset = 1; offset < previous->second.CellCount(); ++offset) {
+      // Large sequences store the anchor and formula extent. Clear only
+      // existing XML caches when shrinking a file previously saved by Excel.
+      if (previous->second.CellCount() > int64_t(kMaxDocumentBlocks)) {
+        for (auto it = rows.lower_bound(origin.row); it != rows.end() && it->first <= previous->second.last.row; ++it) {
+          auto* row = it->second;
+          const bool packed = row->children.size() == 1 && row->children.front()->name == "#packed";
+          if (!row->UnpackRowChildren()) return false;
+          int column = -1;
+          for (auto* child : row->All(S, "c")) {
+            ++column;
+            if (auto ref = child->Attr("r"); !ref.empty()) {
+              auto addr = CellAddress::Parse(ref);
+              if (!addr || addr->row != it->first) return false;
+              column = addr->column;
+            }
+            CellAddress addr{it->first, column};
+            if (addr == origin || !previous->second.Contains(addr) || edited.contains({sheet, addr}) ||
+                occupied.contains({sheet, addr}) || child->First(S, "f")) continue;
+            Calculation cached;
+            if (array.sequence && array.Range(origin).Contains(addr)) cached = array.SequenceValue(origin, addr);
+            UpdateFormulaCache(child, cached);
+          }
+          if (packed) row->PackRowChildren();
+        }
+      } else for (int offset = 1; offset < previous->second.CellCount(); ++offset) {
         auto address = previous->second.AddressAt(offset);
         if (edited.contains({sheet, address}) || occupied.contains({sheet, address})) continue;
         auto* child = ensure(address);
@@ -4540,6 +4687,86 @@ bool Model::WriteCellFormats(const DocumentEdits& edits) {
   }
   formats->SetAttr("count", base::NumberToString(originals.size() + added.size()));
   modified.insert(path);
+  return true;
+}
+
+bool Model::SetTableAppearance(const DocumentEdits::TableAppearance& edit) {
+  auto* table = package->Part(edit.part);
+  if (!table || !table->Is(S, "table")) return false;
+  if (edit.name) {
+    bool known = false;
+    for (auto [prefix, maximum] : {std::pair{"TableStyleLight", 21}, {"TableStyleMedium", 28}, {"TableStyleDark", 11}}) {
+      const std::string_view name(*edit.name);
+      int number;
+      if (name.starts_with(prefix) && base::StringToInt(name.substr(std::string_view(prefix).size()), &number) &&
+          number >= 1 && number <= maximum && *edit.name == prefix + base::NumberToString(number)) known = true;
+    }
+    if (!known) {
+      const auto* styles = Related(links, "styles");
+      auto* definitions = styles ? First(package->Part(styles->target), S, "tableStyles") : nullptr;
+      if (definitions) for (auto* style : definitions->All(S, "tableStyle"))
+        if (style->Attr("name") == *edit.name && SheetFlag(style, "table", true)) known = true;
+      if (!known) return false;
+    }
+  }
+  auto* style = chart_xml::Element(table, "tableStyleInfo", " extLst ");
+  if (edit.name) style->SetAttr("name", *edit.name);
+  for (const auto& [key, value] : edit.flags) style->SetAttr(key, value ? "1" : "0");
+  modified.insert(edit.part);
+  return true;
+}
+
+bool Model::CreateSheetTable(const DocumentEdits::NewSheetTable& edit) {
+  if (edit.sheet >= worksheets.size() || !edit.range.IsValid() ||
+      edit.columns.size() != static_cast<size_t>(edit.range.Width())) return false;
+  const auto& sheet_path = worksheets[edit.sheet];
+  auto* sheet = package->Part(sheet_path);
+  if (!First(sheet, S, "sheetData") || doc->worksheet_styles[edit.sheet].protected_contents) return false;
+  constexpr char kType[] = "application/vnd.openxmlformats-officedocument.spreadsheetml.table+xml";
+  std::set<unsigned> ids;
+  const auto folded = base::i18n::FoldCase(edit.name);
+  for (const auto& [path, bytes] : package->data->parts) {
+    if (package->Type(path) != kType) continue;
+    auto* existing = package->Part(path);
+    unsigned id;
+    if (!existing || !base::StringToUint(existing->Attr("id"), &id) ||
+        folded == base::i18n::FoldCase(DecodeSheetString(existing->Attr("displayName"))) ||
+        folded == base::i18n::FoldCase(DecodeSheetString(existing->Attr("name")))) return false;
+    ids.insert(id);
+  }
+  unsigned id = 1;
+  while (ids.contains(id)) ++id;
+  const auto path = chart_xml::NewPart(*package, package->main, "tables/table");
+  if (!package->AddPart(path, "<table xmlns=\"" + sheet->uri + "\"/>", kType)) return false;
+  auto* table = package->Part(path);
+  const auto name = EncodeSheetString(edit.name);
+  const auto address = edit.range.first.Name() + ":" + edit.range.last.Name();
+  table->SetAttr("id", base::NumberToString(id));
+  table->SetAttr("name", name);
+  table->SetAttr("displayName", name);
+  table->SetAttr("ref", address);
+  table->SetAttr("totalsRowShown", "0");
+  if (edit.headers) table->Add("autoFilter")->SetAttr("ref", address);
+  else table->SetAttr("headerRowCount", "0");
+  auto* columns = table->Add("tableColumns");
+  columns->SetAttr("count", base::NumberToString(edit.columns.size()));
+  for (size_t i = 0; i < edit.columns.size(); ++i) {
+    auto* column = columns->Add("tableColumn");
+    column->SetAttr("id", base::NumberToString(i + 1));
+    column->SetAttr("name", EncodeSheetString(edit.columns[i]));
+  }
+  auto* style = table->Add("tableStyleInfo");
+  style->SetAttr("name", "TableStyleMedium2");
+  style->SetAttr("showRowStripes", "1");
+  auto* parts = chart_xml::Element(sheet, "tableParts", " extLst ");
+  auto* ref = parts->Add("tablePart");
+  parts->SetAttr("count", base::NumberToString(parts->All(S, "tablePart").size()));
+  const std::string rel_ns = sheet->uri.starts_with("http://purl.oclc.org/") ?
+      "http://purl.oclc.org/ooxml/officeDocument/relationships" : "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  if (!chart_xml::LinkPart(*this, sheet_path, ref, rel_ns, "table", path)) return false;
+  modified.insert(path);
+  modified.insert(sheet_path);
+  modified.insert("[Content_Types].xml");
   return true;
 }
 
@@ -4905,7 +5132,7 @@ bool Model::WriteValueFilter(const SheetValueFilter& edit) {
   }
   auto found = std::ranges::find_if(styles.filters, [&](const auto& filter) {
     return filter.range.first.row == edit.header.row && filter.range.Contains(edit.header) &&
-           (edit.table_part.empty() ? !filter.hidden_buttons.contains(edit.header.column) : filter.part == edit.table_part);
+           (edit.worksheet_only ? filter.worksheet_filter : edit.table_part.empty() ? !filter.hidden_buttons.contains(edit.header.column) : filter.part == edit.table_part);
   });
   if (!edit.table_part.empty() && (edit.reapply_sort || !edit.sort_columns.empty())) {
     auto* part = package->Part(edit.table_part);
@@ -5475,7 +5702,7 @@ bool SubtractValidationArea(CellRange area, CellRange replace, std::vector<CellR
   return true;
 }
 
-bool TrimValidationRules(Node* list, Ns ns, CellRange replace) {
+bool TrimValidationRules(Node* list, Ns ns, CellRange replace, bool& trimmed) {
   if (!list) return true;
   bool changed = false;
   for (auto* rule : list->All(ns, "dataValidation")) {
@@ -5512,6 +5739,7 @@ bool TrimValidationRules(Node* list, Ns ns, CellRange replace) {
     if (ns == S) rule->SetAttr("sqref", remaining);
     else extended_refs->SetText(remaining);
   }
+  trimmed |= changed;
   if (changed) list->SetAttr("count", base::NumberToString(list->All(ns, "dataValidation").size()));
   return true;
 }
@@ -5529,9 +5757,68 @@ Node* WorksheetViewForEdit(Node* sheet, size_t window) {
 }
 }  // namespace
 
-bool Model::WriteListValidation(const DocumentEdits::ListValidation& edit) {
+bool Model::WriteConditional(const DocumentEdits::ConditionalEdit& edit) {
   if (edit.sheet >= worksheets.size() || doc->sheet_locked[edit.sheet] ||
-      doc->worksheet_styles[edit.sheet].protected_contents || !edit.range.IsValid() || edit.choices.empty()) return false;
+      doc->worksheet_styles[edit.sheet].protected_contents || !edit.range.IsValid() || (!edit.fill && !edit.color)) return false;
+  auto* sheet = package->Part(worksheets[edit.sheet]);
+  if (!sheet || !sheet->Is(S, "worksheet")) return false;
+  // Append at lowest precedence, including priorities assigned to extension rules.
+  int highest = 0;
+  auto priorities = [&](auto& visit, Node* node) -> void {
+    if (node->Is(S, "cfRule") || node->Is(Ns::kSheet2010, "cfRule")) {
+      int priority;
+      if (base::StringToInt(node->Attr("priority"), &priority)) highest = std::max(highest, priority);
+    }
+    for (auto& child : node->children) visit(visit, child.get());
+  };
+  for (auto& child : sheet->children)
+    if (child->Is(S, "conditionalFormatting") || child->Is(S, "extLst")) priorities(priorities, child.get());
+  std::string path;
+  if (highest == std::numeric_limits<int>::max() || !EnsureStylesPart(path)) return false;
+  auto* styles = package->Part(path);
+  if (!styles) return false;
+  auto* dxfs = styles->First(S, "dxfs");
+  if (!dxfs) {
+    Node* before = nullptr;
+    for (auto tag : {"tableStyles", "colors", "extLst"}) if ((before = styles->First(S, tag))) break;
+    dxfs = styles->Add("dxfs", before);
+  }
+  const auto id = dxfs->All(S, "dxf").size();
+  auto* dxf = dxfs->Add("dxf", dxfs->First(S, "extLst"));
+  if (edit.color) dxf->Add("font")->Add("color")->SetAttr("rgb", base::StringPrintf("FF%06X", *edit.color));
+  if (edit.fill) dxf->Add("fill")->Add("patternFill")->Add("bgColor")->SetAttr("rgb", base::StringPrintf("FF%06X", *edit.fill));
+  dxfs->SetAttr("count", base::NumberToString(id + 1));
+  Node* before = nullptr;
+  for (auto tag : {"dataValidations", "hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks",
+                   "colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing", "legacyDrawing",
+                   "legacyDrawingHF", "drawingHF", "picture", "oleObjects", "controls", "webPublishItems", "tableParts", "extLst"})
+    if ((before = sheet->First(S, tag))) break;
+  auto* group = sheet->Add("conditionalFormatting", before);
+  group->SetAttr("sqref", edit.range.first.Name() + ":" + edit.range.last.Name());
+  auto* rule = group->Add("cfRule");
+  rule->SetAttr("type", edit.type);
+  rule->SetAttr("priority", base::NumberToString(highest + 1));
+  rule->SetAttr("dxfId", base::NumberToString(id));
+  if (edit.value) {
+    rule->SetAttr("operator", edit.comparison);
+    rule->Add("formula")->SetText(base::NumberToString(*edit.value));
+  }
+  modified.insert(path);
+  modified.insert(worksheets[edit.sheet]);
+  return true;
+}
+
+bool Model::WriteValidation(const DocumentEdits::ValidationEdit& edit) {
+  if (edit.sheet >= worksheets.size() || doc->sheet_locked[edit.sheet] ||
+      doc->worksheet_styles[edit.sheet].protected_contents || !edit.range.IsValid()) return false;
+  if (edit.type == "list") {
+    if (!edit.clear && edit.choices.empty()) return false;
+  } else if (!edit.clear) {
+    if ((edit.type != "whole" && edit.type != "decimal" && edit.type != "textLength") ||
+        !std::isfinite(edit.minimum) || !std::isfinite(edit.maximum) || edit.minimum > edit.maximum ||
+        (edit.type != "decimal" && (std::trunc(edit.minimum) != edit.minimum || std::trunc(edit.maximum) != edit.maximum)) ||
+        (edit.type == "textLength" && edit.minimum < 0)) return false;
+  }
   auto* sheet = package->Part(worksheets[edit.sheet]);
   if (!sheet || !sheet->Is(S, "worksheet")) return false;
   std::u16string csv;
@@ -5544,17 +5831,27 @@ bool Model::WriteListValidation(const DocumentEdits::ListValidation& edit) {
     }
     if (csv.size() > 255) return false;
   }
+  bool trimmed = false;
   if (auto* extensions = sheet->First(S, "extLst")) {
     for (auto* ext : extensions->All(S, "ext")) {
       auto* rules = ext->First(Ns::kSheet2010, "dataValidations");
-      if (!TrimValidationRules(rules, Ns::kSheet2010, edit.range)) return false;
-      if (rules && rules->All(Ns::kSheet2010, "dataValidation").empty()) {
+      bool changed = false;
+      if (!TrimValidationRules(rules, Ns::kSheet2010, edit.range, changed)) return false;
+      trimmed |= changed;
+      if (changed && rules->All(Ns::kSheet2010, "dataValidation").empty()) {
         ext->Take(rules);
         if (std::ranges::none_of(ext->children, [](const auto& node) { return !node->name.empty(); })) extensions->Take(ext);
       }
     }
   }
   auto* rules = sheet->First(S, "dataValidations");
+  bool changed = false;
+  if (!TrimValidationRules(rules, S, edit.range, changed)) return false;
+  if (edit.clear) {
+    if (changed && rules->All(S, "dataValidation").empty()) sheet->Take(rules);
+    if (changed || trimmed) modified.insert(worksheets[edit.sheet]);
+    return true;
+  }
   if (!rules) {
     constexpr std::string_view following[] = {"hyperlinks", "printOptions", "pageMargins", "pageSetup", "headerFooter",
         "rowBreaks", "colBreaks", "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing",
@@ -5564,14 +5861,19 @@ bool Model::WriteListValidation(const DocumentEdits::ListValidation& edit) {
       if (Namespace(child->uri) == S && std::ranges::contains(following, child->Local())) { before = child.get(); break; }
     rules = sheet->Add("dataValidations", before);
   }
-  if (!TrimValidationRules(rules, S, edit.range)) return false;
   auto* rule = rules->Add("dataValidation");
-  rule->SetAttr("type", "list");
+  rule->SetAttr("type", edit.type);
   rule->SetAttr("sqref", ValidationAddress(edit.range));
   rule->SetAttr("allowBlank", edit.allow_blank ? "1" : "0");
   rule->SetAttr("showErrorMessage", "1");
   rule->SetAttr("errorStyle", "stop");
-  rule->Add("formula1")->SetText("\"" + EncodeSheetString(csv) + "\"");
+  if (edit.type == "list") {
+    rule->Add("formula1")->SetText("\"" + EncodeSheetString(csv) + "\"");
+  } else {
+    rule->SetAttr("operator", "between");
+    rule->Add("formula1")->SetText(base::NumberToString(edit.minimum));
+    rule->Add("formula2")->SetText(base::NumberToString(edit.maximum));
+  }
   rules->SetAttr("count", base::NumberToString(rules->All(S, "dataValidation").size()));
   modified.insert(worksheets[edit.sheet]);
   return true;
@@ -5625,9 +5927,229 @@ bool Model::WriteFreezePanes(const DocumentEdits::FreezePanes& edit) {
   return true;
 }
 
+namespace {
+// Replace only the settings owned by a custom view. Keep all source definitions
+// intact so the user can switch between the saved views repeatedly.
+void CopyViewChild(Node* from, Node* to, const char* tag, std::string_view following) {
+  for (auto* old : to->All(S, tag)) to->Take(old);
+  auto* before = chart_xml::Before(to, following);
+  for (auto* child : from->All(S, tag)) {
+    auto copy = child->Clone();
+    // The saved view may declare prefixes locally (e.g. r:id in pageSetup).
+    for (const auto& attr : from->attrs)
+      if ((attr.name == "xmlns" || attr.name.starts_with("xmlns:")) &&
+          std::ranges::none_of(copy->attrs, [&](const Attribute& own) { return own.name == attr.name; }))
+        copy->SetAttr(attr.name, attr.value, attr.uri);
+    to->Insert(std::move(copy), before);
+  }
+}
+
+bool RestoreViewVisibility(Model& model, size_t index, Node* sheet, Node* custom,
+                           const std::map<std::string, Node*>& names) {
+  auto& doc = *model.doc;
+  auto& styles = doc.worksheet_styles[index];
+  auto* data = sheet->First(S, "sheetData");
+  if (!data || styles.protected_contents) return false;
+  std::set<int> rows;
+  std::vector<bool> columns(16384);
+  for (bool row_axis : {true, false}) {
+    if (!SheetFlag(custom, row_axis ? "hiddenRows" : "hiddenColumns")) continue;
+    auto it = names.find(row_axis ? "rows" : "cols");
+    if (it == names.end()) return false;
+    auto areas = ReadPrintAreas(it->second->Value(), index, doc);
+    if (areas.empty()) return false;
+    for (const auto& area : areas) {
+      if (row_axis) {
+        if (area.first.column != 0 || area.last.column != 16383 || area.Height() > static_cast<int>(kMaxDocumentBlocks)) return false;
+        for (int n = area.first.row; n <= area.last.row; ++n) rows.insert(n);
+        if (rows.size() > kMaxDocumentBlocks) return false;
+      } else {
+        if (area.first.row != 1 || area.last.row != 1048576) return false;
+        std::fill(columns.begin() + area.first.column, columns.begin() + area.last.column + 1, true);
+      }
+    }
+  }
+  CopyViewChild(custom, sheet, "autoFilter", " sortState dataConsolidate customSheetViews mergeCells phoneticPr conditionalFormatting dataValidations hyperlinks printOptions pageMargins pageSetup headerFooter rowBreaks colBreaks customProperties cellWatches ignoredErrors smartTags drawing legacyDrawing legacyDrawingHF picture oleObjects controls webPublishItems tableParts extLst ");
+  styles.filters.clear();
+  styles.filtered_rows.clear();
+  styles.uncertain_filter_rows.clear();
+  styles.sole_filter.clear();
+  ReadFilterVisibility(doc, index, sheet->First(S, "autoFilter"), model.worksheets[index]);
+  bool active = false;
+  for (const auto& filter : styles.filters) {
+    if (filter.criteria.empty()) continue;
+    active = true;
+    if (filter.range.Height() > static_cast<int>(kMaxDocumentBlocks)) return false;
+    std::vector<int> candidates;
+    for (int n = filter.range.first.row + 1; n <= filter.range.last.row; ++n) candidates.push_back(n);
+    for (const auto& [column, rule] : filter.criteria) doc.ClassifyFilterRows(index, filter.range, candidates, rule);
+    if (!styles.uncertain_filter_rows.empty()) return false;
+  }
+  std::set<int> overlapping;
+  std::ranges::set_intersection(rows, styles.filtered_rows, std::inserter(overlapping, overlapping.end()));
+  WriteManualRows(sheet, overlapping);
+  rows.insert(styles.filtered_rows.begin(), styles.filtered_rows.end());
+  auto* properties = sheet->First(S, "sheetPr");
+  if (!properties && active) properties = sheet->Add("sheetPr", sheet->children.empty() ? nullptr : sheet->children.front().get());
+  if (properties) properties->SetAttr("filterMode", active ? "1" : "0");
+  if (auto* format = sheet->First(S, "sheetFormatPr"); SheetFlag(format, "zeroHeight")) format->SetAttr("zeroHeight", "0");
+  auto pending = rows.begin();
+  auto append = [&](int before) {
+    while (pending != rows.end() && *pending < before) {
+      auto* node = data->Add("row");
+      node->SetAttr("r", base::NumberToString(*pending++));
+      node->SetAttr("hidden", "1");
+    }
+  };
+  auto children = std::move(data->children);
+  data->children.clear();
+  int ordinal = 0;
+  for (auto& child : children) {
+    if (child->Is(S, "row")) {
+      ++ordinal;
+      if (!child->Attr("r").empty() && !base::StringToInt(child->Attr("r"), &ordinal)) return false;
+      append(ordinal);
+      const bool hide = pending != rows.end() && *pending == ordinal;
+      if (hide) ++pending;
+      if (hide != SheetFlag(child.get(), "hidden")) child->SetAttr("hidden", hide ? "1" : "0");
+    }
+    data->Insert(std::move(child));
+  }
+  append(1048577);
+  // Split existing column definitions only at visibility boundaries. This
+  // preserves widths/styles and represents a run of empty hidden columns once.
+  auto* group = sheet->First(S, "cols");
+  if (!group && std::find(columns.begin(), columns.end(), true) != columns.end())
+    group = sheet->Add("cols", data);
+  if (group) {
+    int next = 1;
+    auto gap = [&](int limit, Node* before) {
+      while (next < limit) {
+        if (!columns[next - 1]) { ++next; continue; }
+        int first = next++;
+        while (next < limit && columns[next - 1]) ++next;
+        auto* col = group->Add("col", before);
+        col->SetAttr("min", base::NumberToString(first));
+        col->SetAttr("max", base::NumberToString(next - 1));
+        col->SetAttr("hidden", "1");
+      }
+    };
+    for (auto* col : group->All(S, "col")) {
+      int first, last;
+      if (!base::StringToInt(col->Attr("min"), &first) || !base::StringToInt(col->Attr("max"), &last) ||
+          first < next || first > last || last > 16384) return false;
+      gap(first, col);
+      while (next <= last) {
+        const int start = next++;
+        while (next <= last && columns[next - 1] == columns[start - 1]) ++next;
+        auto* piece = next > last ? col : group->Insert(col->Clone(), col);
+        piece->SetAttr("min", base::NumberToString(start));
+        piece->SetAttr("max", base::NumberToString(next - 1));
+        if (SheetFlag(piece, "hidden") != columns[start - 1]) piece->SetAttr("hidden", columns[start - 1] ? "1" : "0");
+      }
+    }
+    gap(16385, nullptr);
+  }
+  return true;
+}
+
+bool ApplyCustomWorkbookView(Model& model, Node* root, size_t selection) {
+  auto& doc = *model.doc;
+  if (selection >= doc.custom_workbook_views.size() || !doc.sheet_tables.empty()) return false;
+  const auto& guid = doc.custom_workbook_views[selection].first;
+  auto* views = root->First(S, "customWorkbookViews");
+  Node* saved = nullptr;
+  for (auto* item : views->All(S, "customWorkbookView"))
+    if (item->Attr("guid") == guid) { saved = item; break; }
+  if (!saved) return false;
+  std::string prefix = "z" + base::ToLowerASCII(guid) + ".wvu.";
+  for (char& c : prefix) if (c == '{' || c == '}' || c == '-') c = '_';
+  auto* definitions = root->First(S, "definedNames");
+  auto tabs = root->First(S, "sheets")->All(S, "sheet");
+  bool applied = false;
+  for (size_t i = 0; i < model.worksheets.size(); ++i) {
+    auto* sheet = model.package->Part(model.worksheets[i]);
+    auto* list = First(sheet, S, "customSheetViews");
+    if (!list || !sheet->Is(S, "worksheet")) continue;
+    for (auto* custom : list->All(S, "customSheetView")) {
+      if (!base::EqualsCaseInsensitiveASCII(custom->Attr("guid"), guid)) continue;
+      auto tab = std::ranges::find_if(tabs, [&](Node* t) { return t->Attr("sheetId") == model.sheet_ids[i]; });
+      if (tab == tabs.end()) return false;
+      const auto scope = base::NumberToString(tab - tabs.begin());
+      std::map<std::string, Node*> names;
+      if (definitions) for (auto* entry : definitions->All(S, "definedName")) {
+        if (entry->Attr("localSheetId") != scope) continue;
+        const auto key = base::ToLowerASCII(entry->Attr("name"));
+        if (key.starts_with(prefix)) names.emplace(key.substr(prefix.size()), entry);
+      }
+      if (SheetFlag(saved, "includeHiddenRowCol", true) && !RestoreViewVisibility(model, i, sheet, custom, names)) return false;
+      if (SheetFlag(saved, "includePrintSettings", true)) {
+        constexpr std::string_view order = " printOptions pageMargins pageSetup headerFooter rowBreaks colBreaks customProperties cellWatches ignoredErrors smartTags drawing legacyDrawing legacyDrawingHF drawingHF picture oleObjects controls webPublishItems tableParts extLst ";
+        for (const char* tag : {"printOptions", "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks"})
+          CopyViewChild(custom, sheet, tag, order.substr(order.find(tag) + std::string_view(tag).size()));
+        auto* sheet_props = sheet->First(S, "sheetPr");
+        if (!sheet_props && SheetFlag(custom, "fitToPage"))
+          sheet_props = sheet->Add("sheetPr", sheet->children.empty() ? nullptr : sheet->children.front().get());
+        if (sheet_props && (sheet_props->First(S, "pageSetUpPr") || SheetFlag(custom, "fitToPage")))
+          chart_xml::Element(sheet_props, "pageSetUpPr")->SetAttr("fitToPage", SheetFlag(custom, "fitToPage") ? "1" : "0");
+        if (auto scale = custom->Attr("scale"); !scale.empty()) {
+          auto* setup = chart_xml::Element(sheet, "pageSetup", order.substr(order.find("pageSetup") + 9));
+          setup->SetAttr("scale", scale);
+        }
+        for (auto [key, builtin] : {std::pair{"printarea", "_xlnm.Print_Area"}, {"printtitles", "_xlnm.Print_Titles"}}) {
+          if (!definitions) continue;
+          Node* current = nullptr;
+          for (auto* entry : definitions->All(S, "definedName"))
+            if (entry->Attr("localSheetId") == scope && base::EqualsCaseInsensitiveASCII(entry->Attr("name"), builtin)) { current = entry; break; }
+          auto it = names.find(key);
+          if (it == names.end()) {
+            if (std::string_view(key) == "printarea" && SheetFlag(custom, "printArea")) return false;
+            if (current) definitions->Take(current);
+            continue;
+          }
+          if (!current) current = definitions->Add("definedName");
+          current->SetAttr("name", builtin);
+          current->SetAttr("localSheetId", scope);
+          current->SetText(it->second->Value());
+        }
+      }
+      auto* view = WorksheetViewForEdit(sheet, doc.workbook_view_id);
+      for (auto [source, target] : {std::pair{"showFormulas", "showFormulas"}, {"showGridLines", "showGridLines"},
+           {"showRowCol", "showRowColHeaders"}, {"zeroValues", "showZeros"}, {"outlineSymbols", "showOutlineSymbols"},
+           {"showRuler", "showRuler"}, {"view", "view"}, {"topLeftCell", "topLeftCell"}, {"colorId", "colorId"}}) {
+        std::erase_if(view->attrs, [&](const Attribute& a) { return a.uri.empty() && a.name == target; });
+        if (auto value = custom->Attr(source); !value.empty()) view->SetAttr(target, value);
+      }
+      CopyViewChild(custom, view, "pane", " selection pivotSelection extLst ");
+      CopyViewChild(custom, view, "selection", " pivotSelection extLst ");
+      model.modified.insert(model.worksheets[i]);
+      applied = true;
+      break;
+    }
+  }
+  const auto active = std::ranges::find(model.sheet_ids, saved->Attr("activeSheetId"));
+  if (active != model.sheet_ids.end()) {
+    const size_t index = active - model.sheet_ids.begin();
+    if (std::ranges::find(doc.visible_sheets, index) != doc.visible_sheets.end() &&
+        !model.WriteWorkbookTabs(root, {index, index})) return false;
+  }
+  auto* book_views = root->First(S, "bookViews");
+  if (!book_views) book_views = root->Add("bookViews", root->First(S, "sheets"));
+  auto windows = book_views->All(S, "workbookView");
+  auto* window = windows.empty() ? book_views->Add("workbookView") : windows.at(doc.workbook_view_id);
+  for (auto key : {"showSheetTabs", "showHorizontalScroll", "showVerticalScroll", "tabRatio"}) {
+    std::erase_if(window->attrs, [&](const Attribute& a) { return a.uri.empty() && a.name == key; });
+    if (auto value = saved->Attr(key); !value.empty()) window->SetAttr(key, value);
+  }
+  model.modified.insert(model.package->main);
+  return applied;
+}
+}  // namespace
+
 bool Model::WriteSheetAction(Node* root, const DocumentEdits::SheetAction& action) {
   using Kind = DocumentEdits::SheetAction::Kind;
   if (package->signed_package || action.sheet >= worksheets.size()) return false;
+  if (action.kind == Kind::kCustomView) return ApplyCustomWorkbookView(*this, root, action.destination);
   auto* list = root->First(S, "sheets");
   const auto tabs = list->All(S, "sheet");
   auto tab_for = [&](size_t sheet) {
@@ -5949,10 +6471,15 @@ bool Model::ResizePivot(size_t sheet, CellRange old, CellRange result, int data_
       cell->SetAttr("r", dest.Name());
       cell->children.clear();
       const auto* track = int(c) == data_column - rows[r].label_offset ? &rows[r] : int(r) == data_row - columns[c].label_offset ? &columns[c] : nullptr;
-      const bool parent = int(c) == data_column - 2 && rows[r].parent_label.has_value();
-      const auto* label = parent ? &*rows[r].parent_label : track && track->label ? &*track->label : nullptr;
-      std::string_view error = parent ? rows[r].parent_error : track ? std::string_view(track->error) : std::string_view();
-      if (auto it = rows[r].row_labels.find(int(c)); it != rows[r].row_labels.end()) {
+      const auto* parent = int(c) == data_column - 2 && rows[r].parent_label ? &rows[r] :
+                           int(r) == data_row - 2 && columns[c].parent_label ? &columns[c] : nullptr;
+      const auto* label = parent ? &*parent->parent_label : track && track->label ? &*track->label : nullptr;
+      std::string_view error = parent ? parent->parent_error : track ? std::string_view(track->error) : std::string_view();
+      if (auto it = rows[r].axis_labels.find(int(c)); it != rows[r].axis_labels.end()) {
+        label = &it->second.first;
+        error = it->second.second;
+      }
+      if (auto it = columns[c].axis_labels.find(int(r)); it != columns[c].axis_labels.end()) {
         label = &it->second.first;
         error = it->second.second;
       }
@@ -6006,9 +6533,11 @@ bool Model::ResizePivot(size_t sheet, CellRange old, CellRange result, int data_
         // can be an empty merge continuation. Recover the original heading.
         const auto& row_track = rows[top - result.first.row];
         const auto& col_track = columns[left - result.first.column];
-        const bool new_heading = row_track.row_labels.contains(left - result.first.column) ||
+        const bool new_heading = col_track.axis_labels.contains(top - result.first.row) ||
+                                 row_track.axis_labels.contains(left - result.first.column) ||
                                  (row_track.parent_label && left == result.first.column + data_column - 2) ||
                                  (row_track.label && left == result.first.column + data_column - row_track.label_offset) ||
+                                 (col_track.parent_label && top == result.first.row + data_row - 2) ||
                                  (col_track.label && top == result.first.row + data_row - col_track.label_offset);
         if (!new_heading && (old.first.row + row_track.original != range->first.row ||
                              old.first.column + col_track.original != range->first.column)) {
@@ -6037,6 +6566,77 @@ bool Model::ResizePivot(size_t sheet, CellRange old, CellRange result, int data_
   }
   if (!UpdateBorderHeights(worksheet, *doc, sheet, first_changed, last_changed, *padding)) return false;
   if (auto* dim = worksheet->First(S, "dimension")) worksheet->Take(dim);
+  modified.insert(worksheets[sheet]);
+  return true;
+}
+
+// Read the refreshed cells from the package. The document's sparse cell index
+// still describes the report before new members and labels were projected.
+bool Model::FitPivotTracks(size_t sheet, CellRange range) {
+  auto* worksheet = package->Part(worksheets[sheet]);
+  auto* data = First(worksheet, S, "sheetData");
+  if (!data) return false;
+  const auto& styles = doc->worksheet_styles[sheet];
+  const int digit = doc->SheetDigitWidth();
+  std::map<size_t, gfx::FontList> fonts;
+  std::map<int, double> widths;
+  int r = 0;
+  for (auto* row : data->All(S, "row")) {
+    ++r;
+    if (!row->Attr("r").empty() && !base::StringToInt(row->Attr("r"), &r)) return false;
+    if (r < range.first.row || styles.RowHidden(r)) continue;
+    if (r > range.last.row) break;
+    if (!row->UnpackRowChildren()) return false;
+    double needed = 0;
+    int c = -1;
+    for (auto* cell : row->All(S, "c")) {
+      ++c;
+      if (const auto ref = cell->Attr("r"); !ref.empty()) {
+        auto at = CellAddress::Parse(ref);
+        if (!at) return false;
+        c = at->column;
+      }
+      if (c > range.last.column) break;
+      const CellAddress at{r, c};
+      if (c < range.first.column || styles.Hidden(at) || styles.MergeAt(at)) continue;
+      size_t style = styles.At(at);
+      if (!cell->Attr("s").empty() && !base::StringToSizeT(cell->Attr("s"), &style)) return false;
+      if (style >= doc->cell_styles.size()) return false;
+      auto value = Value(cell->First(S, "v"));
+      const auto type = cell->Attr("t");
+      auto* rich = cell->First(S, "is");
+      if (type == "s" && !value.empty()) {
+        size_t id;
+        if (!base::StringToSizeT(value, &id) || id >= shared_strings.size()) return false;
+        rich = shared_strings[id];
+      }
+      std::u16string text;
+      if (rich) {
+        for (auto* leaf : RichLeaves(rich)) text += DecodeSheetString(leaf->Value());
+      } else if (type == "b") text = value == "1" || value == "true" ? u"TRUE" : u"FALSE";
+      else {
+        text = DecodeSheetString(value);
+        if (type.empty() || type == "n") {
+          if (auto number = ParseSheetNumber(value))
+            text = OfficeDocument::FormatNumberCode(*number, doc->CellFormatCode(style), doc->date1904).value_or(text);
+        }
+      }
+      if (text.empty()) continue;
+      auto font = fonts.find(style);
+      if (font == fonts.end()) font = fonts.emplace(style, doc->SheetCellFont(style)).first;
+      const auto& xf = doc->cell_styles[style];
+      const double width = OfficeDocument::ColumnWidthForText(text, font->second, digit);
+      widths[c] = std::max(widths[c], std::min(255., width));
+      const int lines = 1 + std::ranges::count(text, u'\n');
+      const double height = xf.stacked_text ? xf.StackedHeight(text, doc->normal_font_points, 0) :
+          font->second.GetHeight() * .75 * lines;
+      needed = std::max(needed, height);
+    }
+    if (!SheetFlag(row, "customHeight") && needed > styles.row_geometry.Height(r) &&
+        !WriteTrackSize({sheet, SheetAxis::kRow, r}, std::min(409.5, needed), true)) return false;
+  }
+  for (auto [col, width] : widths)
+    if (!WriteTrackSize({sheet, SheetAxis::kColumn, col}, width, true)) return false;
   modified.insert(worksheets[sheet]);
   return true;
 }
@@ -6074,12 +6674,16 @@ bool Model::WriteChartCaches(const DocumentEdits& edits, bool all_sources, std::
   if (chart_sources.empty() || (edits.blocks.empty() && edits.lookup_arrays.empty() && !edits.refresh_pivots && !all_sources)) return true;
   using Key = std::pair<size_t, CellAddress>;
   std::set<Key> changed;
+  std::vector<std::pair<size_t, CellRange>> large_changes;
   for (const auto& [key, array] : edits.lookup_arrays) {
     const auto& arrays = doc->worksheet_styles[key.first].lookup_arrays;
     auto old = arrays.find(key.second);
     for (size_t i = 0; i < array.values.size(); ++i)
       changed.emplace(key.first, array.AddressAt(key.second, int(i)));
-    if (old != arrays.end()) {
+    if (array.sequence) large_changes.emplace_back(key.first, array.Range(key.second));
+    if (old != arrays.end() && old->second.CellCount() > int64_t(kMaxDocumentBlocks))
+      large_changes.emplace_back(key.first, old->second);
+    else if (old != arrays.end()) {
       for (int i = 0; i < old->second.CellCount(); ++i)
         changed.emplace(key.first, old->second.AddressAt(i));
     }
@@ -6110,6 +6714,12 @@ bool Model::WriteChartCaches(const DocumentEdits& edits, bool all_sources, std::
     const bool multi = node->Is(chart_ns, "multiLvlStrRef");
     const bool label = multi || node->Is(Ns::kChart2012, "datalabelsRange");
     const auto& range = source.range.cells;
+    for (const auto& [sheet, area] : large_changes) {
+      if (sheet != source.range.sheet) continue;
+      auto overlap = area.Intersection(range);
+      if (overlap.IsValid()) visit_range(SheetCommand::RangeArgument{sheet, overlap},
+          [&](const Key& key, int) { changed.insert(key); });
+    }
     const auto end = changed.upper_bound({source.range.sheet, range.last});
     bool affected = false;
     for (auto it = changed.lower_bound({source.range.sheet, range.first}); it != end; ++it) {
@@ -6187,6 +6797,23 @@ bool Model::WriteChartCaches(const DocumentEdits& edits, bool all_sources, std::
         }
       }
       if (packed) row->PackRowChildren();
+    }
+  }
+  for (const auto& [key, array] : edits.lookup_arrays) {
+    if (!array.sequence) continue;
+    const auto area = array.Range(key.second);
+    for (auto it = points.lower_bound(key); it != points.end() && it->first.first == key.first &&
+         it->first.second <= area.last; ++it) {
+      const auto address = it->first.second;
+      if (!area.Contains(address)) continue;
+      auto value = array.SequenceValue(key.second, address);
+      auto& point = it->second;
+      point.text = point.number = value.Serialize();
+      if (point.format_label && value.Number()) {
+        auto style = doc->worksheet_styles[key.first].At(address);
+        if (auto display = OfficeDocument::FormatNumberCode(*value.Number(), doc->CellFormatCode(style), doc->date1904))
+          point.display = EncodeSheetString(*display);
+      }
     }
   }
   for (const auto* source : sources) {
@@ -6300,9 +6927,10 @@ bool Model::WriteChartCaches(const DocumentEdits& edits, bool all_sources, std::
   return true;
 }
 
-bool Model::FinishWorkbook(bool completed) {
+bool Model::FinishWorkbook(bool completed, bool sparse_cache) {
+  completed &= !sparse_cache;
   if (!UpdateCalculationChain()) return false;
-  if (doc->manual_calculation && !completed) return true;
+  if (doc->manual_calculation && !completed && !sparse_cache) return true;
   Node* root = package->Part(package->main);
   Node* calc = root->First(S, "calcPr");
   if (!calc) {

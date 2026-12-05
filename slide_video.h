@@ -2,6 +2,7 @@
 #define CROFFICE_SLIDE_VIDEO_H_
 
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "base/functional/callback.h"
@@ -21,6 +22,8 @@ class SlideVideo : public crplayer::CrMediaPlayerObserver, public crplayer::CrMe
   ~SlideVideo() override;
   void Open(std::shared_ptr<const PackageData> source, const SlideVideoClip& clip);
   void SetPaused(bool paused);
+  std::optional<double> Progress() const;
+  void SeekFraction(double fraction);
   bool paused() const { return paused_; }
   bool active() const { return !finished_; }
   bool Paint(gfx::Canvas& canvas, gfx::Size size, bool fit = false);
@@ -42,7 +45,7 @@ class SlideVideo : public crplayer::CrMediaPlayerObserver, public crplayer::CrMe
   bool paused_ = false;
   bool starting_ = true, seeking_start_ = false, playing_ = false, buffering_ = false, finished_ = false;
   base::TimeDelta start_, trim_end_, position_;
-  std::optional<base::TimeDelta> end_;
+  std::optional<base::TimeDelta> end_, duration_;
   base::OneShotTimer end_timer_;
   media::PaintCanvasVideoRenderer::PaintParams params_;
   media::PaintCanvasVideoRenderer renderer_;

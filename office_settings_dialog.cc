@@ -10,11 +10,13 @@
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/weak_ptr.h"
 #include "base/nix/xdg_util.h"
 #include "base/process/kill.h"
 #include "base/process/launch.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/version_info/version_info.h"
+#include "crOffice/codex_client.h"
 #include "crOffice/croffice_version.h"
 #include "crOffice/grit/croffice_strings.h"
 #include "libcr/install_result_bubble.h"
@@ -244,7 +246,8 @@ class OfficeSettingsDialog : public views::DialogDelegate {
     AddNavigationButton(navigation.get(),
                         l10n_util::GetStringUTF16(IDS_CROFFICE_INTERFACE), 1);
     AddNavigationButton(navigation.get(),
-                        l10n_util::GetStringUTF16(IDS_CROFFICE_ABOUT), 2);
+                        GetStringUTF16(IDS_CROFFICE_AI_SETTINGS), 2);
+    AddNavigationButton(navigation.get(), GetStringUTF16(IDS_CROFFICE_ABOUT), 3);
     contents->AddChildView(std::move(navigation));
 
     auto separator = std::make_unique<views::Separator>();
@@ -256,6 +259,7 @@ class OfficeSettingsDialog : public views::DialogDelegate {
     page_host_->SetLayoutManager(std::make_unique<views::FillLayout>());
     pages_.push_back(page_host_->AddChildView(CreateGeneralPage()));
     pages_.push_back(page_host_->AddChildView(std::make_unique<views::View>()));
+    pages_.push_back(page_host_->AddChildView(CreateAiPage()));
     auto about_page = CreatePage(GetStringUTF16(IDS_CROFFICE_ABOUT_TITLE));
     about_page->AddChildView(AboutContent(false));
     pages_.push_back(page_host_->AddChildView(std::move(about_page)));
@@ -434,6 +438,116 @@ class OfficeSettingsDialog : public views::DialogDelegate {
     page->AddChildView(std::move(theme_row));
     return page;
   }
+  std::unique_ptr<views::View> CreateAiPage() {
+    auto page = CreatePage(GetStringUTF16(IDS_CROFFICE_AI_SETTINGS));
+    auto add_picker = [&](int label, base::RepeatingClosure callback) {
+      auto combo = std::make_unique<views::Combobox>();
+      auto* picker = combo.get();
+      picker->SetAccessibleName(GetStringUTF16(label));
+      picker->SetPreferredSize(gfx::Size(260, 36));
+      picker->SetCallback(std::move(callback));
+      page->AddChildView(CreateSettingRow(GetStringUTF16(label), std::move(combo)));
+      return picker;
+    };
+    model_combo_ = add_picker(IDS_CROFFICE_CODEX_MODEL, base::BindRepeating(
+        &OfficeSettingsDialog::OnModelChanged, base::Unretained(this)));
+    effort_combo_ = add_picker(IDS_CROFFICE_CODEX_EFFORT, base::BindRepeating(
+        &OfficeSettingsDialog::OnEffortChanged, base::Unretained(this)));
+    model_status_ = page->AddChildView(std::make_unique<views::Label>());
+    model_status_->SetHorizontalAlignment(gfx::ALIGN_TO_HEAD);
+    model_status_->SetEnabledColor(ui::kColorSysOnSurfaceSecondary);
+    model_status_->SetVisible(false);
+    return page;
+  }
+
+  static std::u16string DefaultLabel(std::u16string value) {
+    auto label = GetStringUTF16(IDS_CROFFICE_CODEX_DEFAULT);
+    return value.empty() ? label : label + u" (" + value + u")";
+  }
+
+  void UpdateModelPicker() {
+    auto options = GetOfficeCodexOptions();
+    model_ids_ = {""};
+    std::vector<ui::SimpleComboboxModel::Item> items;
+    items.emplace_back(DefaultLabel(base::UTF8ToUTF16(catalog_.default_model)));
+    for (const auto& info : catalog_.models) {
+      items.emplace_back(base::UTF8ToUTF16(info.name));
+      model_ids_.push_back(info.model);
+    }
+    auto selected = std::ranges::find(model_ids_, options.model);
+    size_t index = selected - model_ids_.begin();
+    if (selected == model_ids_.end()) {
+      // Keep a saved provider model visible even if the catalog is unavailable.
+      items.emplace_back(base::UTF8ToUTF16(options.model));
+      model_ids_.push_back(options.model);
+    }
+    model_combo_->SetOwnedModel(std::make_unique<ui::SimpleComboboxModel>(std::move(items)));
+    model_combo_->SetSelectedIndex(index);
+    model_combo_->SetEnabled(model_ids_.size() > 1);
+    UpdateEffortPicker(options);
+  }
+
+  void UpdateEffortPicker(const OfficeCodexOptions& options) {
+    const auto& model = options.model.empty() ? catalog_.default_model : options.model;
+    auto info = std::ranges::find(catalog_.models, model, &CodexModelInfo::model);
+    auto default_effort = options.model.empty() ? catalog_.configured_effort : std::string();
+    if (default_effort.empty() && info != catalog_.models.end()) default_effort = info->default_effort;
+    effort_ids_ = {""};
+    std::vector<ui::SimpleComboboxModel::Item> items;
+    items.emplace_back(DefaultLabel(OfficeCodexEffortLabel(default_effort)));
+    if (info != catalog_.models.end()) for (const auto& effort : info->efforts) {
+      effort_ids_.push_back(effort);
+      items.emplace_back(OfficeCodexEffortLabel(effort));
+    }
+    auto selected = std::ranges::find(effort_ids_, options.effort);
+    size_t index = selected - effort_ids_.begin();
+    if (selected == effort_ids_.end()) {
+      effort_ids_.push_back(options.effort);
+      items.emplace_back(OfficeCodexEffortLabel(options.effort));
+    }
+    effort_combo_->SetOwnedModel(std::make_unique<ui::SimpleComboboxModel>(std::move(items)));
+    effort_combo_->SetSelectedIndex(index);
+    effort_combo_->SetEnabled(effort_ids_.size() > 1);
+  }
+
+  void LoadModels() {
+    if (loading_models_) return;
+    UpdateModelPicker();
+    if (!catalog_.models.empty()) return;
+    loading_models_ = true;
+    model_status_->SetText(GetStringUTF16(IDS_CROFFICE_CODEX_MODELS_LOADING));
+    model_status_->SetVisible(true);
+    CodexClient::ListModels(base::BindOnce(&OfficeSettingsDialog::ModelsLoaded, weak_.GetWeakPtr()));
+  }
+
+  void ModelsLoaded(CodexModelList catalog) {
+    loading_models_ = false;
+    catalog_ = std::move(catalog);
+    UpdateModelPicker();
+    model_status_->SetText(GetStringUTF16(IDS_CROFFICE_CODEX_MODELS_UNAVAILABLE));
+    model_status_->SetVisible(catalog_.models.empty());
+  }
+
+  void OnModelChanged() {
+    auto index = model_combo_->GetSelectedIndex();
+    if (!index || *index >= model_ids_.size()) return;
+    auto options = GetOfficeCodexOptions();
+    if (options.model == model_ids_[*index]) return;
+    options.model = model_ids_[*index];
+    const auto& model = options.model.empty() ? catalog_.default_model : options.model;
+    auto info = std::ranges::find(catalog_.models, model, &CodexModelInfo::model);
+    if (info == catalog_.models.end() || !std::ranges::contains(info->efforts, options.effort)) options.effort.clear();
+    SetOfficeCodexOptions(options);
+    UpdateEffortPicker(options);
+  }
+
+  void OnEffortChanged() {
+    auto model = model_combo_->GetSelectedIndex();
+    auto effort = effort_combo_->GetSelectedIndex();
+    if (model && *model < model_ids_.size() && effort && *effort < effort_ids_.size())
+      SetOfficeCodexOptions({model_ids_[*model], effort_ids_[*effort]});
+  }
+
   void AddNavigationButton(views::View* navigation,
                            std::u16string text,
                            int page_index) {
@@ -459,6 +573,7 @@ class OfficeSettingsDialog : public views::DialogDelegate {
   }
 
   void SelectPage(int page_index) {
+    if (page_index == 2) LoadModels();
     for (size_t index = 0; index < pages_.size(); ++index) {
       const bool selected = static_cast<int>(index) == page_index;
       pages_[index]->SetVisible(selected);
@@ -493,7 +608,13 @@ class OfficeSettingsDialog : public views::DialogDelegate {
   std::vector<raw_ptr<SettingsNavigationButton>> navigation_buttons_;
   std::vector<raw_ptr<libcr::ThemeToggleButton>> theme_buttons_;
   raw_ptr<views::Combobox> language_combo_ = nullptr;
+  raw_ptr<views::Combobox> model_combo_ = nullptr, effort_combo_ = nullptr;
+  raw_ptr<views::Label> model_status_ = nullptr;
+  CodexModelList catalog_;
+  std::vector<std::string> model_ids_, effort_ids_;
+  bool loading_models_ = false;
   libcr::InstallResultBubbleController copied_;
+  base::WeakPtrFactory<OfficeSettingsDialog> weak_{this};
 };
 
 void ShowDialog(views::Widget* parent, bool about) {

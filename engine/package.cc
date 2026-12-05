@@ -1,5 +1,7 @@
 #include "crOffice/engine/package.h"
 
+#include "crOffice/engine/chart_xml.h"
+
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -20,6 +22,7 @@
 #include "base/functional/bind.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
+#include "base/strings/utf_string_conversions.h"
 #include "base/synchronization/lock.h"
 #include "crOffice/engine/metafile.h"
 #include "crypto/hash.h"
@@ -265,6 +268,14 @@ GifPlayback::GifPlayback(std::shared_ptr<const PackageData> data, const std::str
   repetitions_ = codec_->getRepetitionCount();
 }
 
+std::string ReadChartIconFile(const base::FilePath& path) {
+  std::string bytes;
+  if (!base::ReadFileToStringWithMaxSize(path, &bytes, 4u << 20) ||
+      (!SkPngRustDecoder::IsPng(bytes.data(), bytes.size()) && !SkJpegRustDecoder::IsJpeg(bytes.data(), bytes.size())) ||
+      DecodePicture(bytes, gfx::Size(96, 96), 16 * 1024 * 1024).drawsNothing()) return {};
+  return bytes;
+}
+
 gfx::Size EncodedPictureSize(const std::string& bytes) {
   auto codec = PictureCodec(bytes);
   return codec ? gfx::Size(codec->dimensions().width(), codec->dimensions().height()) : gfx::Size();
@@ -355,12 +366,16 @@ std::unique_ptr<OfficeDocument> OfficeDocument::Preview(std::shared_ptr<const Pa
 }
 
 std::unique_ptr<OfficeDocument> OfficeDocument::Open(const base::FilePath& source, int viewport_height,
-                                                     PreviewCallback preview, bool* depth_exceeded) {
+                                                     PreviewCallback preview, bool* depth_exceeded, std::string* unsupported_part) {
   if (depth_exceeded) *depth_exceeded = false;
+  if (unsupported_part) unsupported_part->clear();
   auto data = std::make_shared<PackageData>();
   if (!Unpack(source, *data)) return nullptr;
   auto document = std::make_unique<OfficeDocument>();
   ooxml::Package package(*data);
+  base::ScopedClosureRunner report(base::BindOnce([](const ooxml::Package* input, std::string* output) {
+    if (output) *output = input->unsupported_part;
+  }, base::Unretained(&package), base::Unretained(unsupported_part)));
   std::map<std::string, std::string> unused;
   if (!package.Load()) return nullptr;
   if (preview && HasDeferredContent(package)) {
@@ -376,6 +391,25 @@ std::unique_ptr<OfficeDocument> OfficeDocument::Open(const base::FilePath& sourc
     return nullptr;
   }
   document->snapshot = data;
+  if (!document->refresh_caches_on_open.empty() && !package.signed_package) {
+    DocumentEdits refresh;
+    refresh.refresh_pivots = true;
+    refresh.opening_pivot_caches = document->refresh_caches_on_open;
+    // Apply against a private snapshot. A report that cannot be rebuilt must
+    // still open with its saved results and without partially rewritten caches.
+    auto refreshed = ApplyPackageAction(data, {}, std::move(refresh));
+    if (refreshed && refreshed->snapshot) document = std::move(refreshed);
+    else if (!refreshed && document->refresh_caches_on_open.size() > 1) {
+      const auto caches = document->refresh_caches_on_open;
+      for (const auto& cache : caches) {
+        DocumentEdits single;
+        single.refresh_pivots = true;
+        single.opening_pivot_caches.insert(cache);
+        auto next = ApplyPackageAction(document->snapshot, {}, std::move(single));
+        if (next && next->snapshot) document = std::move(next);
+      }
+    }
+  }
   document->path = source.empty() ? source : base::MakeAbsoluteFilePathNoResolveSymbolicLinks(source).value_or(source);
   if (document->update_fields_on_open || document->has_property_fields)
     document->UpdateWordFields(false, !document->update_fields_on_open);
@@ -431,9 +465,95 @@ bool UpdateCategoryLevels(ooxml::Node* ref, const SheetCommand::RangeArgument& s
 }
 }  // namespace
 
+// Preserve imported worksheets and reuse a chart-owned sheet on subsequent edits.
+bool ooxml::MakeChartDataWorkbook(const WordChartData& chart, const std::string* previous, const std::string& category_formula,
+                                  std::string& sheet_name, std::string& bytes) {
+  PackageData data;
+  if (previous) {
+    data.original = *previous;
+    if (!UnpackBytes(data, false)) return false;
+  } else {
+    data.parts["[Content_Types].xml"] = R"(<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>)";
+    data.parts["_rels/.rels"] = R"(<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>)";
+    data.parts["xl/workbook.xml"] = R"(<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets/></workbook>)";
+  }
+  Package pkg(data);
+  if (!pkg.Load() || pkg.signed_package) return false;
+  auto* book = pkg.Part(pkg.main);
+  auto* sheets = First(book, S, "sheets");
+  if (!sheets || First(book, S, "workbookProtection")) return false;
+  OfficeDocument document;
+  Model writer(pkg, document);
+  const std::string rel_ns = book->uri.starts_with("http://purl.oclc.org/") ?
+      "http://purl.oclc.org/ooxml/officeDocument/relationships" : "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  std::set<std::string> names;
+  unsigned max_id = 0;
+  std::string path;
+  for (auto* sheet : sheets->All(S, "sheet")) {
+    names.insert(base::ToLowerASCII(sheet->Attr("name")));
+    unsigned id;
+    if (!base::StringToUint(sheet->Attr("sheetId"), &id) || id >= INT_MAX) return false;
+    max_id = std::max(max_id, id);
+    const auto name = sheet->Attr("name");
+    if (name.starts_with("ChartData") && name.find_first_not_of("0123456789", 9) == name.npos &&
+        category_formula.starts_with("'" + name + "'!$A$2")) {
+      auto linked = chart_xml::LinkedPart(pkg, pkg.main, sheet, "worksheet");
+      if (linked.starts_with(pkg.main.substr(0, pkg.main.rfind('/') + 1) + "worksheets/crOfficeChartData")) {
+        path = std::move(linked);
+        sheet_name = name;
+      }
+    }
+  }
+  Node* rows = nullptr;
+  if (path.empty()) {
+    sheet_name = "ChartData";
+    for (unsigned i = 2; names.contains(base::ToLowerASCII(sheet_name)); ++i)
+      sheet_name = "ChartData" + base::NumberToString(i);
+    path = chart_xml::NewPart(pkg, pkg.main, "worksheets/crOfficeChartData");
+    if (!pkg.AddPart(path, "<worksheet xmlns=\"" + book->uri + "\"/>",
+                     "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml")) return false;
+    auto* sheet = sheets->Add("sheet");
+    sheet->SetAttr("name", sheet_name);
+    sheet->SetAttr("sheetId", base::NumberToString(max_id + 1));
+    if (!chart_xml::LinkPart(writer, pkg.main, sheet, rel_ns, "worksheet", path)) return false;
+    rows = pkg.Part(path)->Add("sheetData");
+  } else {
+    auto* worksheet = pkg.Part(path);
+    rows = First(worksheet, S, "sheetData");
+    if (!rows || First(worksheet, S, "sheetProtection")) return false;
+    rows->children.clear();
+    if (auto* dimension = First(worksheet, S, "dimension"))
+      dimension->SetAttr("ref", "A1:" + CellAddress{static_cast<int>(chart.categories.size() + 1),
+                                                     static_cast<int>(chart.series.size())}.Name());
+  }
+  for (size_t row = 0; row <= chart.categories.size(); ++row) {
+    auto* line = rows->Add("row");
+    line->SetAttr("r", base::NumberToString(row + 1));
+    for (size_t col = 0; col <= chart.series.size(); ++col) {
+      if (!row && !col) continue;
+      auto* cell = line->Add("c");
+      cell->SetAttr("r", CellAddress{static_cast<int>(row + 1), static_cast<int>(col)}.Name());
+      if (row && col) {
+        cell->Add("v")->SetText(base::NumberToString(chart.series[col - 1].values[row - 1]));
+      } else {
+        cell->SetAttr("t", "inlineStr");
+        const auto& text = row ? chart.categories[row - 1] : chart.series[col - 1].name;
+        cell->Add("is")->Add("t")->SetText(EncodeSheetString(base::UTF8ToUTF16(text)), true);
+      }
+    }
+  }
+  writer.modified.insert({"[Content_Types].xml", pkg.main, path});
+  std::map<std::string, std::string> parts;
+  for (const auto& name : writer.modified) parts[name] = pkg.xml.at(name)->Serialize();
+  base::ScopedTempDir directory;
+  if (!directory.CreateUniqueTempDir()) return false;
+  auto output = directory.GetPath().AppendASCII("chart.xlsx");
+  return Pack(output, data, parts, {}) && base::ReadFileToStringWithMaxSize(output, &bytes, kArchiveLimit);
+}
+
 bool ooxml::WriteChartWorkbook(Package& package, const DocumentEdits::ChartWorkbook& edit,
-                               std::map<std::string, std::string>& replacements) {
-  if (!edit.snapshot || !edit.changes || !package.data->parts.contains(edit.part)) return false;
+                               std::map<std::string, std::string>& replacements, const std::string& only_chart) {
+  if (!edit.snapshot || !edit.changes || (only_chart.empty() && !package.data->parts.contains(edit.part))) return false;
   Package input(*edit.snapshot);
   OfficeDocument book;
   std::map<std::string, std::string> changed;
@@ -456,8 +576,14 @@ bool ooxml::WriteChartWorkbook(Package& package, const DocumentEdits::ChartWorkb
   std::unique_ptr<OfficeDocument> original_book;
   bool linked = false;
   size_t point_count = 0;
-  for (const auto& [path, part] : package.data->parts) {
-    if (!ContentType(package, path, "drawingml.chart") && package.Type(path) != "application/vnd.ms-office.chartex+xml") continue;
+  std::vector<std::string> chart_parts;
+  if (!only_chart.empty()) chart_parts.push_back(only_chart);
+  else {
+    for (const auto& [path, part] : package.data->parts)
+      if (ContentType(package, path, "drawingml.chart") || package.Type(path) == "application/vnd.ms-office.chartex+xml")
+        chart_parts.push_back(path);
+  }
+  for (const auto& path : chart_parts) {
     auto* root = package.Part(path);
     if (!root || ChartWorkbookPart(package, path, root) != edit.part) continue;
     linked = true;
@@ -472,13 +598,7 @@ bool ooxml::WriteChartWorkbook(Package& package, const DocumentEdits::ChartWorkb
         point_count += size_t(cells.last.row - cells.first.row + 1) * (cells.last.column - cells.first.column + 1);
         if (point_count > 4 * kMaxDocumentBlocks) return false;
         if (!original_book) {
-          std::string storage;
-          auto* bytes = package.data->ReadPart(edit.part, storage);
-          if (!bytes) return false;
-          PackageData original_data;
-          original_data.original = *bytes;
-          if (!UnpackBytes(original_data, false)) return false;
-          Package original_package(original_data);
+          Package original_package(*edit.snapshot);
           original_book = std::make_unique<OfficeDocument>();
           std::map<std::string, std::string> unused;
           if (!original_package.Load() || !ReadModel(original_package, *original_book, {}, unused)) return false;
@@ -501,8 +621,11 @@ bool ooxml::WriteChartWorkbook(Package& package, const DocumentEdits::ChartWorkb
     }
   }
   if (!linked || !model.WriteChartCaches({}, true)) return false;
-  for (const auto& path : model.modified)
-    if (package.xml.contains(path)) replacements[path] = package.xml.at(path)->Serialize();
+  // A caller editing one chart serializes its final XML after all ordered edits.
+  if (only_chart.empty()) {
+    for (const auto& path : model.modified)
+      if (package.xml.contains(path)) replacements[path] = package.xml.at(path)->Serialize();
+  }
   base::ScopedTempDir directory;
   if (!directory.CreateUniqueTempDir()) return false;
   const auto output = directory.GetPath().AppendASCII("workbook.xlsx");
@@ -536,7 +659,7 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
   const bool slide_batch = !tab_actions.empty() && std::ranges::all_of(tab_actions, [](const auto& item) {
     return std::holds_alternative<DocumentEdits::SlideAction>(item);
   });
-  if (!source || ((source->archive || source->archive_source) && action.chart_workbooks.empty() && !action.slide_action && !action.note_text && action.shape_fills.empty() && action.shape_outlines.empty() && action.shape_offsets.empty() && action.picture_sizes.empty() && !slide_batch))
+  if (!source || ((source->archive || source->archive_source) && !action.word_drawing_move && action.chart_workbooks.empty() && action.slide_objects.empty() && action.slide_transform_edits.empty() && !action.slide_action && !action.slide_outline_collapse && !(action.sheet_action && action.sheet_action->kind == DocumentEdits::SheetAction::Kind::kCustomView) && !action.note_text && action.speaker_note_edits.empty() && action.shape_fills.empty() && action.shape_outlines.empty() && action.shape_offsets.empty() && action.picture_sizes.empty() && !slide_batch))
     return nullptr;
   auto data = std::make_shared<PackageData>();
   data->parts = source->parts;
@@ -565,8 +688,10 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
   };
   if (!changes.empty() && !apply(std::move(changes))) return nullptr;
   std::optional<size_t> edited_slide;
+  if (!action.slide_objects.slides.empty()) edited_slide = action.slide_objects.slides.back().section;
   if (action.note_text && action.note_text->first.kind == NoteKind::kSpeaker)
     edited_slide = action.note_text->first.id;
+  if (action.slide_outline_collapse) edited_slide = action.slide_outline_collapse->first;
   if (action.slide_action) {
     const auto& edit = *action.slide_action;
     edited_slide = edit.kind == DocumentEdits::SlideAction::Kind::kMove ? edit.destination : edit.slide;
@@ -577,6 +702,7 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
   const bool refreshed_contents = action.toc.has_value();
   const bool refreshed_pivots = action.refresh_pivots;
   const auto filter_sheet = action.filter ? std::optional(action.filter->sheet) : std::nullopt;
+  const bool created_table = action.new_sheet_table.has_value();
   const auto extended = action.extend_table;
   const auto pivot_sheet = action.pivot_sheet;
   changed = false;
@@ -610,14 +736,17 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
   if (!reordered_chapters && !refreshed_contents) result->inserted_word_rows = std::move(inserted_word_rows);
   result->updated_contents = refreshed_contents;
   result->chapters_reordered = reordered_chapters;
-  if (sheet_action && sheet_action->kind != DocumentEdits::SheetAction::Kind::kHide)
+  if (sheet_action && sheet_action->kind == DocumentEdits::SheetAction::Kind::kCustomView) {
+    result->applied_custom_view = true;
+    result->editor_sheet = result->opening_sheet;
+  } else if (sheet_action && sheet_action->kind != DocumentEdits::SheetAction::Kind::kHide)
     result->editor_sheet = sheet_action->kind == DocumentEdits::SheetAction::Kind::kMove ?
         sheet_action->destination : sheet_action->sheet;
   if (edited_slide) result->opening_sheet = edited_slide;
   if (filter_sheet) result->opening_sheet = filter_sheet;
   if (pivot_sheet) result->opening_sheet = pivot_sheet;
   if (extended) result->opening_sheet = extended->first;
-  if ((refreshed_pivots || filter_sheet || extended || moved_sheet) && !result->manual_calculation) result->RecalculateWorkbook(true);
+  if ((refreshed_pivots || filter_sheet || created_table || extended || moved_sheet) && !result->manual_calculation) result->RecalculateWorkbook(true);
   ++result->calculation_generation_;
   return result;
 }
@@ -634,19 +763,23 @@ SaveResult OfficeDocument::Write(std::shared_ptr<const PackageData> snapshot, ba
       (!existing.empty() && base::MakeAbsoluteFilePath(source) == existing) ||
       (stat(source.value().c_str(), &src) == 0 && stat(destination.value().c_str(), &dst) == 0 &&
        src.st_dev == dst.st_dev && src.st_ino == dst.st_ino));
+  if (same && changes.require_new_destination) return {};
   auto expected = same ? std::optional(expected_digest) : Digest(destination);
   if (!expected) return {};
   std::map<std::string, std::string> replacements;
   std::set<std::string> removed;
   base::Time word_save_time;
-  if (!changes.empty() || !fields.empty() || refresh_file_name) {
+  std::optional<uint64_t> revision;
+  if (!changes.empty() || !fields.empty() || refresh_file_name || changes.previous_word_revision) {
     OfficeDocument model;
     model.path = display_path;
+    model.word_revision = changes.previous_word_revision;
     ooxml::Package package(*snapshot);
     if (!package.Load() || package.signed_package) return {};
     if (ooxml::ContentType(package, package.main, "wordprocessingml.document.main"))
       model.last_word_save = word_save_time = base::Time::Now();
     if (!ooxml::ReadModel(package, model, std::move(changes), replacements, fields)) return {};
+    revision = model.word_revision;
     removed = std::move(package.removed_parts);
   }
   base::FilePath temp;
@@ -663,7 +796,7 @@ SaveResult OfficeDocument::Write(std::shared_ptr<const PackageData> snapshot, ba
   if (!current->empty() && (!base::GetPosixFilePermissions(destination, &mode) ||
                             !base::SetPosixFilePermissions(temp, mode & 0777))) return {};
   if (!base::ReplaceFile(temp, destination, nullptr)) return {};
-  return {std::move(*digest), false, word_save_time};
+  return {std::move(*digest), false, word_save_time, revision};
 }
 
 namespace ooxml {
@@ -703,17 +836,14 @@ bool Relationship::Is(std::string_view role) const {
 Package::Package(const PackageData& d) : data(d) {}
 Package::~Package() = default;
 
-std::unique_ptr<Node> Package::EmbeddedWordBody(const std::string& bytes) {
-  PackageData embedded;
-  embedded.original = bytes;
-  if (!UnpackBytes(embedded, true)) return {};
-  Package part(embedded);
-  if (!part.Load()) return {};
-  auto* document = part.Part(part.main);
-  auto* body = document && document->Is(Ns::kWord, "document") ? document->First(Ns::kWord, "body") : nullptr;
-  return body ? document->Take(body) : nullptr;
+std::unique_ptr<PackageData> Package::OpenEmbedded(const std::string& bytes) {
+  auto embedded = std::make_unique<PackageData>();
+  embedded->original = bytes;
+  if (!UnpackBytes(*embedded, true)) return {};
+  return embedded;
 }
 Node* Package::Part(const std::string& path, bool opening_sheet) {
+  if (!unsupported_part.empty() && path == unsupported_part) return nullptr;
   if (auto it = xml.find(path); it != xml.end()) return it->second->root;
   if (!data->parts.contains(path)) return nullptr;
   const size_t size = data->PartSize(path);
@@ -729,7 +859,16 @@ Node* Package::Part(const std::string& path, bool opening_sheet) {
   if (!part || !part->root) return nullptr;
   xml_nodes_ += part->nodes;
   Node* root = part->root;
+  const bool check_required = part->has_must_understand;
   xml.emplace(path, std::move(part));
+  if (check_required) {
+    Relationships relations;
+    if (!ReadLinks(path, relations)) relations.clear();
+    if (!CheckRequiredMarkup(*root, *this, relations)) {
+      if (unsupported_part.empty()) unsupported_part = path;
+      return nullptr;
+    }
+  }
   return root;
 }
 bool Package::ReadWorksheetRows(const std::string& path, Node& sheet_data, bool retain, WorksheetRowVisitor visit,
@@ -757,6 +896,18 @@ bool Package::AddPart(const std::string& path, std::string bytes, const std::str
   xml_nodes_ += part->nodes;
   xml.emplace(path, std::move(part));
   names_.emplace(key, path);
+  if (Type(path) != type) {
+    auto* entry = Part("[Content_Types].xml")->Add("Override");
+    entry->SetAttr("PartName", "/" + path);
+    entry->SetAttr("ContentType", type);
+    overrides_[key] = type;
+  }
+  return true;
+}
+
+bool Package::RegisterBinaryPart(const std::string& path, const std::string& type) {
+  const auto key = base::ToLowerASCII(path);
+  if (!names_.emplace(key, path).second || overrides_.contains(key)) return false;
   if (Type(path) != type) {
     auto* entry = Part("[Content_Types].xml")->Add("Override");
     entry->SetAttr("PartName", "/" + path);

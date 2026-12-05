@@ -39,6 +39,7 @@ struct WordPiece {
   std::shared_ptr<const gfx::Transform> textbox_orientation;
   std::optional<gfx::Rect> cell_bounds;
   std::optional<gfx::Size> drop_cap_source;
+  bool vertical_section = false;
   bool operator==(const WordPiece&) const = default;
 };
 
@@ -160,10 +161,13 @@ using TabLeaders = std::map<size_t, ParagraphFormat::TabStop::Leader>;
 gfx::Size LayoutWordMatrix(const WordMatrix& matrix, gfx::Canvas* canvas = nullptr, gfx::Size bounds = {}, int* baseline = nullptr,
                            std::vector<int>* row_bottoms = nullptr, int layout_width = 0);
 void PaintCharacterBorder(gfx::Canvas& canvas, gfx::Rect box, const ParagraphBorder& border);
-void DrawUnderlinePattern(gfx::Canvas& canvas, gfx::Rect box, Run::LinePattern style, bool heavy, SkColor color);
+void DrawUnderlinePattern(gfx::Canvas& canvas, gfx::Rect box, Run::LinePattern style, bool heavy, SkColor color,
+                          const cc::PaintFlags* brush = nullptr);
 void DrawWordTabLeader(gfx::Canvas& canvas, ParagraphFormat::TabStop::Leader leader,
                        int left, int right, int baseline, int font_size, SkColor color);
 struct WordMetrics;
+
+void PaintDrawingGradient(gfx::Canvas& canvas, const gfx::Rect& bounds, const SlideGradient& gradient);
 
 // Shapes text and inline objects in one paragraph. Pagination and painting
 // share the same line baselines and logical character offsets.
@@ -185,6 +189,8 @@ class WordInlineLayout {
   std::vector<Line> lines_;
   struct Link { size_t begin; size_t end; int target; };
   std::vector<Link> links_;
+  struct GradientSpan { int begin, end; std::shared_ptr<const SlideGradient> fill; std::optional<std::pair<uint32_t, float>> outline; std::shared_ptr<const WordTextOutline> outline_style; };
+  std::vector<GradientSpan> gradients_;
   struct StrikeSpan { int begin, end, size; uint32_t rgb; };
   std::vector<StrikeSpan> double_strikes_;
   struct UnderlineSegment { gfx::Rect bounds; Run::LinePattern pattern; bool heavy; SkColor color; };
@@ -325,7 +331,8 @@ gfx::RenderText::CellSpacing WordCellSpacing(const Block& block, const Run& run,
 std::pair<bool, bool> WordLineProhibitions(const Run& run, int32_t codepoint);
 libcr::DocumentBreakOptions ParagraphBreakOptions(const Block& block, base::span<const Run> runs);
 void FitWordCellText(gfx::RenderText& text, int width);
-bool StyleRuns(gfx::RenderText* render, const Block& block, base::span<const Run> runs, TabLeaders* leaders = nullptr);
+bool StyleRuns(gfx::RenderText* render, const Block& block, base::span<const Run> runs, TabLeaders* leaders = nullptr,
+               const gfx::BreakList<double>* font_scales = nullptr);
 gfx::Rect WordMarkerBounds(const Block& block);
 int WordSpacingPixels(const Block& block, bool before, const gfx::FontList* fallback = nullptr);
 gfx::Insets WordParagraphSpacing(base::span<const Block> blocks, size_t index);

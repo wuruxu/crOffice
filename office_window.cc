@@ -1,5 +1,11 @@
 #include "crOffice/office_editor.h"
 
+#include "crOffice/slide_notes_print.h"
+#include "components/viz/common/frame_sinks/copy_output_request.h"
+#include "components/viz/common/frame_sinks/copy_output_result.h"
+#include "ui/aura/window.h"
+#include "ui/aura/window_tree_host.h"
+
 #include "ui/views/controls/styled_label.h"
 
 #include "base/i18n/rtl.h"
@@ -56,10 +62,13 @@
 #include "components/viz/common/frame_timing_details.h"
 #include "crOffice/grit/croffice_strings.h"
 #include "ui/views/controls/textfield/textfield.h"
+#include "crOffice/document_reference.h"
+#include "crOffice/engine/package.h"
 #include "crOffice/office_document.h"
 #include "crOffice/engine/word_format.h"
 #include "crOffice/picture_loader.h"
 #include "crOffice/transition_sound.h"
+#include "crOffice/slide_object_outline.h"
 #include "crOffice/slide_video.h"
 #include "crOffice/codex_client.h"
 #include "crOffice/codex_panel.h"
@@ -105,6 +114,9 @@
 #include "ui/color/color_provider.h"
 #include "ui/compositor/layer_type.h"
 #include "ui/compositor/layer_delegate.h"
+#include "ui/compositor/layer_solid_color.h"
+#include "ui/compositor/paint_context.h"
+#include "cc/paint/display_item_list.h"
 #include "ui/compositor/layer_textured.h"
 #include "ui/compositor/paint_recorder.h"
 #include "ui/compositor/compositor.h"
@@ -128,6 +140,7 @@
 #include "cc/paint/paint_recorder.h"
 #include "base/no_destructor.h"
 #include "third_party/skia/include/core/SkCanvas.h"
+#include "third_party/skia/include/core/SkRRect.h"
 #include "third_party/skia/include/core/SkColorFilter.h"
 #include "third_party/skia/include/effects/SkRuntimeEffect.h"
 #include "third_party/skia/include/core/SkTileMode.h"
@@ -175,6 +188,7 @@
 #include "ui/views/controls/textfield/textfield_controller.h"
 #include "ui/views/focus/focus_manager.h"
 #include "ui/views/layout/box_layout.h"
+#include "ui/views/controls/button/checkbox.h"
 #include "ui/views/view_tracker.h"
 #include "ui/views/view_utils.h"
 #include "ui/views/widget/widget.h"
@@ -277,24 +291,61 @@ cc::PaintFlags InnerShadowLayer(const DrawingShadow& shadow, bool foreground) {
   return layer;
 }
 
-void PaintGlyphShadows(gfx::Canvas& canvas, gfx::RenderText& text, const Block& block, bool inner = false) {
+class OfficePicturePainter;
+using GlyphPictures = std::map<std::shared_ptr<const SlidePictureFill>, std::shared_ptr<OfficePicturePainter>>;
+GlyphPictures LoadGlyphPictures(base::span<const Run> runs, PictureLoader* loader, views::View* owner);
+
+void PaintSlideGlyphs(gfx::Canvas& canvas, gfx::RenderText& text, base::span<const Run> runs, gfx::Size size, bool bold,
+                      bool use_gradients = true, size_t text_offset = 0, const GlyphPictures* pictures = nullptr,
+                      base::span<const std::pair<gfx::Range, SkColor>> animated = {});
+
+void PaintWordGlyphOutline(gfx::Canvas& canvas, gfx::RenderText& text, const WordTextOutline& style,
+                           SkColor color, float width, const SkPath& clip);
+
+void PaintGlyphShadows(gfx::Canvas& canvas, gfx::RenderText& text, base::span<const Run> runs, bool inner = false, size_t text_offset = 0) {
   const auto effect = inner ? &Run::inner_shadow : &Run::shadow;
   size_t offset = 0;
-  for (size_t i = 0; i < block.runs.size();) {
-    const auto& shadow = block.runs[i].*effect;
+  for (size_t i = 0; i < runs.size();) {
+    const auto& shadow = runs[i].*effect;
+    const auto& line = runs[i].text_line;
+    const auto& outline_style = runs[i].outline_style;
+    const auto& glow = runs[i].glow;
+    const bool hollow = runs[i].text_no_fill;
     const size_t start = offset;
-    do { offset += block.runs[i++].text.size(); } while (i < block.runs.size() && shadow == block.runs[i].*effect);
-    if (!shadow || offset == start || offset > text.text().size()) continue;
+    do { offset += runs[i++].text.size(); } while (i < runs.size() && shadow == runs[i].*effect && line == runs[i].text_line && outline_style == runs[i].outline_style && glow == runs[i].glow && hollow == runs[i].text_no_fill);
+    if ((!shadow && (inner || (!glow && (!line || !line->second)))) || offset <= text_offset || start >= text_offset + text.text().size() || offset == start) continue;
     SkPathBuilder mask;
-    for (auto box : text.GetSubstringBounds(gfx::Range(start, offset))) mask.addRect(gfx::RectToSkRect(box));
-    canvas.sk_canvas()->saveLayer(inner ? InnerShadowLayer(*shadow, false) :
+    for (auto box : text.GetSubstringBounds(gfx::Range(std::max(start, text_offset) - text_offset,
+                                                         std::min(offset - text_offset, text.text().size())))) mask.addRect(gfx::RectToSkRect(box));
+    auto clip = mask.detach();
+    auto paint = [&](const cc::PaintFlags& layer) {
+      canvas.sk_canvas()->saveLayer(layer);
+      canvas.sk_canvas()->clipPath(clip, false);
+      const bool focused = text.focused();
+      text.set_focused(false);
+      text.Draw(&canvas);
+      text.set_focused(focused);
+      canvas.Restore();
+    };
+    if (!inner && glow) paint(ShadowLayer(*glow, gfx::Transform(), cc::DropShadowPaintFilter::ShadowMode::kDrawShadowOnly));
+    if (shadow) paint(inner ? InnerShadowLayer(*shadow, false) :
         ShadowLayer(*shadow, gfx::Transform(), cc::DropShadowPaintFilter::ShadowMode::kDrawShadowOnly));
-    canvas.sk_canvas()->clipPath(mask.detach(), false);
-    const bool focused = text.focused();
-    text.set_focused(false);
-    text.Draw(&canvas);
-    text.set_focused(focused);
-    canvas.Restore();
+    if (!inner && line && line->second > 0) {
+      if (outline_style) {
+        PaintWordGlyphOutline(canvas, text, *outline_style, line->first, line->second, clip);
+        continue;
+      }
+      const float radius = std::max(.5f, line->second / 2);
+      sk_sp<cc::PaintFilter> contour = sk_make_sp<cc::MorphologyPaintFilter>(cc::MorphologyPaintFilter::MorphType::kDilate, radius, radius, nullptr);
+      if (hollow) {
+        auto interior = sk_make_sp<cc::MorphologyPaintFilter>(cc::MorphologyPaintFilter::MorphType::kErode, radius, radius, nullptr);
+        contour = sk_make_sp<cc::XfermodePaintFilter>(SkBlendMode::kDstOut, std::move(contour), std::move(interior));
+      }
+      cc::PaintFlags layer;
+      layer.setImageFilter(sk_make_sp<cc::ColorFilterPaintFilter>(
+          cc::ColorFilter::MakeBlend(SkColor4f::FromColor(line->first), SkBlendMode::kSrcIn), std::move(contour)));
+      paint(layer);
+    }
   }
 }
 
@@ -419,6 +470,8 @@ DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kPageBottom);
 DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kPageAllSections);
 DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kPageSetupError);
 DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kSlideName);
+DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kPrintSlides);
+DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kHandoutCount);
 DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kSheetOption);
 DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kTableColumns);
 DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kRangePassword);
@@ -498,13 +551,14 @@ class WordInputField : public views::Textarea, public views::TextfieldController
       month_format.input = WordFormChoices::Input::kDate;
       month_format.date_picker = true;
       month_format.calendar = choices_->calendar;
-      month_format.format = choices_->calendar != WordFormChoices::Calendar::kGregorian ? "ggge年M月" : "MMMM yyyy";
-      if (hijri_) month_format.format = "MMMM yyyy";
+      const bool era = choices_->calendar == WordFormChoices::Calendar::kJapanese ||
+                       choices_->calendar == WordFormChoices::Calendar::kTaiwan;
+      month_format.format = era ? "ggge年M月" : "MMMM yyyy";
       month_format.language = choices_->language;
       auto year_label = [&](int year) {
         if (hijri_ || month_format.calendar == WordFormChoices::Calendar::kGregorian) return base::NumberToString16(year);
         WordFormChoices year_format = month_format;
-        year_format.format = "ggge";
+        year_format.format = era ? "ggge" : "yyyy";
         auto label = year_format.FormatInput(base::UTF8ToUTF16(base::StringPrintf("%04d-01-01", year)));
         return label.value_or(base::NumberToString16(year));
       };
@@ -560,7 +614,7 @@ class WordInputField : public views::Textarea, public views::TextfieldController
   bool CommitDraft() {
     if (!HasDraft()) return true;
     std::string iso;
-    auto formatted = choices_->FormatInput(GetText(), choices_->date_picker ? &iso : nullptr);
+    auto formatted = choices_->FormatInput(GetText(), choices_->date_picker ? &iso : nullptr, nullptr, true);
     if (!formatted || !choices_->AcceptsText(accepted_, *formatted)) {
       SetInvalid(true);
       return false;
@@ -817,6 +871,7 @@ base::span<const Block> SlideBodyAt(const OfficeDocument& doc, size_t index) {
 
 Block SlideMarker(const Block& block) {
   Block marker;
+  marker.embedded_fonts = block.embedded_fonts;
   const auto& text = block.TypingAt(0);
   auto& run = marker.runs.emplace_back(block.list_marker);
   run.rgb = block.slide_bullet_color ? block.slide_bullet_color : text.rgb;
@@ -884,7 +939,7 @@ gfx::Size FittedSlideSize(const OfficeDocument& doc, base::span<const Block> par
     text->SetFontList(BlockFont(block));
     text->SetMultiline(true);
     text->SetWordWrapBehavior(gfx::WRAP_LONG_WORDS);
-    text->SetDisplayRect(gfx::Rect(fixed_frame && !first.wrap_text_in_shape ? 100000 : available, 100000));
+    text->SetDisplayRect(gfx::Rect(available, 100000));
     text->SetText(block.Text());
     StyleRuns(text.get(), block, block.runs);
     const auto size = text->GetStringSize();
@@ -932,13 +987,16 @@ gfx::Size FittedSlideSize(const OfficeDocument& doc, base::span<const Block> par
 // Measure every paragraph at the same scale. Keep the authored scale on undo.
 bool FitSlideText(OfficeDocument& doc, size_t index) {
   const auto& block = doc.blocks[index];
-  if (!block.normal_autofit_scale || block.bounds.IsEmpty() ||
+  if (block.bounds.IsEmpty() ||
       block.slide_direction == Block::TextDirection::kOther || block.slide_table_cell || block.shape < 0) return false;
   const auto body = SlideBodyAt(doc, index);
   size_t start = body.data() - doc.blocks.data();
   auto paragraphs = base::span(doc.blocks).subspan(start, body.size());
+  const bool diagram = std::ranges::any_of(paragraphs, [](const Block& p) { return p.diagram_minimum_scale.has_value(); });
+  if (!diagram && !block.normal_autofit_scale) return false;
   auto scale = [&](double value) {
-    for (auto& paragraph : paragraphs) paragraph.slide_font_scale = value;
+    for (auto& paragraph : paragraphs)
+      paragraph.slide_font_scale = diagram ? std::max(value, paragraph.diagram_minimum_scale.value_or(1.)) : value;
   };
   double original = block.slide_font_scale;
   bool edited = false;
@@ -947,7 +1005,7 @@ bool FitSlideText(OfficeDocument& doc, size_t index) {
     edited |= p.runs != p.original || p.source_index == previous;
     previous = p.source_index;
   }
-  if (edited) {
+  if (edited || diagram) {
     auto fits = [&](int percent) {
       scale(percent / 100.);
       return FittedSlideSize(doc, body, true) == block.bounds.size();
@@ -976,9 +1034,21 @@ std::vector<libcr::TextHighlight> RunHighlights(base::span<const Run> runs) {
   return result;
 }
 
+void SetDrawingBrush(cc::PaintFlags& ink, const SlideGradient* gradient, const SkRect& rect, const WordShading* pattern);
+
 struct TextLines {
+  enum class VerticalSpacing { kNone, kJustify, kDistributed };
+  VerticalSpacing vertical_spacing = VerticalSpacing::kNone;
   std::unique_ptr<gfx::RenderText> stacked;
-  struct Pattern { gfx::Range range; SkColor color; Run::LinePattern style; bool heavy; };
+  struct Pattern {
+    gfx::Range range;
+    SkColor color;
+    Run::LinePattern style;
+    bool heavy;
+    std::shared_ptr<const SlideGradient> gradient;
+    std::shared_ptr<const WordShading> pattern;
+    bool twice;
+  };
   std::vector<libcr::DoubleTextLine> double_lines;
   struct Accounting { gfx::Range range; SkColor color; bool twice; };
   std::vector<Accounting> accounting;
@@ -993,6 +1063,7 @@ struct TextLines {
     std::string alignment;
   };
   std::vector<Annotation> annotations;
+  gfx::Insets cell_indent;
   bool trim_spaces = false;
 };
 
@@ -1007,7 +1078,7 @@ TextLines CollectTextLines(base::span<const Run> runs, SkColor fallback, std::op
           *result.borders.back().second == *run.character_border) result.borders.back().first.set_end(end);
       else result.borders.emplace_back(gfx::Range(start, end), run.character_border);
     }
-    const SkColor foreground = animated.value_or(run.rgb ? SK_ColorBLACK | *run.rgb : fallback);
+    const SkColor foreground = animated.value_or(run.rgb ? run.TextColor() : fallback);
     if (char16_t mark = WordEmphasisGlyph(run); mark && end > start) {
       const int size = std::max(4, (run.size ? run.size : 16) / 2);
       const auto& family = run.east_asian_family.empty() ? run.family : run.east_asian_family;
@@ -1016,19 +1087,27 @@ TextLines CollectTextLines(base::span<const Run> runs, SkColor fallback, std::op
       result.annotations.push_back({gfx::Range(start, end), std::u16string(1, mark), font, foreground,
                                     true, run.emphasis == Run::Emphasis::kUnderDot});
     }
-    const SkColor underline = run.underline_color.value_or(foreground);
-    if (run.underline == Run::Underline::kDouble && start < end)
-      result.double_lines.push_back({gfx::Range(start, end), underline});
+    const SkColor underline = run.underline_follows_text && run.text_no_fill ? SK_ColorTRANSPARENT : run.underline_color.value_or(foreground);
+    const bool brush = run.HasUnderlineBrush();
+    auto add_underline = [&](gfx::Range range) {
+      result.patterns.push_back({range, underline, run.slide_underline, run.heavy_underline,
+          run.underline_follows_text ? run.text_gradient : run.underline_gradient,
+          run.underline_follows_text ? run.text_pattern : run.underline_pattern, run.underline == Run::Underline::kDouble});
+    };
+    if (run.underline == Run::Underline::kDouble && start < end) {
+      if (brush) add_underline(gfx::Range(start, end));
+      else result.double_lines.push_back({gfx::Range(start, end), underline});
+    }
     if (run.double_strike && start < end)
       result.double_lines.push_back({gfx::Range(start, end), foreground, true});
-    if (run.underline == Run::Underline::kSingle && (run.underline_color || run.slide_underline != Run::LinePattern::kSolid ||
+    if (run.underline == Run::Underline::kSingle && (brush || run.underline_color || run.slide_underline != Run::LinePattern::kSolid ||
         (trim_spaces && run.text.contains(u' '))) && start < end)
-      result.patterns.push_back({gfx::Range(start, end), underline, run.slide_underline, run.heavy_underline});
-    if (run.underline == Run::Underline::kWords && run.underline_color) {
+      add_underline(gfx::Range(start, end));
+    if (run.underline == Run::Underline::kWords && (brush || run.underline_color)) {
       size_t word = 0;
       for (size_t i = 0; i <= run.text.size(); ++i) {
         if (i != run.text.size() && !u_isUWhiteSpace(run.text[i])) continue;
-        if (word < i) result.patterns.push_back({gfx::Range(start + word, start + i), underline, Run::LinePattern::kSolid, false});
+        if (word < i) add_underline(gfx::Range(start + word, start + i));
         word = i + 1;
       }
     }
@@ -1169,7 +1248,21 @@ void PaintTextLines(gfx::Canvas& canvas, gfx::RenderText& text, const TextLines&
     const auto span = line.range.Intersect(gfx::Range(offset, offset + text.text().size()));
     if (!span.IsValid() || span.is_empty()) continue;
     for (const auto& box : text.GetSubstringBounds(gfx::Range(span.start() - offset, span.end() - offset))) {
-      DrawUnderlinePattern(canvas, box, line.style, line.heavy, line.color);
+      cc::PaintFlags ink;
+      ink.setColor(line.color);
+      ink.setStrokeWidth(1);
+      const int unit = std::max(1, box.height() / 16);
+      const int bands = line.twice || line.style == Run::LinePattern::kWavy ? 3 :
+                        line.style == Run::LinePattern::kDoubleWave ? 6 : 1;
+      auto bounds = SkRect::MakeXYWH(box.x(), box.bottom() - (bands + int(line.heavy)) * unit,
+                                     box.width(), (bands + int(line.heavy)) * unit);
+      SetDrawingBrush(ink, line.gradient.get(), bounds, line.pattern.get());
+      DrawUnderlinePattern(canvas, box, line.style, line.heavy, line.color, &ink);
+      if (line.twice) {
+        auto upper = box;
+        upper.Offset(0, -2 * unit);
+        DrawUnderlinePattern(canvas, upper, line.style, line.heavy, line.color, &ink);
+      }
     }
   }
   canvas.Restore();
@@ -1312,7 +1405,7 @@ std::vector<HyphenStyle> HyphenStyles(const Block& block, base::span<const Run> 
     int size = run.size ? run.size : font.GetFontSize();
     if (complex && run.complex_half_points) size = std::clamp((run.complex_half_points * 2 + 1) / 3, 1, 512);
     result.push_back({end, family.empty() ? font.Derive(size - font.GetFontSize(), style, weight) :
-        gfx::FontList({family}, style, size, weight), run.rgb ? SK_ColorBLACK | *run.rgb : color});
+        gfx::FontList({family}, style, size, weight), run.rgb ? run.TextColor() : color});
   }
   return result;
 }
@@ -1366,7 +1459,7 @@ gfx::Transform SlideTextTransform(const OfficeDocument& doc, const Block& block,
 
 void PaintEastAsianText(gfx::Canvas* canvas, gfx::RenderText& render, gfx::Size size,
                         base::span<const Run> runs, size_t offset,
-                        base::FunctionRef<void(gfx::Canvas*)> paint, bool word_cell = false) {
+                        base::FunctionRef<void(gfx::Canvas*)> paint, bool word_cell = false, bool stacked = false) {
   gfx::Rect clip;
   if (!canvas->GetClipBounds(&clip)) return;
   clip.Intersect(gfx::Rect(size));
@@ -1392,7 +1485,7 @@ void PaintEastAsianText(gfx::Canvas* canvas, gfx::RenderText& render, gfx::Size 
   for (const auto& run : runs) {
     if (start >= offset + end) break;
     const size_t limit = start + run.text.size();
-    if (run.kumimoji && limit > offset + first) {
+    if (!stacked && run.kumimoji && limit > offset + first) {
       for (size_t at = std::max(start, offset + first); at < std::min(limit, offset + end);) {
         const auto digit = [&](size_t i) { return render.text()[i-offset] >= u'0' && render.text()[i-offset] <= u'9'; };
         if (!digit(at)) { ++at; continue; }
@@ -1409,7 +1502,7 @@ void PaintEastAsianText(gfx::Canvas* canvas, gfx::RenderText& render, gfx::Size 
       if (word_cell) {
         const int width = u_getIntPropertyValue(code, UCHAR_EAST_ASIAN_WIDTH);
         if (width != U_EA_WIDE && width != U_EA_FULLWIDTH && width != U_EA_HALFWIDTH) continue;
-      } else {
+      } else if (!stacked) {
         const int orientation = u_getIntPropertyValue(code, UCHAR_VERTICAL_ORIENTATION);
         if (orientation != U_VO_UPRIGHT && orientation != U_VO_TRANSFORMED_UPRIGHT) continue;
       }
@@ -1471,9 +1564,10 @@ void VisitTextWarp(const Block::TextWarp& warp, gfx::RenderText& render, gfx::Si
   const float w = area.width(), h = area.height();
   if (w <= 0 || h <= 0) return;
   using Shape = Block::TextWarp::Shape;
-  const bool arch = warp.shape == Shape::kCircle || warp.shape == Shape::kArchUp || warp.shape == Shape::kArchDown;
+  const bool pour = warp.shape == Shape::kArchUpPour || warp.shape == Shape::kArchDownPour;
+  const bool arch = pour || warp.shape == Shape::kCircle || warp.shape == Shape::kArchUp || warp.shape == Shape::kArchDown;
   SkPathMeasure arc;
-  const float thickness = std::min(h * .5f, float(source.height()));
+  const float thickness = pour ? 0.f : std::min(h * .5f, float(source.height()));
   if (arch) {
     const float angle = warp.adjust / 60000.f;
     const float end = angle < 180 ? 180 - angle : 540 - angle;
@@ -1492,7 +1586,7 @@ void VisitTextWarp(const Block::TextWarp& warp, gfx::RenderText& render, gfx::Si
     float start = param(angle);
     float span = std::fmod(param(angle + sweep) - start + 360.f, 360.f);
     if (sweep >= 359.9999f) span = 359.9999f;
-    if (warp.shape == Shape::kArchDown) {
+    if (warp.shape == Shape::kArchDown || warp.shape == Shape::kArchDownPour) {
       start = param(end);
       span = -span;
     }
@@ -1505,8 +1599,17 @@ void VisitTextWarp(const Block::TextWarp& warp, gfx::RenderText& render, gfx::Si
     if (arch) {
       SkPoint point{}, tangent{1, 0};
       if (!arc.getPosTan(t * arc.getLength(), &point, &tangent)) return SkPoint{w / 2 + area.x(), h / 2 + area.y()};
-      x = point.x() - tangent.y() * thickness * (v - .5f);
-      y = point.y() + tangent.x() * thickness * (v - .5f);
+      if (pour) {
+        // Keep the collapsed inner arc subpixel-wide so the inverse transform
+        // used by drawing and hit testing exists even at the zero adjustment.
+        const float inner = std::max(.01f / std::max(w, h), warp.phase / 100000.f);
+        const float radius = std::lerp(inner, 1.f, warp.shape == Shape::kArchDownPour ? v : 1.f - v);
+        x = w / 2 + (point.x() - w / 2) * radius;
+        y = h / 2 + (point.y() - h / 2) * radius;
+      } else {
+        x = point.x() - tangent.y() * thickness * (v - .5f);
+        y = point.y() + tangent.x() * thickness * (v - .5f);
+      }
     } else if (warp.shape == Shape::kCurveUp || warp.shape == Shape::kCurveDown) {
       const float d = h * warp.adjust / 100000.f;
       const float u = warp.shape == Shape::kCurveUp ? 1-t : t;
@@ -1528,7 +1631,7 @@ void VisitTextWarp(const Block::TextWarp& warp, gfx::RenderText& render, gfx::Si
   };
   // An arch follows a baseline. Keep each shaped grapheme upright relative
   // to its local tangent, including combining marks and bidirectional text.
-  if (arch && render.GetNumLines() == 1 && render.text().size() <= 2048 && arc.getLength() > 0) {
+  if (arch && !pour && render.GetNumLines() == 1 && render.text().size() <= 2048 && arc.getLength() > 0) {
     for (size_t index = 0; index < render.text().size();) {
       const auto end = render.IndexOfAdjacentGrapheme(index, gfx::CURSOR_FORWARD);
       if (end <= index) break;
@@ -1616,7 +1719,7 @@ bool HasBookmark(const OfficeDocument& doc, const Block& block, int index) {
   const auto& name = block.link_targets[index];
   if (name.starts_with(kExternalLink)) return true;
   if (doc.format == "pptx") return doc.slide_by_part.contains(name) || name.starts_with("ppaction://hlinkshowjump?jump=") || name.starts_with("ppaction://customshow?id=");
-  return name.empty() || doc.bookmarks.contains(name);
+  return name.starts_with(kWordPercentLink) || name.empty() || doc.bookmarks.contains(name);
 }
 
 bool TextRangeContains(gfx::RenderText* text, gfx::Range range, gfx::Point point) {
@@ -1643,11 +1746,11 @@ std::u16string GridFormula(const OfficeDocument& doc, const Block& cell) {
 }
 
 std::u16string GridDisplayText(const OfficeDocument& doc, const Block& cell, const Calculation& result,
-                               std::optional<uint32_t>* color, const DifferentialStyle* style) {
+                               std::optional<uint32_t>* color, const DifferentialStyle* style, bool printing = false) {
   const auto& sheet = doc.worksheet_styles[cell.section];
   if (cell.cell_image) return {};
   using Errors = WorksheetStyles::PrintPage::Errors;
-  if (sheet.view == WorksheetStyles::View::kPageLayout && sheet.print_page.errors != Errors::kDisplayed) {
+  if ((printing || sheet.view == WorksheetStyles::View::kPageLayout) && sheet.print_page.errors != Errors::kDisplayed) {
     const auto value = doc.ScalarValue(cell, result);
     if (value && std::holds_alternative<std::string>(value->value)) {
       switch (sheet.print_page.errors) {
@@ -1674,11 +1777,15 @@ void SetSheetReadingOrder(gfx::RenderText& render, int order) {
   render.SetDirectionalityMode(rtl ? gfx::DIRECTIONALITY_FORCE_RTL : gfx::DIRECTIONALITY_FORCE_LTR);
 }
 
-void AlignSheetText(const OfficeDocument& doc, const Block& block, gfx::RenderText& render, bool editing, const Calculation& result, bool show_formula) {
+void AlignSheetText(const OfficeDocument& doc, const Block& block, gfx::RenderText& render, bool editing, const Calculation& result, bool show_formula,
+                    const DifferentialStyle& conditional) {
   const auto& style = doc.cell_styles[block.cell_style];
   const auto table = doc.worksheet_styles[block.section].TableStyleAt({block.row, block.column});
-  const auto& horizontal = style.horizontal.empty() ? table.horizontal : style.horizontal;
-  const auto& vertical = style.vertical.empty() ? table.vertical : style.vertical;
+  const auto& horizontal = !conditional.horizontal.empty() ? conditional.horizontal :
+                           style.horizontal.empty() ? table.horizontal : style.horizontal;
+  const auto& vertical = !conditional.vertical.empty() ? conditional.vertical :
+                         style.vertical.empty() ? table.vertical : style.vertical;
+  const bool space_lines = !editing && !show_formula && (vertical == "justify" || vertical == "distributed");
   auto alignment = gfx::ALIGN_LEFT;
   if (horizontal == "center" || horizontal == "centerContinuous") alignment = gfx::ALIGN_CENTER;
   else if (horizontal == "right") alignment = gfx::ALIGN_RIGHT;
@@ -1694,11 +1801,65 @@ void AlignSheetText(const OfficeDocument& doc, const Block& block, gfx::RenderTe
              (doc.EnteredFormula(block) && !editing)) alignment = gfx::ALIGN_RIGHT;
   }
   SetSheetReadingOrder(render, style.reading_order);
+  const bool distributed = horizontal == "distributed";
+  const bool justify = !editing && !show_formula && (distributed || horizontal == "justify");
+  const bool last = justify && conditional.justify_last_line.value_or(
+      style.justify_last_line.value_or(table.justify_last_line.value_or(false)));
+  std::vector<size_t> breaks;
+  if (last) {
+    for (size_t i = 0; i < render.text().size(); ++i)
+      if (render.text()[i] == u'\n' || render.text()[i] == u'\r') breaks.push_back(i);
+  }
+  render.SetJustification(justify, last, std::move(breaks), distributed);
   if (show_formula) alignment = gfx::ALIGN_LEFT;
   render.SetHorizontalAlignment(alignment);
-  render.SetVerticalAlignment(vertical == "top" ? gfx::ALIGN_TOP :
+  render.SetVerticalAlignment(space_lines || vertical == "top" ? gfx::ALIGN_TOP :
       vertical == "center" ? gfx::ALIGN_MIDDLE : gfx::ALIGN_BOTTOM);
-  render.SetMultiline((style.explicit_wrap ? style.wrap_text : table.wrap.value_or(style.wrap_text)) || render.text().find(u'\n') != std::u16string_view::npos);
+  render.SetMultiline(space_lines || justify || (style.explicit_wrap ? style.wrap_text : table.wrap.value_or(style.wrap_text)) || render.text().find(u'\n') != std::u16string_view::npos);
+}
+
+gfx::Insets SheetTextIndent(const OfficeDocument& document, const CellStyle& style) {
+  if (!style.indent || (style.horizontal != "left" && style.horizontal != "right" && style.horizontal != "distributed")) return {};
+  gfx::FontList normal(gfx::Font(document.normal_font, base::ClampRound(document.normal_font_points * 4 / 3)));
+  const int inset = base::ClampRound(style.indent * 3 * gfx::GetStringWidthF(u" ", normal));
+  return gfx::Insets::TLBR(0, style.horizontal == "right" ? 0 : inset, 0, style.horizontal == "left" ? 0 : inset);
+}
+
+void PaintSheetLines(gfx::Canvas& canvas, gfx::RenderText& render, const TextLines& lines, gfx::Rect box) {
+  render.SetDisplayRect(box);
+  const bool space = lines.vertical_spacing != TextLines::VerticalSpacing::kNone;
+  const int extra = space ? box.height() - render.GetStringSize().height() : 0;
+  if (extra <= 0 || render.GetNumLines() <= 1) {
+    gfx::ScopedCanvas scoped(&canvas);
+    if (extra > 0 && lines.vertical_spacing == TextLines::VerticalSpacing::kDistributed)
+      canvas.Translate(gfx::Vector2d(0, extra / 2));
+    render.Draw(&canvas);
+    PaintTextLines(canvas, render, lines);
+    return;
+  }
+
+  // Record the natural line layout once so decorations move with each line.
+  render.SetDisplayRect(gfx::Rect(box.size()));
+  cc::InspectableRecordPaintCanvas recorder(box.size());
+  gfx::Canvas natural(&recorder, canvas.image_scale());
+  render.Draw(&natural);
+  PaintTextLines(natural, render, lines);
+  auto record = recorder.ReleaseAsRecord();
+  const size_t count = render.GetNumLines();
+  const int height = render.GetStringSize().height();
+  gfx::ScopedCanvas scoped(&canvas);
+  canvas.ClipRect(box);
+  canvas.Translate(box.OffsetFromOrigin());
+  for (size_t i = 0; i < count; ++i) {
+    int top = i ? render.GetLineOffset(i).y() : 0;
+    int bottom = i + 1 == count ? height : render.GetLineOffset(i + 1).y();
+    const int shift = base::ClampRound(double(extra) * i / (count - 1));
+    gfx::ScopedCanvas line(&canvas);
+    canvas.Translate(gfx::Vector2d(0, shift));
+    canvas.ClipRect(gfx::Rect(0, top, box.width(), bottom - top));
+    canvas.sk_canvas()->drawPicture(record);
+  }
+  render.SetDisplayRect(box);
 }
 
 void PaintSheetCellText(gfx::Canvas& canvas, gfx::RenderText& render, const TextLines& lines,
@@ -1720,15 +1881,13 @@ void PaintSheetCellText(gfx::Canvas& canvas, gfx::RenderText& render, const Text
     if (render.horizontal_alignment() == gfx::ALIGN_RIGHT) box.Offset(extra, 0);
     if (render.horizontal_alignment() == gfx::ALIGN_CENTER) box.Offset(extra / 2, 0);
     box.set_width(width);
-    stacked.SetDisplayRect(box);
-    stacked.Draw(&canvas);
-    PaintTextLines(canvas, stacked, lines);
+    PaintSheetLines(canvas, stacked, lines, box);
     return;
   }
-  if (!style.text_angle && !style.shrink_to_fit) {
-    render.SetDisplayRect(box);
-    render.Draw(&canvas);
-    PaintTextLines(canvas, render, lines);
+  if (style.shrink_to_fit && lines.vertical_spacing != TextLines::VerticalSpacing::kNone) render.SetDisplayRect(box);
+  if (!style.text_angle && (!style.shrink_to_fit || (lines.vertical_spacing != TextLines::VerticalSpacing::kNone &&
+      (render.GetNumLines() > 1 || render.GetStringSize().width() <= box.width())))) {
+    PaintSheetLines(canvas, render, lines, box);
     return;
   }
   const auto original = render.display_rect();
@@ -1771,6 +1930,8 @@ void ApplySheetRuns(gfx::RenderText& render, const std::vector<Run>& runs, const
     range = SheetDisplayRange(range, offsets);
     if (range.is_empty()) continue;
     if (run.rgb && !style.foreground) render.ApplyColor(SK_ColorBLACK | *run.rgb, range);
+    if (run.baseline == Run::Baseline::kSuperscript) render.ApplyBaselineStyle(gfx::BaselineStyle::kSuperscript, range);
+    if (run.baseline == Run::Baseline::kSubscript) render.ApplyBaselineStyle(gfx::BaselineStyle::kSubscript, range);
     if (run.sheet_bold && !style.bold) render.ApplyWeight(*run.sheet_bold ? gfx::Font::Weight::BOLD : gfx::Font::Weight::NORMAL, range);
     if (run.sheet_italic && !style.italic) render.ApplyStyle(gfx::TEXT_STYLE_ITALIC, *run.sheet_italic, range);
     if (run.sheet_underline && !style.underline) {
@@ -1835,7 +1996,8 @@ std::optional<SheetDiagonal> EffectiveDiagonal(const DifferentialStyle& conditio
   return conditional.diagonal ? conditional.diagonal : direct.diagonal ? direct.diagonal : table.diagonal;
 }
 
-std::shared_ptr<const CellBrush> EffectiveCellBrush(const OfficeDocument& doc, const Block& cell, const DifferentialStyle& conditional) {
+std::shared_ptr<const CellBrush> EffectiveCellBrush(const OfficeDocument& doc, const Block& cell, const DifferentialStyle& conditional, bool printing = false) {
+  if (doc.worksheet_styles[cell.section].OmitCellShading(printing)) return {};
   if (conditional.fill) return conditional.brush;
   const auto& base = doc.cell_styles[cell.cell_style].appearance;
   if (base.fill) return base.brush;
@@ -1844,11 +2006,12 @@ std::shared_ptr<const CellBrush> EffectiveCellBrush(const OfficeDocument& doc, c
 
 SkColor StyleSheetText(const OfficeDocument& doc, const Block& block, gfx::RenderText& source,
                       const DifferentialStyle& style, std::optional<uint32_t> color,
-                      TextLines& lines, bool display = true) {
+                      TextLines& lines, bool display = true, bool printing = false) {
   const auto& base_style = doc.cell_styles[block.cell_style].appearance;
-  const auto table = doc.worksheet_styles[block.section].TableStyleAt({block.row, block.column});
+  const auto& sheet = doc.worksheet_styles[block.section];
+  const auto table = sheet.TableStyleAt({block.row, block.column});
   const auto fill = style.fill ? style.fill : base_style.fill ? base_style.fill : table.fill;
-  const SkColor background = fill ? SK_ColorBLACK | *fill : SK_ColorWHITE;
+  const SkColor background = fill && !sheet.OmitCellShading(printing) ? SK_ColorBLACK | *fill : SK_ColorWHITE;
 
   if (style.foreground) color = style.foreground;
   else if (!color) color = table.foreground && !doc.cell_styles[block.cell_style].explicit_font_color ?
@@ -1856,6 +2019,10 @@ SkColor StyleSheetText(const OfficeDocument& doc, const Block& block, gfx::Rende
   const SkColor ink = color ? SK_ColorBLACK | *color : color_utils::GetColorWithMaxContrast(background);
   lines = {};
   const auto& xf = doc.cell_styles[block.cell_style];
+  lines.cell_indent = SheetTextIndent(doc, xf);
+  const auto& vertical = !style.vertical.empty() ? style.vertical : xf.vertical.empty() ? table.vertical : xf.vertical;
+  if (display && vertical == "justify") lines.vertical_spacing = TextLines::VerticalSpacing::kJustify;
+  if (display && vertical == "distributed") lines.vertical_spacing = TextLines::VerticalSpacing::kDistributed;
   std::vector<size_t> offsets;
   const std::u16string_view original = source.text();
   if (display && xf.stacked_text && !original.empty()) {
@@ -1906,6 +2073,7 @@ SkColor StyleSheetText(const OfficeDocument& doc, const Block& block, gfx::Rende
       offset = end;
     }
   } else decorate(gfx::Range(0, render.text().size()), underline, ink);
+  render.SetBaselineStyle(gfx::BaselineStyle::kNormalBaseline);
   render.SetWeight(style.bold.value_or(base_style.bold.value_or(table.bold.value_or(false))) ? gfx::Font::Weight::BOLD : gfx::Font::Weight::NORMAL);
   render.SetStyle(gfx::TEXT_STYLE_ITALIC, style.italic.value_or(base_style.italic.value_or(table.italic.value_or(false))));
   render.SetStyle(gfx::TEXT_STYLE_STRIKE, style.strike.value_or(xf.explicit_strike ? xf.strike : table.strike.value_or(xf.strike)));
@@ -1941,6 +2109,12 @@ SkColor StyleSheetText(const OfficeDocument& doc, const Block& block, gfx::Rende
     if (!style.foreground && !xf.explicit_font_color) render.SetColor(0xff0563c1);
     if (!style.underline && !xf.explicit_underline) render.SetStyle(gfx::TEXT_STYLE_UNDERLINE, true);
   }
+  if (sheet.MonochromePage(printing)) {
+    render.SetColor(SK_ColorBLACK);
+    for (auto& line : lines.double_lines) line.color = SK_ColorBLACK;
+    for (auto& line : lines.accounting) line.color = SK_ColorBLACK;
+    for (auto& annotation : lines.annotations) annotation.color = SK_ColorBLACK;
+  }
   return background;
 }
 
@@ -1956,16 +2130,19 @@ void PaintTabLeaders(gfx::Canvas& canvas, gfx::RenderText& text, const TabLeader
 class ParagraphField : public views::Textarea {
   METADATA_HEADER(ParagraphField, views::Textarea)
  public:
-  ParagraphField(size_t index, const OfficeDocument& doc, views::TextfieldController* controller,
+  ParagraphField(size_t index, const OfficeDocument& doc, PictureLoader* pictures, views::TextfieldController* controller,
                  base::RepeatingCallback<void(bool)> history,
                  base::RepeatingCallback<void(const std::string&)> follow_bookmark,
                  gfx::Insets insets, bool word, const TypingStyle& typing, base::RepeatingClosure focused)
       : index(index), document_(doc), block_(doc.blocks[index]), word_(word), typing_(typing), history_(std::move(history)),
         follow_bookmark_(std::move(follow_bookmark)), focused_(std::move(focused)) {
     const Block& block = *block_;
+    glyph_pictures_ = LoadGlyphPictures(block.runs, pictures, this);
     if (doc.format == "xlsx") {
       const auto& sheet = doc.worksheet_styles[block.section];
+      insets += SheetTextIndent(doc, doc.cell_styles[block.cell_style]);
       if (auto* link = sheet.HyperlinkAt({block.row, block.column}); link && !link->tooltip.empty()) SetTooltipText(link->tooltip);
+      else if (!sheet.pivots.empty()) SetTooltipText(doc.PivotTooltip(block.section, {block.row, block.column}));
       if (sheet.HasFilterButton({block.row, block.column}))
         insets += gfx::Insets::TLBR(0, sheet.right_to_left ? 16 : 0, 0, sheet.right_to_left ? 0 : 16);
     }
@@ -2000,6 +2177,12 @@ class ParagraphField : public views::Textarea {
     ApplyFormatting(block);
   }
 
+  void SetOverflowPreview(std::unique_ptr<views::View> view) {
+    overflow_preview_ = AddChildView(std::move(view));
+    overflow_preview_->SetCanProcessEventsWithinSubtree(false);
+    overflow_preview_->SetVisible(!HasFocus());
+  }
+
   void SetFragment(size_t begin, size_t end) {
     GetRenderText()->SetVerticalAlignment(gfx::ALIGN_TOP);
     fragment_start_ = begin;
@@ -2032,6 +2215,11 @@ class ParagraphField : public views::Textarea {
     SchedulePaint();
   }
   gfx::Range comment_range_;
+  void SetCodexSelection(gfx::Range range) {
+    if (codex_selection_ == range) return;
+    codex_selection_ = range;
+    SchedulePaint();
+  }
   void SelectDocumentRange(gfx::Range range) { SetSelectedRange(LocalRange(range)); }
   gfx::SelectionModel DocumentSelectionModel() const {
     if (!fragment()) return GetSelectionModel();
@@ -2182,12 +2370,7 @@ class ParagraphField : public views::Textarea {
     views::Textarea::OnMouseCaptureLost();
   }
 
-  gfx::Rect MoveToBookmark(size_t first_run) {
-    size_t offset = 0;
-    for (const auto& run : block_->runs) {
-      if (run.origin >= first_run) break;
-      offset += run.text.size();
-    }
+  gfx::Rect MoveToWordOffset(size_t offset) {
     RequestFocus();
     SelectDocumentRange(gfx::Range(offset));
     return GetRenderText()->GetUpdatedCursorBounds();
@@ -2242,13 +2425,14 @@ class ParagraphField : public views::Textarea {
 
   ui::KeyboardCode LocalArrow(ui::KeyboardCode key) const {
     const auto direction = block_->slide_direction;
-    const bool clockwise = direction == Block::TextDirection::kClockwise || direction == Block::TextDirection::kEastAsian;
+    const bool clockwise = direction == Block::TextDirection::kClockwise || direction == Block::TextDirection::kEastAsian || block_->StackedWordArt();
     if (!fragment() || (!clockwise && direction != Block::TextDirection::kCounterclockwise)) return key;
+    const bool first_column_on_right = clockwise && direction != Block::TextDirection::kWordArt;
     switch (key) {
       case ui::VKEY_UP: return clockwise ? ui::VKEY_LEFT : ui::VKEY_RIGHT;
       case ui::VKEY_DOWN: return clockwise ? ui::VKEY_RIGHT : ui::VKEY_LEFT;
-      case ui::VKEY_LEFT: return clockwise ? ui::VKEY_DOWN : ui::VKEY_UP;
-      case ui::VKEY_RIGHT: return clockwise ? ui::VKEY_UP : ui::VKEY_DOWN;
+      case ui::VKEY_LEFT: return first_column_on_right ? ui::VKEY_DOWN : ui::VKEY_UP;
+      case ui::VKEY_RIGHT: return first_column_on_right ? ui::VKEY_UP : ui::VKEY_DOWN;
       default: return key;
     }
   }
@@ -2322,10 +2506,15 @@ class ParagraphField : public views::Textarea {
       libcr::TextHighlight mark{comment_range_, GetColorProvider()->GetColor(ui::kColorTextfieldSelectionBackground)};
       libcr::PaintTextHighlights(*canvas, *GetRenderText(), base::span_from_ref(mark));
     }
-    if (block_->mark.drawing_text) PaintGlyphShadows(*canvas, *GetRenderText(), *block_);
+    if (!HasFocus() && !codex_selection_.is_empty() && GetFocusBehavior() != FocusBehavior::NEVER) {
+      libcr::TextHighlight mark{codex_selection_, SkColorSetA(GetColorProvider()->GetColor(ui::kColorSysPrimary), 0x70)};
+      libcr::PaintTextHighlights(*canvas, *GetRenderText(), base::span_from_ref(mark), fragment_start_);
+    }
+    if (block_->mark.drawing_text || (word_ && std::ranges::any_of(DrawingRuns(), [](const Run& r) { return r.text_line.has_value(); }))) PaintGlyphShadows(*canvas, *GetRenderText(), DrawingRuns());
   }
 
   void OnPaint(gfx::Canvas* canvas) override {
+    if (overflow_preview_ && !HasFocus()) return;
     if (document_->format == "xlsx" && !editing_cell_) {
       const auto& style = document_->cell_styles[block_->cell_style];
       if (centered_edit_changed && !document_->worksheet_styles[block_->section].show_formulas) {
@@ -2333,7 +2522,7 @@ class ParagraphField : public views::Textarea {
         OnPaintBorder(canvas);
         return;
       }
-      if (style.stacked_text || style.text_angle || style.shrink_to_fit ||
+      if (double_lines_.vertical_spacing != TextLines::VerticalSpacing::kNone || style.stacked_text || style.text_angle || style.shrink_to_fit ||
           (!editing_cell() && document_->worksheet_styles[block_->section].RowDescent(block_->row))) {
         OnPaintBackground(canvas);
         auto box = GetRenderText()->display_rect();
@@ -2346,11 +2535,15 @@ class ParagraphField : public views::Textarea {
       }
     }
     auto paint = [&](gfx::Canvas* target) {
-      if (has_bold_) {
+      if ((word_ || block_->mark.drawing_text) && std::ranges::any_of(DrawingRuns(), [](const Run& run) { return run.text_no_fill || run.HasTextBrush(); })) {
+        OnPaintBackground(target);
+        PaintSlideGlyphs(*target, *GetRenderText(), DrawingRuns(), size(), has_bold_, true, 0, &glyph_pictures_);
+        OnPaintBorder(target);
+      } else if (has_bold_) {
         libcr::PaintDocumentTextWithBold(target, size(),
             [this](gfx::Canvas* bold) { views::Textarea::OnPaint(bold); });
       } else views::Textarea::OnPaint(target);
-      if (block_->mark.drawing_text) PaintGlyphShadows(*target, *GetRenderText(), *block_, true);
+      if (block_->mark.drawing_text) PaintGlyphShadows(*target, *GetRenderText(), DrawingRuns(), true);
       PaintTextLines(*target, *GetRenderText(), double_lines_);
       PaintTabLeaders(*target, *GetRenderText(), leaders_, GetTextColor());
       if (word_) PaintSoftHyphens(GetRenderText(), target, hyphens_);
@@ -2358,8 +2551,8 @@ class ParagraphField : public views::Textarea {
     if (block_->slide_warp && !HasFocus())
       PaintTextWarp(*canvas, *block_->slide_warp, *GetRenderText(), size(), paint);
     else if (block_->rotate_cell_east_asian ||
-             (block_->slide_direction == Block::TextDirection::kEastAsian && block_->shape >= 0))
-      PaintEastAsianText(canvas, *GetRenderText(), size(), block_->runs, fragment_start_, paint, block_->rotate_cell_east_asian);
+             ((block_->slide_direction == Block::TextDirection::kEastAsian || block_->StackedWordArt()) && block_->shape >= 0))
+      PaintEastAsianText(canvas, *GetRenderText(), size(), block_->runs, fragment_start_, paint, block_->rotate_cell_east_asian, block_->StackedWordArt());
     else if (cell_icon_ && cell_icon_->family != CellIcon::kNoIcons) {
       auto previous = GetRenderText()->display_rect();
       auto text_box = previous;
@@ -2372,11 +2565,13 @@ class ParagraphField : public views::Textarea {
 
   void OnFocus() override {
     views::Textarea::OnFocus();
+    if (overflow_preview_) overflow_preview_->SetVisible(false);
     if (document_->format == "xlsx") RefreshDisplay();
     focused_.Run();
   }
   void OnBlur() override {
     views::Textarea::OnBlur();
+    if (overflow_preview_) overflow_preview_->SetVisible(true);
     EndCellEdit();
   }
 
@@ -2480,15 +2675,20 @@ class ParagraphField : public views::Textarea {
     return HasBookmark(*document_, *block_, block_->slide_shape_link) ? block_->slide_shape_link : -1;
   }
 
+  base::span<const Run> DrawingRuns() const {
+    return visible_drawing_runs_ ? base::span(*visible_drawing_runs_) : base::span(block_->runs);
+  }
+
   void UpdateRunStyles(const Block& block) {
+    visible_drawing_runs_.reset();
     if (document_->format == "xlsx") {
       if (GetWidget()) {
         auto result = document_->CalculatedValue(block);
         const bool editing = editing_cell_;
         const bool show_formula = !editing && !GridFormula(*document_, block).empty();
-        AlignSheetText(*document_, block, *GetRenderText(), editing, result, show_formula);
         std::optional<uint32_t> color;
         const auto style = document_->ConditionalStyle(block, result);
+        AlignSheetText(*document_, block, *GetRenderText(), editing, result, show_formula, style);
         cell_brush_ = EffectiveCellBrush(*document_, block, style);
         cell_diagonal_ = EffectiveDiagonal(style, document_->cell_styles[block.cell_style].appearance,
             document_->worksheet_styles[block.section].TableStyleAt({block.row, block.column}));
@@ -2516,6 +2716,8 @@ class ParagraphField : public views::Textarea {
       highlights_ = RunHighlights(visible.runs);
       double_lines_ = CollectTextLines(visible.runs, color_utils::IsDark(PaperColor(block)) ? SK_ColorWHITE : SK_ColorBLACK, {}, block.trim_underlined_spaces);
       hyphens_ = HyphenStyles(visible, visible.runs, GetFontList(), color_utils::IsDark(PaperColor(block)) ? SK_ColorWHITE : SK_ColorBLACK);
+      if (block.mark.drawing_text || (word_ && std::ranges::any_of(visible.runs, [](const Run& r) { return r.text_gradient || r.text_line || r.text_no_fill; })))
+        visible_drawing_runs_ = std::move(visible.runs);
       text_styles_reset_ = false;
       return;
     }
@@ -2531,16 +2733,21 @@ class ParagraphField : public views::Textarea {
       auto after = GetSelectedRange();
       if (GetCompositionTextRange(&composition) && composition.IsValid())
         after = gfx::Range(composition.end());
-      const auto preview = block.RunsWithText(before, after, GetText(), typing_->At(index, before));
+      auto preview = block.RunsWithText(before, after, GetText(), typing_->At(index, before));
       apply(preview);
+      if (word_ || block.mark.drawing_text) visible_drawing_runs_ = std::move(preview);
     } else {
       apply(block.runs);
     }
     text_styles_reset_ = false;
   }
 
+  raw_ptr<views::View> overflow_preview_ = nullptr;
   size_t fragment_start_ = 0;
   size_t fragment_end_ = SIZE_MAX;
+  GlyphPictures glyph_pictures_;
+  std::optional<std::vector<Run>> visible_drawing_runs_;
+  gfx::Range codex_selection_;
   const raw_ref<const OfficeDocument> document_;
   const raw_ref<const Block> block_;
   const bool word_;
@@ -2592,6 +2799,7 @@ class PageText : public views::Button {
     WordTabWidths(block, runs, {}, &leaders_);
     run_positions_.emplace_back(SIZE_MAX, accessible.size());
     rotate_cell_east_asian_ = block.rotate_cell_east_asian;
+    if (std::ranges::any_of(runs, [](const Run& r) { return r.text_gradient || r.text_line || r.text_no_fill; })) gradient_runs_ = runs;
     layout_ = std::make_unique<WordFieldLayout>(block, std::move(runs));
     GetViewAccessibility().SetName(accessible);
     if (links_.empty()) {
@@ -2754,7 +2962,10 @@ class PageText : public views::Button {
       libcr::TextHighlight mark{comment_range_, GetColorProvider()->GetColor(ui::kColorTextfieldSelectionBackground)};
       libcr::PaintTextHighlights(*canvas, *render, base::span_from_ref(mark), offset);
     }
-    if (has_bold_) {
+    if (!gradient_runs_.empty()) {
+      PaintGlyphShadows(*canvas, *render, gradient_runs_, false, offset);
+      PaintSlideGlyphs(*canvas, *render, gradient_runs_, size(), has_bold_, true, offset);
+    } else if (has_bold_) {
       libcr::PaintDocumentTextWithBold(canvas, size(),
           [render](gfx::Canvas* target) { render->Draw(target); });
     } else {
@@ -2778,6 +2989,7 @@ class PageText : public views::Button {
   TextLines double_lines_;
   std::vector<HyphenStyle> hyphens_;
   bool has_bold_ = false;
+  std::vector<Run> gradient_runs_;
   ParagraphFormat::TabStop::Leader right_leader_;
   TabLeaders leaders_;
   std::vector<std::pair<size_t, size_t>> run_positions_;
@@ -2902,36 +3114,58 @@ END_METADATA
 
 using ChartBuildState = std::map<std::pair<int, int>, std::pair<uint64_t, bool>>;
 
+class OfficePicturePainter;
+using ChartIconPainters = std::map<std::string, std::unique_ptr<OfficePicturePainter>>;
 void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect bounds,
-                      const ChartBuildState* build = nullptr);
+                      const ChartBuildState* build = nullptr, const ChartIconPainters* icons = nullptr);
+
+ChartIconPainters LoadChartIcons(const OfficeChart& chart, PictureLoader& loader, base::RepeatingClosure repaint);
 
 class OfficePicturePainter {
  public:
   OfficePicturePainter(const InlinePicture& picture, PictureLoader& loader,
                    std::optional<SlidePictureFill::Tile> tile, base::RepeatingClosure repaint)
       : chart_(picture.chart), source_(picture.source), tile_(tile), repaint_(std::move(repaint)) {
-    if (chart_) return;
+    if (chart_) {
+      chart_icons_ = LoadChartIcons(*chart_, loader, repaint_);
+      return;
+    }
     const auto effects = base::span(picture.color_effects);
-    const bool replace = std::ranges::any_of(effects, [](const auto& e) { return std::holds_alternative<InlinePicture::ColorChange>(e); });
+    const bool ordered_alpha = std::ranges::any_of(effects, [](const auto& e) {
+      return std::holds_alternative<InlinePicture::ColorChange>(e) || std::holds_alternative<InlinePicture::ColorReplacement>(e) || std::holds_alternative<InlinePicture::AlphaReplace>(e) ||
+             std::holds_alternative<InlinePicture::AlphaBiLevel>(e);
+    });
     size_t segment_start = 0;
     for (size_t i = 0; i < effects.size(); ++i) {
       const auto* alpha = std::get_if<InlinePicture::AlphaMod>(&effects[i]);
       const auto* change = std::get_if<InlinePicture::ColorChange>(&effects[i]);
-      if (!alpha && !change) continue;
+      const auto* replace = std::get_if<InlinePicture::AlphaReplace>(&effects[i]);
+      const auto* level = std::get_if<InlinePicture::AlphaBiLevel>(&effects[i]);
+      const auto* solid = std::get_if<InlinePicture::ColorReplacement>(&effects[i]);
+      if (!alpha && !change && !replace && !level && !solid) continue;
       SetColorEffects(effects.subspan(segment_start, i - segment_start));
       segment_start = i + 1;
-      if (replace) {
+      if (ordered_alpha) {
         CollectPixelFilters();
         if (change) {
           pixel_filter_ = SkColorFilters::Compose(ReplacementFilter(*change), pixel_filter_);
+        } else if (solid) {
+          // An opaque source with SrcIn takes the alpha of each input pixel.
+          pixel_filter_ = SkColorFilters::Compose(
+              SkColorFilters::Blend(solid->rgb | SK_ColorBLACK, SkBlendMode::kSrcIn), pixel_filter_);
+        } else if (level) {
+          std::array<uint8_t, 256> table;
+          for (size_t channel = 0; channel < table.size(); ++channel)
+            table[channel] = channel / 255. >= level->threshold ? 255 : 0;
+          pixel_filter_ = SkColorFilters::Compose(SkColorFilters::TableARGB(table.data(), nullptr, nullptr, nullptr), pixel_filter_);
         } else {
-          const float m[20] = {1,0,0,0,0, 0,1,0,0,0, 0,0,1,0,0, 0,0,0,alpha->amount,0};
+          const float m[20] = {1,0,0,0,0, 0,1,0,0,0, 0,0,1,0,0, 0,0,0,alpha ? alpha->amount : 0, replace ? replace->amount : 0};
           pixel_filter_ = SkColorFilters::Compose(SkColorFilters::Matrix(m), pixel_filter_);
         }
       } else opacity_ *= alpha->amount;
     }
     SetColorEffects(effects.subspan(segment_start));
-    if (replace) CollectPixelFilters();
+    if (ordered_alpha) CollectPixelFilters();
     // The view already occupies its document bounds while the worker decodes.
     loader.Request(picture.svg_part, picture.size, true, base::BindOnce(&OfficePicturePainter::Loaded, weak_.GetWeakPtr()));
     loader.Request(picture.part, picture.size, false, base::BindOnce(&OfficePicturePainter::Loaded, weak_.GetWeakPtr()));
@@ -2948,7 +3182,7 @@ class OfficePicturePainter {
       canvas->Translate(gfx::Vector2d((size.width()-fitted.width())/2, (size.height()-fitted.height())/2));
       size = fitted;
     }
-    if (chart_) { PaintOfficeChart(*canvas, *chart_, gfx::Rect(size)); return; }
+    if (chart_) { PaintOfficeChart(*canvas, *chart_, gfx::Rect(size), nullptr, &chart_icons_); return; }
     if (source_.IsEmpty() || size.IsEmpty() || opacity_ <= 0) return;
     cc::PaintFlags opacity;
     opacity.setAlphaf(opacity_);
@@ -3130,6 +3364,7 @@ class OfficePicturePainter {
         tile_->mirror_y ? SkTileMode::kMirror : SkTileMode::kRepeat, &matrix));
     canvas->DrawRect(gfx::Rect(size), paint);
   }
+  ChartIconPainters chart_icons_;
   std::shared_ptr<const OfficeChart> chart_;
   void Loaded(PictureLoader::Result picture) {
     if (picture->vector) vector_asset_ = std::move(picture);
@@ -3152,6 +3387,78 @@ class OfficePicturePainter {
   base::WeakPtrFactory<OfficePicturePainter> weak_{this};
 };
 
+GlyphPictures LoadGlyphPictures(base::span<const Run> runs, PictureLoader* loader, views::View* owner) {
+  GlyphPictures pictures;
+  if (!loader) return pictures;
+  for (const auto& run : runs) {
+    const auto& fill = run.text_picture;
+    if (fill && fill->picture && !pictures.contains(fill))
+      pictures.emplace(fill, std::make_shared<OfficePicturePainter>(*fill->picture, *loader, fill->tile,
+          base::BindRepeating(&views::View::SchedulePaint, base::Unretained(owner))));
+  }
+  return pictures;
+}
+
+ChartIconPainters LoadChartIcons(const OfficeChart& chart, PictureLoader& loader, base::RepeatingClosure repaint) {
+  ChartIconPainters painters;
+  if (chart.pie) for (const auto& series : chart.series) {
+    for (const auto& [index, label] : series.point_labels) {
+      if (label.icon_part.empty() || painters.contains(label.icon_part)) continue;
+      InlinePicture icon{label.icon_part, gfx::Size(96, 96), {}};
+      painters.emplace(label.icon_part, std::make_unique<OfficePicturePainter>(icon, loader, std::nullopt, repaint));
+    }
+  }
+  return painters;
+}
+
+template <typename Paint>
+void PaintSlideReflection(gfx::Canvas& canvas, const DrawingReflection& reflection, gfx::Rect box, const gfx::Transform& orientation, Paint paint) {
+  if (box.IsEmpty() || !reflection.sx || !reflection.sy || (!reflection.start_alpha && !reflection.end_alpha)) return;
+  gfx::ScopedCanvas scoped(&canvas);
+  const SkRect source = gfx::RectToSkRect(box);
+  const float cx = source.centerX(), cy = source.centerY();
+  SkMatrix upright = SkMatrix::I();
+  if (!reflection.rotate) {
+    const float angle = std::atan2(orientation.rc(1, 0), orientation.rc(0, 0)) * 180. / std::numbers::pi;
+    upright.setRotate(angle, cx, cy);
+    const bool flipped = orientation.rc(0, 0) * orientation.rc(1, 1) < orientation.rc(0, 1) * orientation.rc(1, 0);
+    if (flipped) upright.preScale(1, -1, cx, cy);
+    SkMatrix inverse;
+    if (upright.invert(&inverse)) canvas.sk_canvas()->concat(SkM44(inverse));
+  }
+  const SkRect bounds = upright.mapRect(source);
+  const float ax = bounds.left() + bounds.width() * reflection.anchor_x;
+  const float ay = bounds.top() + bounds.height() * reflection.anchor_y;
+  SkMatrix mirror = SkMatrix::Translate(ax + reflection.dx, ay + reflection.dy);
+  mirror.preSkew(reflection.skew_x, reflection.skew_y);
+  mirror.preScale(reflection.sx, reflection.sy);
+  mirror.preTranslate(-ax, -ay);
+  mirror.preConcat(upright);
+  const SkRect target = mirror.mapRect(source);
+  cc::PaintFlags layer;
+  if (reflection.blur > 0)
+    layer.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(reflection.blur / 2, reflection.blur / 2, SkTileMode::kDecal, nullptr));
+  canvas.sk_canvas()->saveLayer(layer);
+  canvas.sk_canvas()->clipRect(target);
+  {
+    gfx::ScopedCanvas reflected(&canvas);
+    canvas.sk_canvas()->concat(SkM44(mirror));
+    paint();
+  }
+  const float x = std::cos(reflection.fade_angle), y = std::sin(reflection.fade_angle);
+  const float span = std::abs(x) * target.width() + std::abs(y) * target.height();
+  auto point = [&](float position) {
+    return SkPoint::Make(target.centerX() + (position - .5f) * span * x, target.centerY() + (position - .5f) * span * y);
+  };
+  SkPoint points[] = {point(reflection.start), point(reflection.end)};
+  SkColor4f colors[] = {{0, 0, 0, reflection.start_alpha}, {0, 0, 0, reflection.end_alpha}};
+  cc::PaintFlags fade;
+  fade.setBlendMode(SkBlendMode::kDstIn);
+  fade.setShader(cc::PaintShader::MakeLinearGradient(points, colors, nullptr, 2, SkTileMode::kClamp));
+  canvas.sk_canvas()->drawRect(target, fade);
+  canvas.Restore();
+}
+
 // Keep the source color and attenuate alpha towards its silhouette.
 cc::PaintFlags SoftEdgeLayer(float radius) {
   const float inset = radius / 2;
@@ -3165,8 +3472,34 @@ cc::PaintFlags SoftEdgeLayer(float radius) {
 
 void ApplyLineDash(cc::PaintFlags& flags, const SlideGeometry::DashPattern& pattern, float width);
 
-class OfficePictureView : public views::View {
-  METADATA_HEADER(OfficePictureView, views::View)
+gfx::Rect VideoControlsRect(gfx::Size size) {
+  const int h = std::min(28, size.height());
+  return gfx::Rect(0, size.height() - h, size.width(), h);
+}
+
+void PaintVideoControls(gfx::Canvas& canvas, gfx::Size size, SlideVideo* player) {
+  const auto bar = VideoControlsRect(size);
+  if (bar.width() < 24 || bar.height() < 12) return;
+  canvas.FillRect(bar, SkColorSetARGB(210, 32, 32, 32));
+  const int y = bar.CenterPoint().y();
+  if (player && !player->paused()) {
+    canvas.FillRect({7, y - 5, 3, 10}, SK_ColorWHITE);
+    canvas.FillRect({13, y - 5, 3, 10}, SK_ColorWHITE);
+  } else {
+    cc::PaintFlags flags;
+    flags.setAntiAlias(true);
+    flags.setColor(SK_ColorWHITE);
+    canvas.DrawPath(SkPath::Polygon({{7.f, float(y - 6)}, {17.f, float(y)}, {7.f, float(y + 6)}}, true), flags);
+  }
+  if (auto progress = player ? player->Progress() : std::nullopt; progress && bar.width() > 36) {
+    const int width = bar.width() - 32;
+    canvas.FillRect({26, y - 1, width, 3}, SK_ColorGRAY);
+    canvas.FillRect({26, y - 1, base::ClampRound(width * *progress), 3}, SK_ColorWHITE);
+  }
+}
+
+class OfficePictureView : public SlideObjectView {
+  METADATA_HEADER(OfficePictureView, SlideObjectView)
  public:
   OfficePictureView(const InlinePicture& picture, PictureLoader& loader,
                     std::optional<SlidePictureFill::Tile> tile = {})
@@ -3202,6 +3535,7 @@ class OfficePictureView : public views::View {
   }
   int Padding() const { return padding_; }
   void ShowSelection(bool selected, gfx::Size size) {
+    ShowSlideSelection(selected);
     if (selected_ == selected && current_size_ == size) return;
     selected_ = selected;
     current_size_ = size;
@@ -3213,7 +3547,7 @@ class OfficePictureView : public views::View {
   }
   bool OnMousePressed(const ui::MouseEvent& event) override {
     if (!select_ || !event.IsOnlyLeftMouseButton()) return false;
-    resizing_ = selected_ && resize_ && ResizeHandle().Contains(event.location());
+    resizing_ = selected_ && resize_ && !HasSlideResizeHandles() && ResizeHandle().Contains(event.location());
     RequestFocus();
     select_.Run();
     press_ = event.location();
@@ -3224,6 +3558,7 @@ class OfficePictureView : public views::View {
   bool OnMouseDragged(const ui::MouseEvent& event) override {
     if (!press_) return false;
     dragging_ |= ExceededDragThreshold(event.root_location() - press_screen_);
+    if (dragging_ && (move_ || resizing_)) ShowSlideDrag(true);
     if (!resizing_ && move_ && dragging_)
       move_.Run(ConvertPointToTarget(this, parent(), event.location()) - press_parent_, false);
     return true;
@@ -3232,6 +3567,7 @@ class OfficePictureView : public views::View {
     if (!press_) return;
     const auto delta = event.location() - *press_;
     press_.reset();
+    ShowSlideDrag(false);
     if (std::exchange(dragging_, false)) {
       if (resizing_) ResizeBy(base::ClampRound(delta.x() * double(current_size_.width()) / frame_size_.width()),
                               base::ClampRound(delta.y() * double(current_size_.height()) / frame_size_.height()));
@@ -3240,11 +3576,13 @@ class OfficePictureView : public views::View {
     resizing_ = false;
   }
   void OnMouseCaptureLost() override {
+    ShowSlideDrag(false);
     if (dragging_ && !resizing_ && move_) move_.Run({}, false);
     dragging_ = resizing_ = false;
     press_.reset();
   }
   bool OnKeyPressed(const ui::KeyEvent& event) override {
+    if (SlideObjectView::OnKeyPressed(event)) return true;
     if (!select_ || event.IsControlDown() || event.IsAltDown()) return false;
     int x = 0, y = 0;
     switch (event.key_code()) {
@@ -3267,7 +3605,12 @@ class OfficePictureView : public views::View {
     stroke_width_ = picture.stroke_width;
     dash_ = picture.dash;
     shadow_ = picture.shadow;
+    inner_shadow_ = picture.inner_shadow;
+    glow_ = picture.glow;
+    reflection_ = picture.reflection;
     double extent = stroke_ ? stroke_width_ / 2. : 0;
+    if (reflection_) extent += reflection_->Padding(frame_size_);
+    if (glow_) extent += 1.5 * glow_->blur;
     if (shadow_) extent += std::hypot(shadow_->x, shadow_->y) + 1.5 * shadow_->blur;
     return padding_ = base::ClampCeil(std::min(extent, 32768.));
   }
@@ -3278,41 +3621,68 @@ class OfficePictureView : public views::View {
     }, weak_.GetWeakPtr()));
     video_->Open(std::move(source), clip);
   }
+  int VideoPadding() const { return padding_; }
   SlideVideo* active_video() { return video_ && video_->active() ? video_.get() : nullptr; }
   void StopVideo() { video_.reset(); SchedulePaint(); }
+  void ShowMediaControls(bool show) {
+    if (std::exchange(media_controls_, show) != show) SchedulePaint();
+  }
+  void SetBulletSize(gfx::Size size) { bullet_size_ = size; }
   void SetPictureMask(SkPath mask) { mask_ = std::move(mask); }
   void OnPaint(gfx::Canvas* canvas) override {
     gfx::ScopedCanvas scoped(canvas);
     canvas->Translate(gfx::Vector2d(padding_, padding_));
-    if (shadow_) canvas->sk_canvas()->saveLayer(ShadowLayer(*shadow_, GetTransform(),
-        cc::DropShadowPaintFilter::ShadowMode::kDrawShadowAndForeground));
-    {
-      gfx::ScopedCanvas image(canvas);
-      if (soft_edge_) canvas->sk_canvas()->saveLayer(SoftEdgeLayer(soft_edge_));
-      if (mask_) canvas->sk_canvas()->clipPath(*mask_, SkClipOp::kIntersect, true);
-      else if (destination_) canvas->ClipRect(gfx::Rect(frame_size_));
-      const auto destination = destination_.value_or(GetLocalBounds());
-      canvas->Translate(destination.origin().OffsetFromOrigin());
-      if (!video_ || !video_->Paint(*canvas, destination.size())) painter_.Paint(canvas, destination.size(), vector_scale_);
-      if (soft_edge_) canvas->Restore();
+    if (!bullet_size_.IsEmpty()) {
+      gfx::Rect visible;
+      if (!canvas->GetClipBounds(&visible)) return;
+      visible.Intersect(GetLocalBounds());
+      const int stride = bullet_size_.width();
+      for (int64_t x = int64_t(visible.x() / stride) * stride; x < visible.right(); x += stride) {
+        gfx::ScopedCanvas image(canvas);
+        canvas->Translate(gfx::Vector2d(static_cast<int>(x), 0));
+        painter_.Paint(canvas, bullet_size_, vector_scale_);
+      }
+      return;
     }
-    if (stroke_) {
-      cc::PaintFlags pen;
-      pen.setAntiAlias(true);
-      pen.setColor(*stroke_);
-      pen.setStyle(cc::PaintFlags::kStroke_Style);
-      pen.setStrokeWidth(stroke_width_);
-      ApplyLineDash(pen, dash_, stroke_width_);
-      if (mask_) canvas->DrawPath(*mask_, pen);
-      else canvas->DrawRect(gfx::Rect(frame_size_), pen);
-    }
-    if (shadow_) canvas->Restore();
+    auto paint = [&] {
+      if (glow_) canvas->sk_canvas()->saveLayer(ShadowLayer(*glow_, GetTransform(),
+          cc::DropShadowPaintFilter::ShadowMode::kDrawShadowAndForeground));
+      if (shadow_) canvas->sk_canvas()->saveLayer(ShadowLayer(*shadow_, GetTransform(),
+          cc::DropShadowPaintFilter::ShadowMode::kDrawShadowAndForeground));
+      {
+        gfx::ScopedCanvas image(canvas);
+        if (soft_edge_) canvas->sk_canvas()->saveLayer(SoftEdgeLayer(soft_edge_));
+        if (inner_shadow_) canvas->sk_canvas()->saveLayer(InnerShadowLayer(*inner_shadow_, true));
+        if (mask_) canvas->sk_canvas()->clipPath(*mask_, SkClipOp::kIntersect, true);
+        else if (destination_) canvas->ClipRect(gfx::Rect(frame_size_));
+        const auto destination = destination_.value_or(GetLocalBounds());
+        canvas->Translate(destination.origin().OffsetFromOrigin());
+        if (!video_ || !video_->Paint(*canvas, destination.size())) painter_.Paint(canvas, destination.size(), vector_scale_);
+        if (inner_shadow_) canvas->Restore();
+        if (soft_edge_) canvas->Restore();
+      }
+      if (stroke_) {
+        cc::PaintFlags pen;
+        pen.setAntiAlias(true);
+        pen.setColor(*stroke_);
+        pen.setStyle(cc::PaintFlags::kStroke_Style);
+        pen.setStrokeWidth(stroke_width_);
+        ApplyLineDash(pen, dash_, stroke_width_);
+        if (mask_) canvas->DrawPath(*mask_, pen);
+        else canvas->DrawRect(gfx::Rect(frame_size_), pen);
+      }
+      if (shadow_) canvas->Restore();
+      if (glow_) canvas->Restore();
+    };
+    if (reflection_) PaintSlideReflection(*canvas, *reflection_, gfx::Rect(frame_size_), GetTransform(), paint);
+    paint();
+    if (media_controls_) PaintVideoControls(*canvas, frame_size_, active_video());
     if (selected_) {
-      canvas->DrawRect(gfx::RectF(destination_ ? frame_size_ : size()), SK_ColorBLUE);
-      if (resize_) {
+      if (!destination_) canvas->DrawRect(gfx::RectF(size()), SK_ColorBLUE);
+      if (resize_ && !HasSlideResizeHandles()) {
         auto handle = ResizeHandle();
         handle.Offset(-padding_, -padding_);
-        canvas->FillRect(handle, SK_ColorBLUE);
+        canvas->FillRect(handle, GetColorProvider()->GetColor(ui::kColorSysPrimary));
       }
     }
   }
@@ -3334,6 +3704,7 @@ class OfficePictureView : public views::View {
   base::RepeatingClosure select_;
   base::RepeatingCallback<void(gfx::Vector2d, bool)> move_;
   base::RepeatingCallback<void(gfx::Size)> resize_;
+  bool media_controls_ = false;
   bool lock_aspect_ = false, selected_ = false, resizing_ = false, dragging_ = false;
   std::optional<gfx::Point> press_;
   gfx::Point press_parent_, press_screen_;
@@ -3360,7 +3731,9 @@ class OfficePictureView : public views::View {
   std::optional<uint32_t> stroke_;
   float stroke_width_ = 1;
   DrawingLinePattern dash_;
-  std::optional<DrawingShadow> shadow_;
+  std::optional<DrawingShadow> shadow_, inner_shadow_, glow_;
+  std::optional<DrawingReflection> reflection_;
+  gfx::Size bullet_size_;
   float soft_edge_ = 0;
   const bool vector_picture_;
   double vector_scale_ = 1;
@@ -3382,31 +3755,8 @@ void ApplyLineDash(cc::PaintFlags& flags, const SlideGeometry::DashPattern& patt
     flags.setStrokeJoin(cc::PaintFlags::kMiter_Join);
     flags.setStrokeMiter(pattern.miter);
   }
-  if (!pattern.intervals.empty()) {
-    auto scaled = pattern.intervals;
-    for (auto& length : scaled) length *= width;
-    flags.setPathEffect(cc::PathEffect::MakeDash(scaled.data(), scaled.size(), 0));
-    return;
-  }
-  const auto dash = pattern.preset;
-  using Dash = SlideGeometry::Dash;
-  if (dash == Dash::kSolid) return;
-  bool system = dash == Dash::kSystemDot || dash == Dash::kSystemDash ||
-                dash == Dash::kSystemDashDot || dash == Dash::kSystemDashDotDot;
-  int count = 2;
-  float length = 4;
-  switch (dash) {
-    case Dash::kDot: case Dash::kSystemDot: length = 1; break;
-    case Dash::kLongDash: length = 8; break;
-    case Dash::kLongDashDot: length = 8; count = 4; break;
-    case Dash::kLongDashDotDot: length = 8; count = 6; break;
-    case Dash::kDashDot: case Dash::kSystemDashDot: count = 4; break;
-    case Dash::kSystemDashDotDot: count = 6; break;
-    default: break;
-  }
-  const float gap = (system ? 1 : 3) * width;
-  const float intervals[] = {length * width, gap, width, gap, width, gap};
-  flags.setPathEffect(cc::PathEffect::MakeDash(intervals, count, 0));
+  auto intervals = pattern.ScaledIntervals(width);
+  if (!intervals.empty()) flags.setPathEffect(cc::PathEffect::MakeDash(intervals.data(), intervals.size(), 0));
 }
 
 // Offset the component strokes within the original pen envelope. Paint each
@@ -3478,16 +3828,46 @@ void DrawDrawingLine(gfx::Canvas& canvas, const SkPath& path, const cc::PaintFla
   band((inner - 1) / 2, inner);
 }
 
-SkPath RoutedConnectorPath(const SlideGeometry& shape, SkRect box) {
+std::array<float, 3> ConnectorGuides(const SlideGeometry& shape, const SlideAdjustments& values) {
+  std::array<float, 3> guides{shape.adjustment, shape.head_adjustment, shape.third_adjustment};
+  constexpr std::array names{"adj1", "adj2", "adj3"};
+  for (size_t i = 0; i < guides.size(); ++i) {
+    auto it = values.find(names[i]);
+    if (it != values.end()) guides[i] = it->second / 100000.f;
+  }
+  return guides;
+}
+
+SkPath RoutedConnectorPath(const SlideGeometry& shape, SkRect box, const SlideAdjustments& values = {}) {
+  const auto [first, second, third] = ConnectorGuides(shape, values);
   const float x = box.left(), y = box.top(), w = box.width(), h = box.height();
-  const float bend = x + w * shape.adjustment;
+  const float bend = x + w * first;
   SkPathBuilder path;
   path.moveTo(x, y);
-  if (shape.route == SlideGeometry::ConnectorRoute::kCurved3) {
+  using Route = SlideGeometry::ConnectorRoute;
+  const float right = box.right(), bottom = box.bottom();
+  const float level = y + h * second;
+  const float last_bend = x + w * third;
+  if (shape.route == Route::kBent2) {
+    path.lineTo(right, y).lineTo(right, bottom);
+  } else if (shape.route == Route::kBent5) {
+    path.lineTo(bend, y).lineTo(bend, level).lineTo(last_bend, level).lineTo(last_bend, bottom).lineTo(right, bottom);
+  } else if (shape.route == Route::kCurved2) {
+    path.cubicTo(x + w / 2, y, right, y + h / 2, right, bottom);
+  } else if (shape.route == Route::kCurved4 || shape.route == Route::kCurved5) {
+    const bool five = shape.route == Route::kCurved5;
+    const float end_x = five ? last_bend : right;
+    const float mid_x = (bend + end_x) / 2, mid_y = (y + level) / 2, lower_y = (level + bottom) / 2;
+    path.cubicTo((x + bend) / 2, y, bend, (y + mid_y) / 2, bend, mid_y)
+        .cubicTo(bend, (mid_y + level) / 2, (bend + mid_x) / 2, level, mid_x, level);
+    if (five) {
+      path.cubicTo((mid_x + end_x) / 2, level, end_x, (level + lower_y) / 2, end_x, lower_y)
+          .cubicTo(end_x, (lower_y + bottom) / 2, (end_x + right) / 2, bottom, right, bottom);
+    } else path.cubicTo((mid_x + right) / 2, level, right, lower_y, right, bottom);
+  } else if (shape.route == SlideGeometry::ConnectorRoute::kCurved3) {
     path.cubicTo((x + bend)/2, y, bend, y + h/4, bend, y + h/2)
         .cubicTo(bend, y + 3*h/4, (bend + box.right())/2, box.bottom(), box.right(), box.bottom());
   } else if (shape.route == SlideGeometry::ConnectorRoute::kBent4) {
-    const float level = y + h * shape.head_adjustment;
     path.lineTo(bend, y).lineTo(bend, level).lineTo(box.right(), level).lineTo(box.right(), box.bottom());
   } else path.lineTo(box.right(), box.bottom());
   return path.detach();
@@ -3839,6 +4219,127 @@ class SlideGradientBrush {
   std::vector<float> positions_;
 };
 
+}  // namespace
+
+void PaintDrawingGradient(gfx::Canvas& canvas, const gfx::Rect& bounds, const SlideGradient& gradient) {
+  const auto placement = SkMatrix::Translate(bounds.x(), bounds.y());
+  auto shader = SlideGradientBrush(gradient).Shader(bounds.width(), bounds.height(), &placement);
+  if (!shader) return;
+  cc::PaintFlags ink;
+  ink.setShader(std::move(shader));
+  canvas.DrawRect(bounds, ink);
+}
+
+namespace {
+void SetDrawingBrush(cc::PaintFlags& ink, const SlideGradient* gradient, const SkRect& rect, const WordShading* pattern) {
+  ink.setShader(nullptr);
+  if (pattern) {
+    const auto origin = SkMatrix::Translate(rect.x(), rect.y());
+    ink.setColor(SK_ColorWHITE);
+    ink.setShader(PatternShader(*pattern, pattern->foreground, pattern->background, &origin));
+    return;
+  }
+  if (!gradient || rect.isEmpty()) return;
+  const auto placement = SkMatrix::Translate(rect.x(), rect.y());
+  if (auto shader = SlideGradientBrush(*gradient).Shader(rect.width(), rect.height(), &placement)) {
+    ink.setColor(SK_ColorWHITE);
+    ink.setShader(std::move(shader));
+  }
+}
+
+void PaintWordGlyphOutline(gfx::Canvas& canvas, gfx::RenderText& text, const WordTextOutline& style,
+                           SkColor color, float width, const SkPath& clip) {
+  gfx::ScopedCanvas saved(&canvas);
+  canvas.sk_canvas()->clipPath(clip, false);
+  cc::PaintFlags pen;
+  pen.setAntiAlias(true);
+  pen.setStyle(cc::PaintFlags::kStroke_Style);
+  pen.setStrokeWidth(width);
+  pen.setColor(color);
+  pen.setStrokeJoin(cc::PaintFlags::kBevel_Join);
+  ApplyLineDash(pen, style.dash, width);
+  if (style.gradient) {
+    const auto bounds = clip.getBounds();
+    const auto placement = SkMatrix::Translate(bounds.x(), bounds.y());
+    if (auto shader = SlideGradientBrush(*style.gradient).Shader(bounds.width(), bounds.height(), &placement)) {
+      pen.setColor(SK_ColorWHITE);
+      pen.setShader(std::move(shader));
+    }
+  }
+  text.DrawGlyphsWithPaint(&canvas, pen);
+}
+
+void PaintSlideGlyphs(gfx::Canvas& canvas, gfx::RenderText& text, base::span<const Run> runs, gfx::Size size, bool bold,
+                      bool use_gradients, size_t text_offset, const GlyphPictures* pictures,
+                      base::span<const std::pair<gfx::Range, SkColor>> animated) {
+  const bool mask_fill = std::ranges::any_of(runs, [use_gradients](const Run& run) {
+    return use_gradients && (run.text_no_fill || run.HasTextBrush());
+  });
+  if (mask_fill) canvas.sk_canvas()->saveLayer(cc::PaintFlags());
+  if (bold) libcr::PaintDocumentTextWithBold(&canvas, size, [&](gfx::Canvas* target) { text.Draw(target); });
+  else text.Draw(&canvas);
+  if (!mask_fill) return;
+  for (const auto& entry : animated) {
+    auto range = entry.first.Intersect(gfx::Range(0, text.text().size()));
+    if (range.IsValid() && !range.is_empty()) for (const auto& box : text.GetSubstringBounds(range))
+      canvas.sk_canvas()->clipRect(gfx::RectToSkRect(box), SkClipOp::kDifference, false);
+  }
+  if (text.focused()) {
+    for (const auto& selection : text.GetAllSelections()) {
+      if (selection.is_empty()) continue;
+      for (const auto& box : text.GetSubstringBounds(selection))
+        canvas.sk_canvas()->clipRect(gfx::RectToSkRect(box), SkClipOp::kDifference, false);
+    }
+  }
+  size_t offset = 0;
+  for (const auto& run : runs) {
+    const size_t start = offset;
+    offset += run.text.size();
+    if ((!run.text_no_fill && (!use_gradients || !run.HasTextBrush())) || offset <= text_offset || start >= text_offset + text.text().size()) continue;
+    const size_t from = std::max(start, text_offset) - text_offset;
+    const size_t end = std::min(offset - text_offset, text.text().size());
+    if (from == end) continue;
+    auto boxes = text.GetSubstringBounds(gfx::Range(from, end));
+    gfx::Rect bounds;
+    SkPathBuilder path;
+    for (const auto& box : boxes) {
+      bounds.Union(box);
+      path.addRect(gfx::RectToSkRect(box));
+    }
+    if (bounds.IsEmpty()) continue;
+    cc::PaintFlags fill;
+    gfx::ScopedCanvas clipped(&canvas);
+    canvas.sk_canvas()->clipPath(path.detach(), false);
+    if (run.text_no_fill) {
+      fill.setBlendMode(SkBlendMode::kClear);
+    } else if (run.text_picture) {
+      if (!pictures) continue;
+      auto painter = pictures->find(run.text_picture);
+      if (painter == pictures->end()) continue;
+      fill.setBlendMode(SkBlendMode::kSrcIn);
+      canvas.sk_canvas()->saveLayer(gfx::RectToSkRect(bounds), fill);
+      const auto& image = *run.text_picture;
+      const auto& image_size = image.picture->size;
+      canvas.Translate(gfx::Vector2d(bounds.x() + base::ClampRound(bounds.width() * (image.picture_origin.x() / 1024.)),
+                                     bounds.y() + base::ClampRound(bounds.height() * (image.picture_origin.y() / 1024.))));
+      painter->second->Paint(&canvas, gfx::Size(base::ClampRound(bounds.width() * (image_size.width() / 1024.)),
+                                               base::ClampRound(bounds.height() * (image_size.height() / 1024.))));
+      canvas.Restore();
+      continue;
+    } else {
+      const auto placement = SkMatrix::Translate(bounds.x(), bounds.y());
+      auto shader = run.text_pattern ? PatternShader(*run.text_pattern, run.text_pattern->foreground,
+                                                     run.text_pattern->background, &placement) :
+          SlideGradientBrush(*run.text_gradient).Shader(bounds.width(), bounds.height(), &placement);
+      if (!shader) continue;
+      fill.setShader(std::move(shader));
+      fill.setBlendMode(SkBlendMode::kSrcIn);
+    }
+    canvas.sk_canvas()->drawRect(gfx::RectToSkRect(bounds), fill);
+  }
+  canvas.Restore();
+}
+
 class SlideCellBorder : public views::Border {
  public:
   explicit SlideCellBorder(const SlideCellStyle& style) : style_(style) {
@@ -3888,11 +4389,29 @@ class SlideCellBorder : public views::Border {
 
 
 void PaintChartMarker(gfx::Canvas& canvas, const OfficeChart::Series& series, gfx::Point point,
-                      std::optional<float> bubble_radius = {}, std::optional<uint32_t> bubble_fill = {}) {
+                      std::optional<float> bubble_radius = {}, std::optional<uint32_t> bubble_fill = {},
+                      const SlideGradient* gradient = nullptr, const WordShading* pattern = nullptr) {
   const int pos = point.x(), end = point.y();
   cc::PaintFlags flags;
   flags.setAntiAlias(true);
   const float radius = bubble_radius.value_or(series.marker_size * .5f);
+  const bool plus = series.marker_symbol == "plus", cross = series.marker_symbol == "x";
+  const bool star = series.marker_symbol == "star";
+  if (plus || cross || star) {
+    if (!series.marker_outlined && !series.marker_filled) return;
+    flags.setStrokeWidth(series.marker_outlined ? series.marker_outline_width : 1.f);
+    flags.setColor(series.marker_outlined ? series.marker_outline : bubble_fill.value_or(series.marker_fill));
+    if (plus || star) {
+      canvas.DrawLine(gfx::PointF(pos - radius, end), gfx::PointF(pos + radius, end), flags);
+      canvas.DrawLine(gfx::PointF(pos, end - radius), gfx::PointF(pos, end + radius), flags);
+    }
+    if (cross || star) {
+      const float d = star ? radius * .707107f : radius;
+      canvas.DrawLine(gfx::PointF(pos - d, end - d), gfx::PointF(pos + d, end + d), flags);
+      canvas.DrawLine(gfx::PointF(pos - d, end + d), gfx::PointF(pos + d, end - d), flags);
+    }
+    return;
+  }
   auto draw_marker = [&] {
     if (series.marker_symbol == "dash") {
       canvas.DrawLine(gfx::PointF(pos - radius, end), gfx::PointF(pos + radius, end), flags);
@@ -3917,13 +4436,26 @@ void PaintChartMarker(gfx::Canvas& canvas, const OfficeChart::Series& series, gf
   };
   if (series.marker_filled) {
     flags.setStyle(cc::PaintFlags::kFill_Style);
-    flags.setColor(bubble_fill.value_or(SK_ColorBLACK | series.marker_fill));
+    flags.setColor(bubble_fill.value_or(series.marker_fill));
+    if (pattern) {
+      const auto placement = SkMatrix::Translate(pos - radius, end - radius);
+      flags.setColor(SK_ColorWHITE);
+      flags.setShader(PatternShader(*pattern, pattern->foreground, pattern->background, &placement));
+    } else if (gradient) {
+      auto placement = SkMatrix::Translate(pos - radius, end - radius);
+      auto shader = SlideGradientBrush(*gradient).Shader(2 * radius, 2 * radius, &placement);
+      if (shader) {
+        flags.setColor(SK_ColorWHITE);
+        flags.setShader(std::move(shader));
+      }
+    }
     draw_marker();
+    flags.setShader(nullptr);
   }
   if (series.marker_outlined) {
     flags.setStyle(cc::PaintFlags::kStroke_Style);
     flags.setStrokeWidth(series.marker_outline_width);
-    flags.setColor(SK_ColorBLACK | series.marker_outline);
+    flags.setColor(series.marker_outline);
     draw_marker();
   }
 }
@@ -4048,7 +4580,8 @@ std::u16string ChartTitle(const OfficeChart& chart) {
   return GetStringUTF16(IDS_CROFFICE_CHART_TITLE);
 }
 
-void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect bounds, const ChartBuildState* build) {
+void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect bounds, const ChartBuildState* build,
+                      const ChartIconPainters* icons) {
   auto visible = [&](int series, int category) {
     if (!build || build->empty()) return true;
     std::pair<uint64_t, bool> state{0, true};
@@ -4063,15 +4596,24 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
     return state.second;
   };
   const bool background = !build || !build->contains({-2, -2}) || build->at({-2, -2}).second;
+  if (bounds.IsEmpty()) return;
+  const auto chart_bounds = bounds;
+  const float corner_radius = chart.rounded_corners ? std::min({8.f, bounds.width() / 2.f, bounds.height() / 2.f}) : 0;
+  gfx::ScopedCanvas chart_clip(&canvas);
+  if (corner_radius) canvas.sk_canvas()->clipRRect(SkRRect::MakeRectXY(gfx::RectToSkRect(bounds), corner_radius, corner_radius), true);
   std::optional<gfx::ScopedCanvas> hidden_axes;
   if (!background) {
     hidden_axes.emplace(&canvas);
     canvas.ClipRect(gfx::Rect());
   }
-  if (bounds.IsEmpty()) return;
-  const auto chart_bounds = bounds;
-  if (background && chart.chart_fill) canvas.FillRect(bounds, *chart.chart_fill);
-  auto draw_outline = [&](const OfficeChart::Stroke* line, const gfx::Rect& area, bool inset = false) {
+  auto paint_area = [&](const gfx::Rect& area, const std::optional<uint32_t>& solid,
+                        const std::shared_ptr<const SlideGradient>& gradient) {
+    if (!background || area.IsEmpty()) return;
+    if (gradient) PaintDrawingGradient(canvas, area, *gradient);
+    else if (solid) canvas.FillRect(area, *solid);
+  };
+  paint_area(bounds, chart.chart_fill, chart.chart_gradient);
+  auto draw_outline = [&](const OfficeChart::Stroke* line, const gfx::Rect& area, bool inset = false, float corner = 0) {
     if (!line || !line->visible || area.IsEmpty()) return;
     cc::PaintFlags flags;
     flags.setAntiAlias(true);
@@ -4081,12 +4623,17 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
     ApplyLineDash(flags, line->dash, std::max(1.f, line->width));
     auto rect = SkRect::MakeXYWH(area.x(), area.y(), area.width(), area.height());
     if (inset) rect.inset(line->width * .5f, line->width * .5f);
-    canvas.sk_canvas()->drawRect(rect, flags);
+    if (corner) {
+      corner = std::max(0.f, corner - line->width * .5f);
+      canvas.sk_canvas()->drawRoundRect(rect, corner, corner, flags);
+    } else canvas.sk_canvas()->drawRect(rect, flags);
   };
   auto border = [&](const std::optional<OfficeChart::Stroke>& line, const gfx::Rect& area) {
     if (background && line) draw_outline(&*line, area, true);
   };
-  absl::Cleanup frame = [&] { border(chart.chart_border, chart_bounds); };
+  absl::Cleanup frame = [&] {
+    if (background && chart.chart_border) draw_outline(&*chart.chart_border, chart_bounds, true, corner_radius);
+  };
   if (chart.series.empty() || chart.categories.empty()) return;
   auto manual_bounds = [&](gfx::Rect automatic, const OfficeChart::ManualLayout& layout) {
     auto axis = [](int origin, int extent, int start, int length, const auto& pos, const auto& size) {
@@ -4120,7 +4667,17 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
   }
   // Draw after the series and axes, including on early exits from plot layout.
   absl::Cleanup paint_title = [&] {
-    if (background) title.Draw(canvas, title_text, title_area, gfx::Canvas::TEXT_ALIGN_CENTER);
+    if (background) {
+      const int align = chart.title_alignment == "left" ? gfx::Canvas::TEXT_ALIGN_LEFT :
+                        chart.title_alignment == "right" ? gfx::Canvas::TEXT_ALIGN_RIGHT : gfx::Canvas::TEXT_ALIGN_CENTER;
+      gfx::Rect text_area = title_area;
+      if (chart.title_style.rotation && align != gfx::Canvas::TEXT_ALIGN_CENTER) {
+        const int width = std::min(title_area.width(), title_size.width() + 2);
+        if (align == gfx::Canvas::TEXT_ALIGN_RIGHT) text_area.set_x(title_area.right() - width);
+        text_area.set_width(width);
+      }
+      title.Draw(canvas, title_text, text_area, align);
+    }
   };
   if (title_text.empty()) bounds.Inset(gfx::Insets::TLBR(line / 2, 0, 0, 0));
   else if (!chart.title_overlay && !title_area.IsEmpty()) {
@@ -4224,14 +4781,22 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
   };
   if (chart.plot_layout && (!chart.plot_layout->inner || chart.pie))
     bounds = manual_bounds(bounds, *chart.plot_layout);
+  auto fill_series_rect = [&](gfx::Rect rect, uint32_t solid, const SlideGradient* gradient, const WordShading* pattern = nullptr) {
+    if (pattern) {
+      cc::PaintFlags ink;
+      SetDrawingBrush(ink, gradient, gfx::RectToSkRect(rect), pattern);
+      canvas.DrawRect(rect, ink);
+    } else if (gradient) PaintDrawingGradient(canvas, rect, *gradient);
+    else canvas.FillRect(rect, solid);
+  };
   auto paint_series_key = [&](const OfficeChart::Series& series, gfx::Rect rect, int line, size_t i = 0) {
     if (chart.pie) {
       const auto rgb = i < series.slice_colors.size() ? series.slice_colors[i] : series.rgb;
-      canvas.FillRect({rect.x()+2, rect.y()+line/4, line/2, line/2}, rgb);
+      fill_series_rect({rect.x()+2, rect.y()+line/4, line/2, line/2}, rgb, series.PointGradient(i), series.PointPattern(i));
     } else if (chart.radar == OfficeChart::Radar::kFilled) {
-      canvas.FillRect({rect.x() + 2, rect.y() + line / 4, line / 2, line / 2}, series.rgb);
+      fill_series_rect({rect.x() + 2, rect.y() + line / 4, line / 2, line / 2}, series.rgb, series.gradient.get(), series.pattern.get());
     } else if (chart.bubble) {
-      PaintChartMarker(canvas, series, {rect.x() + line / 2, rect.CenterPoint().y()}, line / 4.f, series.rgb);
+      PaintChartMarker(canvas, series, {rect.x() + line / 2, rect.CenterPoint().y()}, line / 4.f, series.rgb, series.gradient.get(), series.pattern.get());
     } else if (chart.groups[series.plot_group].line && !chart.groups[series.plot_group].area) {
       const int y = rect.CenterPoint().y();
       if (series.draw_line) {
@@ -4245,7 +4810,7 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
       if (series.marker) PaintChartMarker(canvas, series, {rect.x()+line/2, y});
     } else {
       gfx::Rect swatch(rect.x() + 2, rect.y() + line / 4, line / 2, line / 2);
-      canvas.FillRect(swatch, series.rgb);
+      fill_series_rect(swatch, series.rgb, series.gradient.get(), series.pattern.get());
       if (series.bar_outline) draw_outline(&*series.bar_outline, swatch);
     }
   };
@@ -4398,7 +4963,7 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
   };
   if (chart.pie) {
     hidden_axes.reset();
-    if (background && chart.plot_fill) canvas.FillRect(bounds, *chart.plot_fill);
+    paint_area(bounds, chart.plot_fill, chart.plot_gradient);
     border(chart.plot_border, bounds);
   }
   if (chart.hierarchy) {
@@ -4588,7 +5153,7 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
       const double value = *series.values[i];
       const int width = base::ClampRound(plot_width * (std::max(0., value) / maximum));
       gfx::Rect bar(bounds.x() + label_width + (plot_width - width) / 2, top, width, std::max(1, bottom - top - 1));
-      canvas.FillRect(bar, series.BarColor(i, value));
+      fill_series_rect(bar, series.BarColor(i, value), series.PointGradient(i, value), series.PointPattern(i, value));
       const int center_y = bar.CenterPoint().y();
       if (bottom - top >= line) point_label(series, i, {bar.right(), center_y}, {bar.x(), center_y});
     }
@@ -4637,6 +5202,7 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
       x += r * series.SliceOffset(i) * std::cos(mid);
       const double y = middle + r * series.SliceOffset(i) * std::sin(mid);
       const SkRect oval = SkRect::MakeLTRB(x-r, y-r, x+r, y+r);
+      SetDrawingBrush(paint, series.PointGradient(i), oval, series.PointPattern(i));
       if (sweep >= 360) canvas.sk_canvas()->drawOval(oval, paint);
       else {
         SkPathBuilder wedge;
@@ -4677,7 +5243,9 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
           const double height = (value / secondary) * (2 * small);
           if (visible(0, i)) {
             paint.setColor(i < series.slice_colors.size() ? series.slice_colors[i] : series.rgb);
-            canvas.sk_canvas()->drawRect(SkRect::MakeXYWH(right - small * .45, y, small * .9, height), paint);
+            const auto rect = SkRect::MakeXYWH(right - small * .45, y, small * .9, height);
+            SetDrawingBrush(paint, series.PointGradient(i), rect, series.PointPattern(i));
+            canvas.sk_canvas()->drawRect(rect, paint);
             const gfx::Point center(base::ClampRound(right), base::ClampRound(y + height / 2));
             point_label(series, i, center, center, value / total);
           }
@@ -4721,7 +5289,9 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
         paint.setColor(i < series.slice_colors.size() ? series.slice_colors[i] : series.rgb);
         const double mid = (angle + sweep / 2) * std::numbers::pi / 180;
         const double shift = outer * series.SliceOffset(i);
-        canvas.sk_canvas()->drawArc(oval.makeOffset(shift * std::cos(mid), shift * std::sin(mid)), angle, sweep, paint);
+        auto face = oval.makeOffset(shift * std::cos(mid), shift * std::sin(mid));
+        SetDrawingBrush(paint, series.PointGradient(i), face, series.PointPattern(i));
+        canvas.sk_canvas()->drawArc(face, angle, sweep, paint);
         auto at = [&](float r) { r += shift; return gfx::Point(center.x() + base::ClampRound(r * std::cos(mid)),
                                                    center.y() + base::ClampRound(r * std::sin(mid))); };
         const auto pos = series.point_labels.find(i);
@@ -4804,6 +5374,7 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
         if (!sweep) continue;
         paint.setColor(i < series.slice_colors.size() ? series.slice_colors[i] : series.rgb);
         const auto face = slice_oval(i, angle + sweep / 2);
+        SetDrawingBrush(paint, series.PointGradient(i), face, series.PointPattern(i));
         const gfx::Point face_center(base::ClampRound(face.centerX()), base::ClampRound(face.centerY()));
         if (static_cast<float>(sweep) >= 360) canvas.sk_canvas()->drawOval(face, paint);
         else {
@@ -4815,6 +5386,19 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
         gfx::Point label(face_center.x() + base::ClampRound(diameter * .33 * std::cos(radians)),
                          face_center.y() + base::ClampRound(height * .33 * std::sin(radians)));
         auto it = series.point_labels.find(i);
+        if (icons && it != series.point_labels.end() && !it->second.icon_part.empty()) {
+          auto painter = icons->find(it->second.icon_part);
+          const double span = std::sin(std::min(180., sweep) * std::numbers::pi / 360);
+          const int extent = base::ClampFloor(std::min({32., height * .18, diameter * .39 * span}));
+          if (painter != icons->end() && extent >= 2) {
+            if (sweep >= 359.999) label = face_center;
+            gfx::ScopedCanvas scoped(&canvas);
+            canvas.Translate(gfx::Vector2d(label.x() - extent / 2, label.y() - extent / 2));
+            painter->second->Paint(&canvas, gfx::Size(extent, extent), 1, true);
+          }
+          angle += sweep;
+          continue;
+        }
         const auto& position = (it == series.point_labels.end() ? series.labels : it->second).position;
         if (position == "outEnd" || position == "inEnd" || position == "ctr" ||
             (it != series.point_labels.end() && it->second.layout)) {
@@ -4980,7 +5564,7 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
     plot.Inset(gfx::Insets::TLBR(line / 2, left, line * 2, right));
     if (chart.plot_layout) plot = manual_bounds(plot, *chart.plot_layout);
     if (plot.IsEmpty()) return;
-    if (background && chart.plot_fill) canvas.FillRect(plot, *chart.plot_fill);
+    paint_area(plot, chart.plot_fill, chart.plot_gradient);
     auto band_color = [&](size_t band) {
       auto it = chart.surface->band_colors.find(band);
       return it != chart.surface->band_colors.end() ? it->second : chart.surface->palette[band % chart.surface->palette.size()];
@@ -5229,7 +5813,7 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
       for (const auto& value : series.values) if (value) radial.Include(*value);
     if (!radial.Set(chart.minimum, chart.maximum, chart.major_unit)) return;
     auto plot = chart.plot_layout && chart.plot_layout->inner ? manual_bounds(bounds, *chart.plot_layout) : bounds;
-    if (background && chart.plot_fill) canvas.FillRect(plot, *chart.plot_fill);
+    paint_area(plot, chart.plot_fill, chart.plot_gradient);
     border(chart.plot_border, plot);
     const auto center = plot.CenterPoint();
     const int radius = std::min(plot.width(), plot.height()) / 2 - 2 * categories.height();
@@ -5322,7 +5906,11 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
       cc::PaintFlags paint;
       paint.setAntiAlias(true);
       paint.setColor(series.rgb);
-      if (filled) canvas.DrawPath(outline, paint);
+      if (filled) {
+        SetDrawingBrush(paint, series.gradient.get(), outline.getBounds(), series.pattern.get());
+        canvas.DrawPath(outline, paint);
+        paint.setShader(nullptr);
+      }
       if (series.draw_line && (!filled || series.radar_outline)) {
         paint.setStyle(cc::PaintFlags::kStroke_Style);
         paint.setColor(series.radar_outline.value_or(series.rgb));
@@ -5645,7 +6233,7 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
   gfx::Rect plot = bounds;
   plot.Inset(gfx::Insets::TLBR(top_labels ? bottom : 0, left + 4, bottom, right + 4));
   if (chart.plot_layout && chart.plot_layout->inner) plot = manual_bounds(plot, *chart.plot_layout);
-  if (background && chart.plot_fill) canvas.FillRect(plot, *chart.plot_fill);
+  paint_area(plot, chart.plot_fill, chart.plot_gradient);
   const gfx::Rect plot_volume = plot;
   auto project_depth = [&](double depth) {
     const auto& camera = *chart.bar_view;
@@ -5790,9 +6378,12 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
     const int w = std::min({max_width, extent.width()+2, bounds.width()});
     const int h = extent.height();
     const int gap = style.AxisGap(display);
-    const int x = horizontal ? std::clamp(pos-w/2, bounds.x(), bounds.right()-w) : high ? axis_pos+gap : axis_pos-w-gap;
+    int x = horizontal ? std::clamp(pos-w/2, bounds.x(), bounds.right()-w) : high ? axis_pos+gap : axis_pos-w-gap;
     const int y = horizontal ? (high ? axis_pos-h-gap : axis_pos+gap) : pos-h/2;
-    style.Draw(canvas, label, {x, y, w, h}, gfx::Canvas::TEXT_ALIGN_CENTER);
+    const bool left = display.label_alignment == "l", right = display.label_alignment == "r";
+    if (horizontal && (left || right)) x = std::clamp(left ? pos : pos - w, bounds.x(), bounds.right() - w);
+    style.Draw(canvas, label, {x, y, w, h}, left ? gfx::Canvas::TEXT_ALIGN_LEFT :
+               right ? gfx::Canvas::TEXT_ALIGN_RIGHT : gfx::Canvas::TEXT_ALIGN_CENTER);
   };
   for (bool secondary : {false, true}) {
     if (secondary && !second) break;
@@ -5879,6 +6470,8 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
     const OfficeChart::Stroke* outline;
     BarShape shape;
     bool increasing;
+    const SlideGradient* gradient;
+    const WordShading* pattern;
   };
   std::vector<Bar> bars;
   struct Quote {
@@ -5886,7 +6479,12 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
     std::array<std::optional<Price>, 4> prices;
     int width = 1;
   };
-  std::map<double, Quote> quotes;
+  std::map<std::pair<size_t, double>, Quote> quotes;
+  std::map<size_t, std::pair<size_t, size_t>> endpoints;
+  for (size_t j = 0; j < chart.series.size(); ++j) {
+    const auto group = chart.series[j].plot_group;
+    if (chart.groups[group].line_bars) endpoints.try_emplace(group, j, j).first->second.second = j;
+  }
   auto paint_bar = [&](const Bar& bar) {
     if (chart.bar_view && !bar.rect.IsEmpty() && SkColorGetA(bar.fill)) {
       const auto& camera = *chart.bar_view;
@@ -5899,6 +6497,14 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
       auto back = [&](gfx::Point p) {
         return gfx::PointF(std::lerp(double(plot.CenterPoint().x()), double(p.x()), scale) + offset.x(),
                            std::lerp(double(plot.CenterPoint().y()), double(p.y()), scale) + offset.y());
+      };
+      const auto origin = SkMatrix::Translate(bar.rect.x(), bar.rect.y());
+      auto face_ink = [&](cc::PaintFlags& ink, SkColor tint, float amount) {
+        if (bar.pattern) {
+          ink.setColor(SK_ColorWHITE);
+          ink.setShader(PatternShader(*bar.pattern, color_utils::AlphaBlend(tint, bar.pattern->foreground, amount),
+              color_utils::AlphaBlend(tint, bar.pattern->background, amount), &origin));
+        } else ink.setColor(color_utils::AlphaBlend(tint, bar.fill, amount));
       };
       if (bar.shape != BarShape::kBox) {
         // Work across the bar and along the value axis, including reversed axes.
@@ -5929,12 +6535,13 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
         }
         cc::PaintFlags ink;
         ink.setAntiAlias(true);
-        auto cap = [&](const auto& rim, SkColor color) {
+        auto cap = [&](const auto& rim, float highlight) {
           auto path = SkPath::Polygon(rim, true);
-          ink.setColor(color);
+          face_ink(ink, SK_ColorWHITE, highlight);
           canvas.DrawPath(path, ink);
           if (bar.outline && bar.outline->visible) {
             auto pen = ink;
+            pen.setShader(nullptr);
             pen.setStyle(cc::PaintFlags::kStroke_Style);
             pen.setStrokeWidth(bar.outline->width);
             pen.setColor(bar.outline->color);
@@ -5943,19 +6550,18 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
           }
         };
         const bool low_visible = (high - low) * tilt < 0;
-        if (!cone && low_visible) cap(upper, bar.fill);
-        if (!low_visible) cap(lower, bar.fill);
+        if (!cone && low_visible) cap(upper, 0);
+        if (!low_visible) cap(lower, 0);
         // Back half first, then front half.
         for (int i = 0; i < segments; ++i) {
           const int j = (i + 1) % segments;
           const std::array<SkPoint, 4> quad = {lower[i], lower[j], upper[j], upper[i]};
           const float shadow = .28f * (1 + std::cos(2 * std::numbers::pi * (i + .5) / segments)) / 2;
-          ink.setColor(color_utils::AlphaBlend(SK_ColorBLACK, bar.fill, shadow));
+          face_ink(ink, SK_ColorBLACK, shadow);
           canvas.DrawPath(SkPath::Polygon(quad, true), ink);
         }
-        const auto cap_color = color_utils::AlphaBlend(SK_ColorWHITE, bar.fill, .24f);
-        if (low_visible) cap(lower, cap_color);
-        else if (!cone) cap(upper, cap_color);
+        if (low_visible) cap(lower, .24f);
+        else if (!cone) cap(upper, .24f);
         return;
       }
       auto face = [&](gfx::Point a, gfx::Point b, SkColor tint) {
@@ -5965,7 +6571,7 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
             .lineTo(far_a.x(), far_a.y()).close();
         cc::PaintFlags ink;
         ink.setAntiAlias(true);
-        ink.setColor(color_utils::AlphaBlend(tint, bar.fill, .24f));
+        face_ink(ink, tint, .24f);
         canvas.DrawPath(path.detach(), ink);
       };
       const auto& r = bar.rect;
@@ -5973,7 +6579,7 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
       if (offset.x()) face({x, r.y()}, {x, r.bottom()}, SK_ColorBLACK);
       if (offset.y()) face({r.x(), y}, {r.right(), y}, offset.y() < 0 ? SK_ColorWHITE : SK_ColorBLACK);
     }
-    canvas.FillRect(bar.rect, bar.fill);
+    fill_series_rect(bar.rect, bar.fill, bar.gradient, bar.pattern);
     draw_outline(bar.outline, bar.rect);
   };
   struct ErrorSegment {
@@ -5981,6 +6587,8 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
     const OfficeChart::Stroke* line;
   };
   std::vector<ErrorSegment> errors;
+  // Coalesce coincident series projections, preserving the group's dash phase.
+  std::map<std::pair<size_t, int>, std::pair<int, int>> drop_extents;
   if (!chart.scatter) for (bool secondary : {false, true}) {
     if (secondary && !second) break;
     if (chart.date_axes[secondary] || (chart.scatter_axes[secondary] && !chart.scatter_axes[secondary]->shares_categories)) continue;
@@ -6134,6 +6742,12 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
       }
       const bool label_visible = chart.show_labels_outside_axis || (plotted >= axis.low && plotted <= axis.high);
       int end = value_pos(plotted, group.secondary, !group.scatter);
+      if (group.drop_lines && group.drop_lines->visible) {
+        const int crossing = category_line_pos(group.secondary);
+        auto& extent = drop_extents.try_emplace({series.plot_group, pos}, crossing, crossing).first->second;
+        extent.first = std::min(extent.first, end);
+        extent.second = std::max(extent.second, end);
+      }
       auto error_bars = [&](int category) {
         for (const auto& error : series.error_bars) {
           if (!error.line.visible || !series.values[point_index]) continue;
@@ -6194,7 +6808,8 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
           if (radius > 0) {
             gfx::ScopedCanvas scoped(&canvas);
             canvas.ClipRect(plot);
-            PaintChartMarker(canvas, series, point, radius, series.BarColor(i, *series.bubble_sizes[i]));
+            PaintChartMarker(canvas, series, point, radius, series.BarColor(i, *series.bubble_sizes[i]),
+                             series.PointGradient(i, *series.bubble_sizes[i]), series.PointPattern(i, *series.bubble_sizes[i]));
           }
           if (label_visible && category_visible) point_label(series, i, point, point);
           continue;
@@ -6204,13 +6819,23 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
           auto anchor = chart.vertical ? gfx::Point(coordinate, label_end) : gfx::Point(label_end, coordinate);
           point_label(series, point_index, anchor, anchor);
         }
-        if (chart.stock && series.stock_price && series.values[point_index]) {
-          auto& quote = quotes[dated ? *series.x_values[point_index] : double(point_index)];
-          quote.prices[static_cast<size_t>(*series.stock_price)] =
-              Quote::Price{{coordinate, value_pos(value, group.secondary, false)}, value};
+        const auto* bars_config = group.line_bars ? &*group.line_bars :
+            series.stock_price && chart.stock ? &*chart.stock : nullptr;
+        if (bars_config && series.values[point_index]) {
+          auto& quote = quotes[{series.plot_group, dated ? *series.x_values[point_index] : double(point_index)}];
+          Quote::Price price{{coordinate, value_pos(value, group.secondary, false)}, value};
+          if (series.stock_price) quote.prices[static_cast<size_t>(*series.stock_price)] = price;
+          else {
+            auto& [open, high, low, close] = quote.prices;
+            if (!high || high->value < value) high = price;
+            if (!low || low->value > value) low = price;
+            const auto [first, last] = endpoints.at(series.plot_group);
+            if (first != last && j == first) open = price;
+            if (first != last && j == last) close = price;
+          }
           const auto& date = date_layout[group.secondary];
           const double stride = dated ? plot.width() / (date.high - date.low) : band;
-          quote.width = std::max(1, base::ClampRound(stride / (1 + chart.stock->gap / 100.)));
+          quote.width = std::max(1, base::ClampRound(stride / (1 + bars_config->gap / 100.)));
         }
         if (previous[j] && series.draw_line) {
           gfx::Point before = *previous[j];
@@ -6253,7 +6878,7 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
       const auto point_style = series.bar_points.find(point_index);
       const auto& outline = point_style != series.bar_points.end() && point_style->second.outline ?
           point_style->second.outline : series.bar_outline;
-      Bar painted{bar, series.BarColor(point_index, value), outline ? &*outline : nullptr, series.bar_shape, end > begin};
+      Bar painted{bar, series.BarColor(point_index, value), outline ? &*outline : nullptr, series.bar_shape, end > begin, series.PointGradient(point_index, value), series.PointPattern(point_index, value)};
       if (has_area || chart.bar_view) bars.push_back(painted);
       else paint_bar(painted);
     }
@@ -6277,7 +6902,9 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
       }
       for (size_t i = end; i-- > first;) path.lineTo(points[i]->base.x(), points[i]->base.y());
       path.close();
-      canvas.DrawPath(path.detach(), fill);
+      auto area = path.detach();
+      SetDrawingBrush(fill, chart.series[j].gradient.get(), area.getBounds(), chart.series[j].pattern.get());
+      canvas.DrawPath(area, fill);
       first = end;
     }
   }
@@ -6292,10 +6919,21 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
       return order(a) > order(b);
     });
   }
+  for (const auto& [key, extent] : drop_extents) {
+    const auto& stroke = *chart.groups[key.first].drop_lines;
+    cc::PaintFlags pen;
+    pen.setAntiAlias(true);
+    pen.setColor(stroke.color);
+    pen.setStrokeWidth(stroke.width);
+    ApplyLineDash(pen, stroke.dash, std::max(1.f, stroke.width));
+    auto point = [&](int value) { return chart.vertical ? gfx::PointF(key.second, value) : gfx::PointF(value, key.second); };
+    canvas.DrawLine(point(extent.first), point(extent.second), pen);
+  }
   for (const auto& bar : bars) paint_bar(bar);
   for (const auto& [category, quote] : quotes) {
     const auto& [open, high, low, close] = quote.prices;
-    const auto& stock = *chart.stock;
+    const auto& config = chart.groups[category.first].line_bars;
+    const auto& stock = config ? *config : *chart.stock;
     if (high && low && high->point.x() == low->point.x() && stock.range_line.visible) {
       cc::PaintFlags pen;
       pen.setAntiAlias(true);
@@ -6469,19 +7107,60 @@ void PaintOfficeChart(gfx::Canvas& canvas, const OfficeChart& chart, gfx::Rect b
   paint_legend();
 }
 
+bool UsesPrintOutline(std::string_view mode) {
+  return mode == "grayWhite" || mode == "blackGray" || mode == "blackWhite";
+}
+
+cc::FilterOperation::Matrix PrintLuminance(float scale, float bias) {
+  cc::FilterOperation::Matrix matrix{};
+  for (int row : {0, 5, 10}) {
+    matrix[row] = .2126f * scale;
+    matrix[row + 1] = .7152f * scale;
+    matrix[row + 2] = .0722f * scale;
+    matrix[row + 4] = bias;
+  }
+  matrix[18] = 1;
+  return matrix;
+}
+
+void ApplySlidePrintMode(views::View* view, OfficeDocument::SlidePrintColor color, std::string_view mode = {}) {
+  if (color == OfficeDocument::SlidePrintColor::kColor || mode == "clr") return;
+  if (mode == "hidden") {
+    view->SetVisible(false);
+    return;
+  }
+  if (!view->layer()) {
+    view->SetPaintToLayer();
+    view->layer()->SetFillsBoundsOpaquely(false);
+  }
+  if (mode == "gray" || (mode.empty() && color == OfficeDocument::SlidePrintColor::kGray)) {
+    view->layer()->SetLayerGrayscale(1.f);
+    return;
+  }
+  // Transform luminance in normalized RGB while retaining the object's alpha.
+  float scale = 255, bias = -127;
+  if (mode == "black") { scale = 0; bias = 0; }
+  else if (mode == "white") { scale = 0; bias = 1; }
+  else if (mode == "invGray") { scale = -1; bias = 1; }
+  else if (mode == "ltGray" || mode == "grayWhite") { scale = .5f; bias = .5f; }
+  else if (mode == "blackGray") { scale = .5f; bias = 0; }
+  view->layer()->SetLayerCustomColorMatrix(PrintLuminance(scale, bias));
+}
+
 class SlideGuideBackground : public views::Background {
  public:
-  explicit SlideGuideBackground(const OfficeDocument::SlideViewSettings& settings) : settings_(settings) {}
+  explicit SlideGuideBackground(std::shared_ptr<const OfficeDocument::SlideViewSettings::Guides> guides) : guides_(std::move(guides)) {}
   void Paint(gfx::Canvas* canvas, views::View* view) const override {
-    const auto color = view->GetColorProvider()->GetColor(ui::kColorSysPrimary);
-    for (const auto& guide : settings_->visible_guides) {
+    const auto fallback = view->GetColorProvider()->GetColor(ui::kColorSysPrimary);
+    for (const auto& guide : *guides_) {
+      const auto color = guide.color.value_or(fallback);
       const int pos = guide.position;
       if (guide.horizontal) canvas->DrawLine(gfx::Point(0, pos), gfx::Point(view->width(), pos), color);
       else canvas->DrawLine(gfx::Point(pos, 0), gfx::Point(pos, view->height()), color);
     }
   }
  private:
-  const raw_ref<const OfficeDocument::SlideViewSettings> settings_;
+  std::shared_ptr<const OfficeDocument::SlideViewSettings::Guides> guides_;
 };
 
 // Let the artwork below the text receive border drags. The interior retains
@@ -6499,9 +7178,18 @@ class MovableShapeText : public views::View, public views::MaskedTargeterDelegat
 BEGIN_METADATA(MovableShapeText)
 END_METADATA
 
-class SlideGeometryView : public views::View, public views::MaskedTargeterDelegate, public views::ViewObserver {
-  METADATA_HEADER(SlideGeometryView, views::View)
+class SlideGeometryView : public SlideObjectView, public views::MaskedTargeterDelegate, public views::ViewObserver {
+  METADATA_HEADER(SlideGeometryView, SlideObjectView)
  public:
+  bool SetPrintOutline(std::string_view mode) {
+    if (geometry_->chart || !UsesPrintOutline(mode)) return false;
+    const bool gray_fill = mode == "blackGray";
+    auto fill = PrintLuminance(gray_fill ? 1.f : 0.f, gray_fill ? 0.f : 1.f);
+    auto stroke = PrintLuminance(0, mode == "grayWhite" ? .5f : 0.f);
+    print_fill_ = cc::ColorFilter::MakeMatrix(fill.data());
+    print_outline_ = cc::ColorFilter::MakeMatrix(stroke.data());
+    return true;
+  }
   void SetVectorScale(double scale) {
     if (scale == vector_scale_ || (!background_image_ &&
         (!picture_ || geometry_->picture_fill->picture->svg_part.empty()))) return;
@@ -6513,6 +7201,8 @@ class SlideGeometryView : public views::View, public views::MaskedTargeterDelega
       : thumbnail_geometry_(retain_for_thumbnail ? std::make_unique<SlideGeometry>(geometry) : nullptr),
         geometry_(thumbnail_geometry_ ? *thumbnail_geometry_ : geometry), brush_(geometry.group_gradient ? *geometry.group_gradient : geometry.gradient),
         select_(std::move(select)) {
+    if (geometry.chart) chart_icons_ = LoadChartIcons(*geometry.chart, loader,
+        base::BindRepeating(&SlideGeometryView::SchedulePaint, base::Unretained(this)));
     if (!geometry.stroke_gradient.stops.empty()) stroke_brush_.emplace(geometry.stroke_gradient);
     if (geometry.use_slide_background) {
       observing_transform_ = true;
@@ -6566,6 +7256,7 @@ class SlideGeometryView : public views::View, public views::MaskedTargeterDelega
   }
   bool OnMouseDragged(const ui::MouseEvent& event) override {
     if (bending_) {
+      ShowSlideDrag(true);
       const auto& handle = geometry_->handle;
       const int w = width() - 2 * Padding(), h = height() - 2 * Padding();
       if (w > 0 && h > 0) {
@@ -6573,17 +7264,26 @@ class SlideGeometryView : public views::View, public views::MaskedTargeterDelega
         if (handle) {
           preview_bend_ = handle->adjustment_at(active_handle_, preview_bend_ ? *preview_bend_ : bend_, point);
           UpdateHandle(*preview_bend_);
-        } else preview_bend_ = SlideAdjustments{{"adj1", base::ClampRound(std::clamp(point.x(), 0.f, 1.f) * 100000.)}};
+        } else {
+          if (!preview_bend_) preview_bend_ = bend_;
+          const float position = active_handle_ == 1 ? point.y() : point.x();
+          (*preview_bend_)["adj" + base::NumberToString(active_handle_ + 1)] =
+              base::ClampRound(std::clamp(position, 0.f, 1.f) * 100000.);
+        }
       }
       SchedulePaint();
       return true;
     }
     if (!press_) return false;
     dragging_ |= ExceededDragThreshold(event.root_location() - press_screen_);
-    if (dragging_) move_.Run(ConvertPointToTarget(this, parent(), event.location()) - *press_, false);
+    if (dragging_) {
+      ShowSlideDrag(true);
+      move_.Run(ConvertPointToTarget(this, parent(), event.location()) - *press_, false);
+    }
     return true;
   }
   void OnMouseReleased(const ui::MouseEvent& event) override {
+    ShowSlideDrag(false);
     if (bending_) {
       bending_ = false;
       auto value = std::exchange(preview_bend_, std::nullopt);
@@ -6597,6 +7297,7 @@ class SlideGeometryView : public views::View, public views::MaskedTargeterDelega
     dragging_ = false;
   }
   void OnMouseCaptureLost() override {
+    ShowSlideDrag(false);
     bending_ = false;
     preview_bend_.reset();
     UpdateHandle(bend_);
@@ -6625,15 +7326,19 @@ class SlideGeometryView : public views::View, public views::MaskedTargeterDelega
     auto it = values.find("adj1");
     return it == values.end() ? geometry_->adjustment : it->second / 100000.f;
   }
-  size_t HandleCount() const { return geometry_->handle ? geometry_->handle->positions.size() : 1; }
+  size_t HandleCount() const { return geometry_->handle ? geometry_->handle->positions.size() : geometry_->ConnectorHandleCount(); }
   gfx::Rect BendHandle(size_t index) const {
     if (geometry_->handle) {
       const auto pos = adjusted_ ? adjusted_->first[index] : geometry_->handle->positions[index];
       return {Padding() + base::ClampRound((width() - 2 * Padding()) * pos.x()) - 4,
               Padding() + base::ClampRound((height() - 2 * Padding()) * pos.y()) - 4, 9, 9};
     }
-    const int x = Padding() + base::ClampRound((width() - 2 * Padding()) * Bend());
-    return {x - 4, height() / 2 - 4, 9, 9};
+    const auto [first, second, third] = ConnectorGuides(*geometry_, preview_bend_ ? *preview_bend_ : bend_);
+    const size_t count = HandleCount();
+    const float x = index == 0 ? first : index == 1 ? (first + (count == 3 ? third : 1.f)) / 2 : third;
+    const float y = count == 1 ? .5f : index == 0 ? second / 2 : index == 1 ? second : (1.f + second) / 2;
+    return {Padding() + base::ClampRound((width() - 2 * Padding()) * x) - 4,
+            Padding() + base::ClampRound((height() - 2 * Padding()) * y) - 4, 9, 9};
   }
   void OnFocus() override {
     views::View::OnFocus();
@@ -6646,6 +7351,7 @@ class SlideGeometryView : public views::View, public views::MaskedTargeterDelega
     SchedulePaint();
   }
   void ShowFill(std::optional<uint32_t> color, bool selected) {
+    ShowSlideSelection(selected);
     if (override_ == color && selected_ == selected) return;
     override_ = color;
     selected_ = selected;
@@ -6664,7 +7370,7 @@ class SlideGeometryView : public views::View, public views::MaskedTargeterDelega
       cc::PaintFlags pen;
       pen.setStyle(cc::PaintFlags::kStroke_Style);
       pen.setStrokeWidth(std::max(10., geometry_->stroke_width));
-      return pen.getFillPath(RoutedConnectorPath(*geometry_, SkRect::MakeXYWH(pad, pad, w, h)), mask);
+      return pen.getFillPath(RoutedConnectorPath(*geometry_, SkRect::MakeXYWH(pad, pad, w, h), preview_bend_ ? *preview_bend_ : bend_), mask);
     }
     if (geometry_->bent_connector) {
       const float x = pad + w * Bend();
@@ -6744,7 +7450,7 @@ class SlideGeometryView : public views::View, public views::MaskedTargeterDelega
   int Padding() const {
     const auto& shape = *geometry_;
     double extent = 0;
-    if (shape.handle) extent = std::max(extent, 5.);
+    if (shape.handle || shape.ConnectorHandleCount()) extent = std::max(extent, 5.);
     if (shape.route != SlideGeometry::ConnectorRoute::kStraight) {
       const auto box = SkRect::MakeWH(shape.size.width(), shape.size.height());
       const auto bounds = RoutedConnectorPath(shape, box).getBounds();
@@ -6755,9 +7461,18 @@ class SlideGeometryView : public views::View, public views::MaskedTargeterDelega
     if (shape.kind == SlideGeometry::Kind::kCallout)
       extent = std::max({0., (std::abs(shape.adjustment) - .5) * shape.size.width(),
                          (std::abs(shape.head_adjustment) - .5) * shape.size.height()});
+    if (shape.reflection) extent += shape.reflection->Padding(shape.size);
+    if (shape.glow) extent += 1.5 * shape.glow->blur;
     if (shape.shadow)
       extent += std::hypot(shape.shadow->x, shape.shadow->y) + 1.5 * shape.shadow->blur;
-    if (shape.surface) extent += std::max(std::abs(shape.surface->depth_x), std::abs(shape.surface->depth_y));
+    if (shape.surface) {
+      const auto& face = *shape.surface;
+      const auto& m = face.front_matrix;
+      const double w = shape.size.width(), h = shape.size.height();
+      const double extra = std::max({0., std::abs(m[0]) * w + std::abs(m[1]) * h - w,
+                                     std::abs(m[2]) * w + std::abs(m[3]) * h - h});
+      extent += extra / 2 + std::max(std::abs(face.depth_x), std::abs(face.depth_y));
+    }
     extent += shape.contour_width / 2;
     if (!geometry_->stroke) return base::ClampCeil(std::min(extent, 32768.));
     const auto width = [&](const SlideGeometry::LineEnd& end) {
@@ -6792,15 +7507,23 @@ class SlideGeometryView : public views::View, public views::MaskedTargeterDelega
     const auto& shape = *geometry_;
     const auto fill = animated_fill_ ? animated_fill_ : override_;
     if (shape.chart) {
-      PaintOfficeChart(*canvas, *shape.chart, GetLocalBounds(), &chart_build_);
+      PaintOfficeChart(*canvas, *shape.chart, GetLocalBounds(), &chart_build_, &chart_icons_);
       return;
     }
     cc::PaintFlags flags;
     flags.setAntiAlias(true);
     const auto& paths = adjusted_ ? adjusted_->second : shape.paths;
+    SkMatrix front = SkMatrix::I();
+    if (shape.surface) {
+      const auto& m = shape.surface->front_matrix;
+      const float x = width() * .5f, y = height() * .5f;
+      front.setAll(m[0], m[1], x - m[0]*x - m[1]*y, m[2], m[3], y - m[2]*x - m[3]*y, 0, 0, 1);
+    }
     auto draw = [&](uint32_t rgb, bool outline, bool contour_only = false) {
       flags.setColor(rgb);
       flags.setStyle(outline ? cc::PaintFlags::kStroke_Style : cc::PaintFlags::kFill_Style);
+      gfx::ScopedCanvas scoped(canvas);
+      if (!front.isIdentity()) canvas->sk_canvas()->concat(SkM44(front));
       flags.setStrokeWidth(contour_only ? shape.contour_width : shape.stroke_width);
       if (contour_only) flags.setPathEffect(nullptr);
       else if (outline) ApplyLineDash(flags, shape.dash, shape.stroke_width);
@@ -6913,7 +7636,7 @@ class SlideGeometryView : public views::View, public views::MaskedTargeterDelega
       };
       float head_x = ux, head_y = uy, tail_x = ux, tail_y = uy;
       if (shape.route != SlideGeometry::ConnectorRoute::kStraight) {
-        const auto routed = RoutedConnectorPath(shape, box);
+        const auto routed = RoutedConnectorPath(shape, box, preview_bend_ ? *preview_bend_ : bend_);
         SkPathMeasure measure(routed, false);
         SkVector first, last;
         if (measure.getPosTan(0, nullptr, &first) && measure.getPosTan(measure.getLength(), nullptr, &last)) {
@@ -6962,118 +7685,137 @@ class SlideGeometryView : public views::View, public views::MaskedTargeterDelega
       marker(shape.head, false);
       marker(shape.tail, true);
     };
-    if (shape.shadow)
-      canvas->sk_canvas()->saveLayer(ShadowLayer(*shape.shadow, GetTransform(),
+    auto paint = [&] {
+      if (shape.glow) canvas->sk_canvas()->saveLayer(ShadowLayer(*shape.glow, GetTransform(),
           cc::DropShadowPaintFilter::ShadowMode::kDrawShadowAndForeground));
-    if (shape.soft_edge) canvas->sk_canvas()->saveLayer(SoftEdgeLayer(shape.soft_edge));
-    if (shape.inner_shadow) canvas->sk_canvas()->saveLayer(InnerShadowLayer(*shape.inner_shadow, true));
-    SkPath surface_path;
-    if (shape.surface) {
-      const int pad = Padding();
-      const float sx = shape.size.width() / shape.local_size.width();
-      const float sy = shape.size.height() / shape.local_size.height();
-      if (sx > 0 && sy > 0) {
-        SkPathBuilder contour;
-        if (paths.empty()) contour.addPath(SlideShapePath(shape, (width() - 2 * pad) / sx, (height() - 2 * pad) / sy));
-        else for (const auto& path : paths) if (path.fill) contour.addPath(path.contour);
-        auto placement = SkMatrix::Scale(sx, sy);
-        placement.postTranslate(pad, pad);
-        surface_path = contour.detach().makeTransform(placement);
-      }
-    }
-    auto surface = [&](bool front) {
-      if (surface_path.isEmpty()) return;
-      const auto& face = *shape.surface;
-      const auto bounds = surface_path.getBounds();
-      const float rim = std::min({front ? face.bevel_width : face.back_width, bounds.width() / 2, bounds.height() / 2});
-      const float height = front ? face.bevel_height : face.back_height;
-      const float dx = front ? 0 : face.depth_x, dy = front ? 0 : face.depth_y;
-      const float depth = std::hypot(dx, dy);
-      if (!front && !depth) return;
-      auto* sk = canvas->sk_canvas();
-      cc::PaintFlags paint;
-      paint.setAntiAlias(true);
-      if (!front) {
-        // Sweep the actual outline from the back plane towards the face.
-        paint.setColor(face.side_color.value_or(fill.value_or(shape.fill.value_or(0xff777777))) | SK_ColorBLACK);
-        sk->drawPath(surface_path.makeOffset(dx, dy), paint);
-        SkPathMeasure contours(surface_path, true);
-        int budget = 4096;
-        do {
-          const float length = contours.getLength();
-          if (length <= 0) continue;
-          const int steps = std::min(budget, std::clamp(base::ClampCeil(length / 3), 8, 512));
-          SkPoint previous;
-          if (!contours.getPosTan(0, &previous, nullptr)) continue;
-          for (int i = 1; i <= steps; ++i) {
-            SkPoint next;
-            if (!contours.getPosTan(length * i / steps, &next, nullptr)) break;
-            const SkPoint side[] = {previous, next, {next.x()+dx, next.y()+dy}, {previous.x()+dx, previous.y()+dy}};
-            sk->drawPath(SkPath::Polygon(side, true), paint);
-            previous = next;
-          }
-          budget -= steps;
-        } while (budget && contours.nextContour());
-      }
-      if (rim <= 0 || height <= 0) return;
-      const auto& preset = front ? face.front_preset : face.back_preset;
-      const bool slant = preset == "angle" || preset == "coolSlant" || preset == "relaxedInset";
-      const bool inset = preset == "relaxedInset" || preset == "divot";
-      const int bands = slant ? 1 : std::clamp(base::ClampCeil(rim), 2, 12);
-      const float strength = height / (height + rim) * face.contrast;
-      const auto plane = surface_path.makeOffset(dx, dy);
-      const float light = std::max(1.f, std::hypot(face.light_x, face.light_y));
-      // Nested offset silhouettes produce an inward highlight and shadow,
-      // including the curved edges and interior cutouts of custom paths.
-      for (int sign : {-1, 1}) {
-        const float lx = -sign * face.light_x / light, ly = -sign * face.light_y / light;
-        const auto shade = ((sign > 0) != inset) == front ? SK_ColorWHITE : SK_ColorBLACK;
-        for (int band = 0; band < bands; ++band) {
-          const float from = rim * band / bands, to = rim * (band + 1) / bands;
-          const float t = (band + .5f) / bands;
-          float slope = slant ? 1.f : std::sqrt(1 - t*t);
-          if (preset == "convex" || preset == "circle") slope = std::sqrt(1 - t);
-          else if (preset == "hardEdge" || preset == "riblet") slope = t < .5f ? 1.f : .35f;
-          paint.setColor(SkColorSetA(shade, std::clamp(base::ClampRound((160 * face.diffuse + 64 * face.specular) *
-              strength * slope), 0, 255)));
-          sk->save();
-          sk->clipPath(plane, SkClipOp::kIntersect, true);
-          if (band) sk->clipPath(plane.makeOffset(lx * from, ly * from), SkClipOp::kIntersect, true);
-          sk->clipPath(plane.makeOffset(lx * to, ly * to), SkClipOp::kDifference, true);
-          sk->drawPath(plane, paint);
-          sk->restore();
+      if (shape.shadow)
+        canvas->sk_canvas()->saveLayer(ShadowLayer(*shape.shadow, GetTransform(),
+            cc::DropShadowPaintFilter::ShadowMode::kDrawShadowAndForeground));
+      if (shape.soft_edge) canvas->sk_canvas()->saveLayer(SoftEdgeLayer(shape.soft_edge));
+      if (shape.inner_shadow) canvas->sk_canvas()->saveLayer(InnerShadowLayer(*shape.inner_shadow, true));
+      SkPath surface_path;
+      if (shape.surface) {
+        const int pad = Padding();
+        const float sx = shape.size.width() / shape.local_size.width();
+        const float sy = shape.size.height() / shape.local_size.height();
+        if (sx > 0 && sy > 0) {
+          SkPathBuilder contour;
+          if (paths.empty()) contour.addPath(SlideShapePath(shape, (width() - 2 * pad) / sx, (height() - 2 * pad) / sy));
+          else for (const auto& path : paths) if (path.fill) contour.addPath(path.contour);
+          auto placement = SkMatrix::Scale(sx, sy);
+          placement.postTranslate(pad, pad);
+          placement.postConcat(front);
+          surface_path = contour.detach().makeTransform(placement);
         }
       }
+      auto surface = [&](bool front) {
+        if (surface_path.isEmpty()) return;
+        const auto& face = *shape.surface;
+        const auto bounds = surface_path.getBounds();
+        const float rim = std::min({front ? face.bevel_width : face.back_width, bounds.width() / 2, bounds.height() / 2});
+        const float height = front ? face.bevel_height : face.back_height;
+        const float dx = front ? 0 : face.depth_x, dy = front ? 0 : face.depth_y;
+        const float depth = std::hypot(dx, dy);
+        if (!front && !depth) return;
+        auto* sk = canvas->sk_canvas();
+        cc::PaintFlags paint;
+        paint.setAntiAlias(true);
+        if (!front) {
+          // Sweep the actual outline from the back plane towards the face.
+          paint.setColor(face.side_color.value_or(fill.value_or(shape.fill.value_or(0xff777777))) | SK_ColorBLACK);
+          sk->drawPath(surface_path.makeOffset(dx, dy), paint);
+          SkPathMeasure contours(surface_path, true);
+          int budget = 4096;
+          do {
+            const float length = contours.getLength();
+            if (length <= 0) continue;
+            const int steps = std::min(budget, std::clamp(base::ClampCeil(length / 3), 8, 512));
+            SkPoint previous;
+            if (!contours.getPosTan(0, &previous, nullptr)) continue;
+            for (int i = 1; i <= steps; ++i) {
+              SkPoint next;
+              if (!contours.getPosTan(length * i / steps, &next, nullptr)) break;
+              const SkPoint side[] = {previous, next, {next.x()+dx, next.y()+dy}, {previous.x()+dx, previous.y()+dy}};
+              sk->drawPath(SkPath::Polygon(side, true), paint);
+              previous = next;
+            }
+            budget -= steps;
+          } while (budget && contours.nextContour());
+        }
+        if (rim <= 0 || height <= 0) return;
+        const auto& preset = front ? face.front_preset : face.back_preset;
+        const bool slant = preset == "angle" || preset == "coolSlant" || preset == "relaxedInset";
+        const bool inset = preset == "relaxedInset" || preset == "divot";
+        const int bands = slant ? 1 : std::clamp(base::ClampCeil(rim), 2, 12);
+        const float strength = height / (height + rim) * face.contrast;
+        const auto plane = surface_path.makeOffset(dx, dy);
+        const float light = std::max(1.f, std::hypot(face.light_x, face.light_y));
+        // Nested offset silhouettes produce an inward highlight and shadow,
+        // including the curved edges and interior cutouts of custom paths.
+        for (int sign : {-1, 1}) {
+          const float lx = -sign * face.light_x / light, ly = -sign * face.light_y / light;
+          const auto shade = ((sign > 0) != inset) == front ? SK_ColorWHITE : SK_ColorBLACK;
+          for (int band = 0; band < bands; ++band) {
+            const float from = rim * band / bands, to = rim * (band + 1) / bands;
+            const float t = (band + .5f) / bands;
+            float slope = slant ? 1.f : std::sqrt(1 - t*t);
+            if (preset == "convex" || preset == "circle") slope = std::sqrt(1 - t);
+            else if (preset == "hardEdge" || preset == "riblet") slope = t < .5f ? 1.f : .35f;
+            paint.setColor(SkColorSetA(shade, std::clamp(base::ClampRound((160 * face.diffuse + 64 * face.specular) *
+                strength * slope), 0, 255)));
+            sk->save();
+            sk->clipPath(plane, SkClipOp::kIntersect, true);
+            if (band) sk->clipPath(plane.makeOffset(lx * from, ly * from), SkClipOp::kIntersect, true);
+            sk->clipPath(plane.makeOffset(lx * to, ly * to), SkClipOp::kDifference, true);
+            sk->drawPath(plane, paint);
+            sk->restore();
+          }
+        }
+      };
+      auto filter_layer = [&](const sk_sp<cc::ColorFilter>& filter) {
+        if (!filter) return;
+        cc::PaintFlags layer;
+        layer.setColorFilter(filter);
+        canvas->sk_canvas()->saveLayer(layer);
+      };
+      filter_layer(print_fill_);
+      surface(false);
+      const float lighting = shape.surface ? .12f * shape.surface->diffuse * (1 - shape.surface->contrast) +
+          .16f * shape.surface->specular * shape.surface->contrast : 0;
+      if (lighting) {
+        cc::PaintFlags light;
+        const float channel = lighting > 0 ? 1.f : 0.f;
+        light.setColorFilter(cc::ColorFilter::MakeBlend({channel, channel, channel, std::abs(lighting)}, SkBlendMode::kSrcATop));
+        canvas->sk_canvas()->saveLayer(light);
+      }
+      if (animated_fill_) draw(*animated_fill_, false);
+      else if (override_) draw(SkColorSetA(*override_, 255), false);
+      else if ((shape.use_slide_background || picture_ || shape.fill || shape.pattern_fill || shape.group_gradient || !shape.gradient.stops.empty()) && shape.kind != SlideGeometry::Kind::kLine)
+        draw(shape.fill.value_or(SK_ColorWHITE), false);
+      if (lighting) canvas->Restore();
+      surface(true);
+      if (print_fill_) canvas->Restore();
+      filter_layer(print_outline_);
+      if (shape.stroke) draw(animated_stroke_.value_or(*shape.stroke), true);
+      if (shape.contour_color && shape.kind != SlideGeometry::Kind::kLine) draw(*shape.contour_color, true, true);
+      if (print_outline_) canvas->Restore();
+      if (shape.inner_shadow) canvas->Restore();
+      if (shape.soft_edge) canvas->Restore();
+      if (shape.shadow) canvas->Restore();
+      if (shape.glow) canvas->Restore();
     };
-    surface(false);
-    const float lighting = shape.surface ? .12f * shape.surface->diffuse * (1 - shape.surface->contrast) +
-        .16f * shape.surface->specular * shape.surface->contrast : 0;
-    if (lighting) {
-      cc::PaintFlags light;
-      const float channel = lighting > 0 ? 1.f : 0.f;
-      light.setColorFilter(cc::ColorFilter::MakeBlend({channel, channel, channel, std::abs(lighting)}, SkBlendMode::kSrcATop));
-      canvas->sk_canvas()->saveLayer(light);
+    if (shape.reflection) {
+      auto box = GetLocalBounds();
+      box.Inset(Padding());
+      PaintSlideReflection(*canvas, *shape.reflection, box, GetTransform(), paint);
     }
-    if (animated_fill_) draw(*animated_fill_, false);
-    else if (override_) draw(SkColorSetA(*override_, 255), false);
-    else if ((shape.use_slide_background || picture_ || shape.fill || shape.pattern_fill || shape.group_gradient || !shape.gradient.stops.empty()) && shape.kind != SlideGeometry::Kind::kLine)
-      draw(shape.fill.value_or(SK_ColorWHITE), false);
-    if (lighting) canvas->Restore();
-    surface(true);
-    if (shape.stroke) draw(animated_stroke_.value_or(*shape.stroke), true);
-    if (shape.contour_color && shape.kind != SlideGeometry::Kind::kLine) draw(*shape.contour_color, true, true);
-    if (shape.inner_shadow) canvas->Restore();
-    if (shape.soft_edge) canvas->Restore();
-    if (shape.shadow) canvas->Restore();
-    if (selected_) {
-      auto selected_box = GetLocalBounds();
-      selected_box.Inset(Padding());
-      canvas->DrawRect(gfx::RectF(selected_box), GetColorProvider()->GetColor(ui::kColorSysPrimary));
-      if (bend_changed_) for (size_t i = 0; i < HandleCount(); ++i)
-        canvas->FillRect(BendHandle(i), GetColorProvider()->GetColor(ui::kColorSysPrimary));
-    }
+    paint();
+    if (selected_ && bend_changed_) for (size_t i = 0; i < HandleCount(); ++i)
+      canvas->FillRect(BendHandle(i), GetColorProvider()->GetColor(ui::kColorSysPrimary));
   }
  private:
+  sk_sp<cc::ColorFilter> print_fill_, print_outline_;
+  ChartIconPainters chart_icons_;
   std::optional<OfficePicturePainter> picture_, background_image_;
   gfx::Rect background_image_bounds_;
   bool observing_transform_ = false;
@@ -7107,13 +7849,14 @@ class SlideParagraphView : public views::View {
   METADATA_HEADER(SlideParagraphView, views::View)
  public:
   using Follow = base::RepeatingCallback<void(bool hover, const std::string&)>;
-  SlideParagraphView(const Block& block, base::RepeatingClosure activate, Follow follow = {},
+  SlideParagraphView(const Block& block, PictureLoader* pictures, base::RepeatingClosure activate, Follow follow = {},
                      std::shared_ptr<const Block> thumbnail_block = {}, int preferred_width = 680)
       : thumbnail_block_(std::move(thumbnail_block)), block_(thumbnail_block_ ? *thumbnail_block_ : block),
         preferred_width_(preferred_width),
         activate_(std::move(activate)), follow_(std::move(follow)) {
     SetUseDefaultFillLayout(true);
     SetFocusBehavior(activate_ ? FocusBehavior::ALWAYS : FocusBehavior::NEVER);
+    glyph_pictures_ = LoadGlyphPictures(block_->runs, pictures, this);
     has_hover_ = follow_ && (block.slide_shape_hover >= 0 ||
         std::ranges::any_of(block.runs, [](const Run& run) { return run.slide_hover_link >= 0; }));
     if (!activate_ && (!follow_ || block.link_targets.empty())) SetCanProcessEventsWithinSubtree(false);
@@ -7121,10 +7864,17 @@ class SlideParagraphView : public views::View {
     auto text = block.Text();
     GetViewAccessibility().SetName(text.empty() ? GetStringUTF16(IDS_CROFFICE_PARAGRAPH) : text);
   }
+  void DisplayFragment(std::shared_ptr<const Block> fragment, PictureLoader* pictures) {
+    glyph_pictures_ = LoadGlyphPictures(fragment->runs, pictures, this);
+    block_ = *fragment;
+    thumbnail_block_ = std::move(fragment);
+  }
   using RangeColors = std::vector<std::pair<gfx::Range, SkColor>>;
   using RangeAlpha = std::vector<std::pair<gfx::Range, uint8_t>>;
-  void ShowAnimatedTextColor(std::optional<SkColor> color, RangeColors ranges, RangeAlpha alpha) {
-    if (animated_color_ == color && animated_ranges_ == ranges && animated_alpha_ == alpha) return;
+  using FontScales = std::vector<std::tuple<std::optional<gfx::Range>, double, bool>>;
+  void ShowAnimatedText(std::optional<SkColor> color, RangeColors ranges, RangeAlpha alpha, FontScales scales) {
+    if (animated_color_ == color && animated_ranges_ == ranges && animated_alpha_ == alpha && font_scales_ == scales) return;
+    font_scales_ = std::move(scales);
     animated_alpha_ = std::move(alpha);
     animated_ranges_ = std::move(ranges);
     animated_color_ = color;
@@ -7173,15 +7923,14 @@ class SlideParagraphView : public views::View {
     auto text = LayoutText(bold);
     auto paint = [&](gfx::Canvas* canvas) {
       libcr::PaintTextHighlights(*canvas, *text, RunHighlights(block_->runs));
-      PaintGlyphShadows(*canvas, *text, *block_);
-      if (bold) libcr::PaintDocumentTextWithBold(canvas, size(), [&](gfx::Canvas* target) { text->Draw(target); });
-      else text->Draw(canvas);
-      PaintGlyphShadows(*canvas, *text, *block_, true);
+      PaintGlyphShadows(*canvas, *text, block_->runs);
+      PaintSlideGlyphs(*canvas, *text, block_->runs, size(), bold, !animated_color_, 0, &glyph_pictures_, animated_ranges_);
+      PaintGlyphShadows(*canvas, *text, block_->runs, true);
       PaintTextLines(*canvas, *text, CollectTextLines(block_->runs, SK_ColorBLACK, animated_color_));
     };
     if (block_->slide_warp) PaintTextWarp(*canvas, *block_->slide_warp, *text, size(), paint);
-    else if (block_->slide_direction == Block::TextDirection::kEastAsian && block_->shape >= 0)
-      PaintEastAsianText(canvas, *text, size(), block_->runs, 0, paint);
+    else if ((block_->slide_direction == Block::TextDirection::kEastAsian || block_->StackedWordArt()) && block_->shape >= 0)
+      PaintEastAsianText(canvas, *text, size(), block_->runs, 0, paint, false, block_->StackedWordArt());
     else paint(canvas);
   }
  private:
@@ -7219,7 +7968,24 @@ class SlideParagraphView : public views::View {
     gfx::Rect area = GetLocalBounds();
     area.Inset(Insets());
     text->SetDisplayRect(area);
-    bold = StyleRuns(text.get(), *block_, block_->runs);
+    std::optional<gfx::BreakList<double>> animated_sizes;
+    if (!font_scales_.empty()) {
+      auto& sizes = animated_sizes.emplace(1.);
+      sizes.SetMax(text->text().size());
+      const gfx::Range all(0, sizes.max());
+      for (const auto& [range, factor, additive] : font_scales_) {
+        auto span = range ? range->Intersect(all) : all;
+        if (!span.IsValid() || span.is_empty()) continue;
+        if (!additive) sizes.ApplyValue(factor, span);
+        else for (size_t pos = span.start(); pos < span.end();) {
+          auto old = sizes.GetBreak(pos);
+          auto piece = sizes.GetRange(old).Intersect(gfx::Range(pos, span.end()));
+          sizes.ApplyValue(std::max(0., old->second + factor - 1.), piece);
+          pos = piece.end();
+        }
+      }
+    }
+    bold = StyleRuns(text.get(), *block_, block_->runs, nullptr, animated_sizes ? &*animated_sizes : nullptr);
     if (animated_color_) text->SetColor(*animated_color_);
     for (const auto& [range, color] : animated_ranges_) {
       auto visible = range.Intersect(gfx::Range(0, text->text().size()));
@@ -7232,7 +7998,7 @@ class SlideParagraphView : public views::View {
         size_t offset = 0;
         for (const auto& run : block_->runs) {
           auto end = std::min(offset + run.text.size(), colors.max());
-          if (run.rgb && offset < end) colors.ApplyValue(SK_ColorBLACK | *run.rgb, gfx::Range(offset, end));
+          if (run.rgb && offset < end) colors.ApplyValue(run.TextColor(), gfx::Range(offset, end));
           offset = end;
         }
       }
@@ -7253,14 +8019,16 @@ class SlideParagraphView : public views::View {
     return text;
   }
   gfx::Insets Insets() const { return GetInsets() + (block_->shape >= 0 ? gfx::Insets() : gfx::Insets::VH(4, 6)); }
+  GlyphPictures glyph_pictures_;
   std::shared_ptr<const Block> thumbnail_block_;
-  const raw_ref<const Block> block_;
+  raw_ref<const Block> block_;
   const int preferred_width_;
   base::RepeatingClosure activate_;
   Follow follow_;
   std::optional<SkColor> animated_color_;
   RangeColors animated_ranges_;
   RangeAlpha animated_alpha_;
+  FontScales font_scales_;
   int pressed_ = -1;
 };
 BEGIN_METADATA(SlideParagraphView)
@@ -7366,7 +8134,7 @@ class SheetFilterButton : public views::MenuButton, public ui::SimpleMenuModel::
     auto name = GetStringUTF16(IDS_CROFFICE_FILTER_COLUMN) + u" " +
                 base::ASCIIToUTF16(CellAddress{filter.range.first.row, column}.Name());
     for (const auto& [table_name, table] : document.sheet_tables) {
-      if (table.sheet != sheet || table.part != filter.part || !table.query_fields.contains(column)) continue;
+      if (table.sheet != sheet || table.part != filter.part || !table.IsBoundQueryColumn(column)) continue;
       name += u" · " + GetStringUTF16(IDS_CROFFICE_QUERY_TABLE) + u" " +
               (table.connection_name.empty() ? base::FormatNumber(table.connection_id) : table.connection_name);
       break;
@@ -7756,6 +8524,23 @@ void PaintCellBrush(gfx::Canvas& canvas, const gfx::Rect& box, const CellBrush* 
   canvas.DrawRect(box, ink);
 }
 
+class SlideCellPictureBackground : public views::Background {
+ public:
+  SlideCellPictureBackground(const SlidePictureFill& fill, PictureLoader& loader, views::View* owner)
+      : origin_(fill.picture_origin), size_(fill.picture->size),
+        painter_(*fill.picture, loader, fill.tile, base::BindRepeating(&views::View::SchedulePaint, base::Unretained(owner))) {}
+  void Paint(gfx::Canvas* canvas, views::View* view) const override {
+    gfx::ScopedCanvas scoped(canvas);
+    canvas->ClipRect(view->GetLocalBounds());
+    canvas->Translate(origin_.OffsetFromOrigin());
+    painter_.Paint(canvas, size_);
+  }
+ private:
+  gfx::Point origin_;
+  gfx::Size size_;
+  mutable OfficePicturePainter painter_;
+};
+
 class SlidePageBackground : public views::Background {
  public:
   explicit SlidePageBackground(const CellBrush& brush) : base_(SK_ColorTRANSPARENT), brush_(brush.gradient), pattern_(brush.pattern) {}
@@ -7856,6 +8641,8 @@ class WordPageView : public views::View {
     return host->AddChildView(std::make_unique<PageText>(*document_, block, page, count, references, follow_, field_result_focused_));
   }
 
+  void SetDrawingGrid(bool visible) { grid_visible_ = visible; SchedulePaint(); }
+  bool grid_visible_ = false;
   void TrackPageFields(const Block& block) {
     if (!has_page_fields_)
       has_page_fields_ = std::ranges::any_of(block.runs, [](const Run& run) { return !run.field_code.empty(); });
@@ -7867,18 +8654,43 @@ class WordPageView : public views::View {
   }
 
   ui::Cursor GetCursor(const ui::MouseEvent& event) override {
+    if (DrawingAt(event.location())) return ui::mojom::CursorType::kMove;
     if (EmptyParagraphAt(event.location())) return ui::mojom::CursorType::kIBeam;
     return views::View::GetCursor(event);
   }
 
   bool OnMousePressed(const ui::MouseEvent& event) override {
     if (!event.IsOnlyLeftMouseButton()) return false;
+    if (const auto* drawing = DrawingAt(event.location())) {
+      drag_ = *drawing;
+      drag_start_ = event.location();
+      drag_delta_ = {};
+      return true;
+    }
     const int id = EmptyParagraphAt(event.location());
     auto* field = id ? views::AsViewClass<ParagraphField>(GetViewByID(id)) : nullptr;
     if (!field || field->GetReadOnly()) return false;
     field->RequestFocus();
     return true;
   }
+
+  base::RepeatingCallback<void(const std::string&, gfx::Vector2d)> move_drawing;
+  bool OnMouseDragged(const ui::MouseEvent& event) override {
+    if (!drag_) return false;
+    auto delta = event.location() - drag_start_;
+    if (ExceededDragThreshold(delta)) {
+      auto start = drag_->bounds.origin();
+      drag_delta_ = document_->drawing_grid.Snap(start + delta, drag_->grid_origin) - start;
+    } else drag_delta_ = {};
+    SchedulePaint();
+    return true;
+  }
+  void OnMouseReleased(const ui::MouseEvent& event) override {
+    if (!OnMouseDragged(event)) return;
+    auto drawing = std::exchange(drag_, std::nullopt);
+    if (!drag_delta_.IsZero()) move_drawing.Run(drawing->id, drag_delta_);
+  }
+  void OnMouseCaptureLost() override { drag_.reset(); SchedulePaint(); }
 
   void AddArtwork(const Block& block, const WordPiece& piece, const std::map<size_t, int>& textbox_changes) {
     for (const auto& polygon : block.polygons) {
@@ -7896,6 +8708,13 @@ class WordPageView : public views::View {
           auto rect = path.getBounds();
           rect.fBottom = std::max(rect.fTop, rect.fBottom + it->second);
           path = SkPath::Rect(rect);
+        }
+        if (move_drawing && !polygon.move_id.empty()) {
+          auto bounds = gfx::ToEnclosingRect(gfx::SkRectToRectF(path.getBounds()));
+          bounds.set_width(std::max(1, bounds.width()));
+          bounds.set_height(std::max(1, bounds.height()));
+          drawing_hits_.push_back({polygon.move_id, bounds,
+              document_->drawing_grid.Origin(document_->word_sections[block.section], page_number_)});
         }
         if (polygon.color) artwork_.push_back({path, polygon.color, 0});
         if (polygon.stroke) {
@@ -7918,6 +8737,31 @@ class WordPageView : public views::View {
     const auto& border = document_->word_sections[section_].page_borders;
     if (border && !border_bounds_.IsEmpty() && border->behind_text)
       SheetCellBorder(border->edges, gfx::Insets()).PaintBounds(canvas, border_bounds_);
+    if (grid_visible_) {
+      const auto& grid = document_->drawing_grid;
+      const auto& section = document_->word_sections[section_];
+      const auto origin = grid.Origin(section, page_number_);
+      canvas->Save();
+      if (grid.use_margins) {
+        gfx::Rect body = GetLocalBounds();
+        body.Inset(gfx::Insets::TLBR(section.margin_top, section.LeftMargin(page_number_),
+                                    section.margin_bottom, section.RightMargin(page_number_)));
+        canvas->ClipRect(body);
+      }
+      auto lines = [&](int start, double step, int limit, bool vertical) {
+        if (step < 1) return;
+        double first = std::fmod(start, step);
+        if (first < 0) first += step;
+        for (double p = first; p < limit; p += step) {
+          const int n = base::ClampRound(p);
+          canvas->DrawLine(vertical ? gfx::Point(n, 0) : gfx::Point(0, n),
+                           vertical ? gfx::Point(n, height()) : gfx::Point(width(), n), SkColorSetARGB(64, 100, 100, 100));
+        }
+      };
+      lines(origin.x(), grid.x_spacing / 15. * grid.x_every, width(), true);
+      lines(origin.y(), grid.y_spacing / 15. * grid.y_every, height(), false);
+      canvas->Restore();
+    }
     if (ShowOfficeCropMarks()) PaintCropMarks(canvas);
     for (const auto& [right, y, number] : line_numbers_) {
       const auto& font = views::Textfield::GetDefaultFontList();
@@ -7934,6 +8778,11 @@ class WordPageView : public views::View {
       paint.setStrokeWidth(width);
       paint.setColor(color);
       canvas->DrawPath(path, paint);
+    }
+    if (drag_ && !drag_delta_.IsZero()) {
+      auto outline = drag_->bounds;
+      outline.Offset(drag_delta_);
+      canvas->DrawRect(gfx::RectF(outline), GetColorProvider()->GetColor(ui::kColorSysPrimary));
     }
   }
 
@@ -7959,6 +8808,15 @@ class WordPageView : public views::View {
   }
 
  private:
+  struct DrawingHit { std::string id; gfx::Rect bounds; gfx::Point grid_origin; };
+  std::vector<DrawingHit> drawing_hits_;
+  std::optional<DrawingHit> drag_;
+  gfx::Point drag_start_;
+  gfx::Vector2d drag_delta_;
+  const DrawingHit* DrawingAt(gfx::Point point) const {
+    for (const auto& hit : base::Reversed(drawing_hits_)) if (hit.bounds.Contains(point)) return &hit;
+    return nullptr;
+  }
   int EmptyParagraphAt(gfx::Point point) const {
     for (const auto& [area, id] : empty_paragraphs_)
       if (area.Contains(point)) return id;
@@ -8033,15 +8891,16 @@ class WorksheetPane : public views::View {
   using Paint = base::RepeatingCallback<void(gfx::Canvas*)>;
   using LinkAt = base::RepeatingCallback<const WorksheetStyles::Hyperlink*(gfx::Point)>;
   using Mouse = base::RepeatingCallback<bool(const ui::MouseEvent&)>;
-  WorksheetPane(Click click, Paint paint, LinkAt link_at, Mouse mouse, base::RepeatingClosure cancel)
-      : click_(std::move(click)), paint_(std::move(paint)), link_at_(std::move(link_at)),
+  using TipAt = base::RepeatingCallback<std::u16string(gfx::Point)>;
+  WorksheetPane(Click click, Paint paint, LinkAt link_at, TipAt tip_at, Mouse mouse, base::RepeatingClosure cancel)
+      : click_(std::move(click)), paint_(std::move(paint)), link_at_(std::move(link_at)), tip_at_(std::move(tip_at)),
         mouse_(std::move(mouse)), cancel_(std::move(cancel)) {}
   ui::Cursor GetCursor(const ui::MouseEvent& event) override {
     return link_at_.Run(event.location()) ? ui::mojom::CursorType::kHand : views::View::GetCursor(event);
   }
   std::u16string GetRenderedTooltipText(const gfx::Point& point) const override {
     auto* link = link_at_.Run(point);
-    return link ? link->tooltip : std::u16string();
+    return link && !link->tooltip.empty() ? link->tooltip : tip_at_.Run(point);
   }
   void OnMouseMoved(const ui::MouseEvent& event) override { mouse_.Run(event); }
   void OnMouseExited(const ui::MouseEvent& event) override { mouse_.Run(event); }
@@ -8063,6 +8922,7 @@ class WorksheetPane : public views::View {
   Click click_;
   Paint paint_;
   LinkAt link_at_;
+  TipAt tip_at_;
   Mouse mouse_;
   base::RepeatingClosure cancel_;
 };
@@ -8208,6 +9068,7 @@ class SheetPageAxis {
     }
   }
   int count() const { return printed_; }
+  Page Printed(int index) const { return pages_[first_printed_ + index]; }
   int PrintEnd() const { return pages_.empty() ? 0 : pages_.back().raw; }
   // Page layout is an editable grid with one coordinate per row/column.
   // A full-width gutter is possible only when it cuts no other printed page.
@@ -8346,6 +9207,8 @@ class WorksheetDrawingView : public views::Button, public views::MaskedTargeterD
     GetViewAccessibility().SetName(label.empty() ? drawing.picture.description : label);
     if (placeholder_) return;
     if (drawing.picture.chart) {
+      chart_icons_ = LoadChartIcons(*drawing.picture.chart, loader,
+          base::BindRepeating(&WorksheetDrawingView::SchedulePaint, base::Unretained(this)));
       RefreshDrawing(doc);
     } else if (!drawing.picture.part.empty() || !drawing.picture.svg_part.empty()) {
       auto picture = drawing.picture;
@@ -8391,6 +9254,24 @@ class WorksheetDrawingView : public views::Button, public views::MaskedTargeterD
       if (run.rgb) text->ApplyColor(*run.rgb, range);
       if (run.size) text->ApplyFontSizeOverride(run.size, range);
       if (!run.family.empty()) text->ApplyFontFamily(run.family, range);
+      if (!run.east_asian_family.empty() || !run.complex_family.empty()) {
+        const auto segment = label.substr(range.start(), range.length());
+        const std::string* family = nullptr;
+        size_t start = 0;
+        auto apply = [&](size_t end) {
+          if (family && !family->empty() && *family != run.family)
+            text->ApplyFontFamily(*family, gfx::Range(range.start() + start, range.start() + end));
+        };
+        for (base::i18n::UTF16CharIterator it(segment); !it.end(); it.Advance()) {
+          const auto* slot = &WordFontFamily(run, it.get());
+          if (slot != family) {
+            apply(it.array_pos());
+            family = slot;
+            start = it.array_pos();
+          }
+        }
+        apply(segment.size());
+      }
       if (run.bold) text->ApplyWeight(gfx::Font::Weight::BOLD, range);
       if (run.italic) text->ApplyStyle(gfx::TEXT_STYLE_ITALIC, true, range);
       if (run.sheet_underline.value_or(SheetUnderline::kNone) != SheetUnderline::kNone) text->ApplyStyle(gfx::TEXT_STYLE_UNDERLINE, true, range);
@@ -8534,7 +9415,7 @@ class WorksheetDrawingView : public views::Button, public views::MaskedTargeterD
  private:
   bool selected_ = false;
   void PaintDrawing(gfx::Canvas* canvas) {
-    if (chart_) { PaintOfficeChart(*canvas, *chart_, gfx::Rect(frame_size_)); return; }
+    if (chart_) { PaintOfficeChart(*canvas, *chart_, gfx::Rect(frame_size_), nullptr, &chart_icons_); return; }
     if (image_) { image_->Paint(canvas, frame_size_, vector_scale_, drawing_->in_cell); return; }
     if (!drawing_->geometry) return;
     SkRect rect = gfx::RectToSkRect(gfx::Rect(frame_size_));
@@ -8561,9 +9442,12 @@ class WorksheetDrawingView : public views::Button, public views::MaskedTargeterD
       }
       flags.setColorFilter(nullptr);
     };
-    if (drawing_->fill && geometry.kind != SlideGeometry::Kind::kLine) {
-      flags.setColor(*drawing_->fill);
+    if ((drawing_->fill || !geometry.gradient.stops.empty() || geometry.pattern_fill) && geometry.kind != SlideGeometry::Kind::kLine) {
+      flags.setColor(drawing_->fill.value_or(SK_ColorWHITE));
+      SetDrawingBrush(flags, geometry.gradient.stops.empty() ? nullptr : &geometry.gradient, rect,
+                      geometry.pattern_fill ? &*geometry.pattern_fill : nullptr);
       paint_path(false);
+      flags.setShader(nullptr);
     }
     if (geometry.paths.empty() && drawing_->fill && !drawing_->bevel.IsEmpty() && (rounded || geometry.kind == SlideGeometry::Kind::kRectangle)) {
       const float inset = std::min({float(drawing_->bevel.width()), frame_size_.width() / 2.f, frame_size_.height() / 2.f});
@@ -8628,6 +9512,7 @@ class WorksheetDrawingView : public views::Button, public views::MaskedTargeterD
   double vector_scale_ = 1;
   gfx::Size frame_size_;
   gfx::Insets padding_;
+  ChartIconPainters chart_icons_;
   const raw_ref<const SheetDrawing> drawing_;
   const bool placeholder_;
   std::optional<OfficeChart> chart_;
@@ -8653,9 +9538,9 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
   using DrawingLink = base::RepeatingCallback<void(size_t, CellAddress)>;
   using Open = base::RepeatingCallback<void(std::optional<CellAddress>, bool, std::optional<gfx::Point>, int, std::optional<CellRange>)>;
   WorksheetGrid(PictureLoader& loader, DrawingLink link, views::ScrollView& scroll, OfficeDocument& doc, const BlockPage& page, Attach attach, Release release,
-                Open open, base::RepeatingClosure position_changed, base::RepeatingClosure copy, Resize resize, OutlineClick toggle_outline, SheetFilterButton::Apply filter)
+                Open open, base::RepeatingClosure position_changed, base::RepeatingClosure copy, Resize resize, OutlineClick toggle_outline, SheetFilterButton::Apply filter, bool printing = false)
       : loader_(loader), drawing_link_(std::move(link)), scroll_(scroll), scroll_sync_(scroll.EnableScrollSynchronization()),
-        document_(doc), section_(page.section), attach_(std::move(attach)), release_(std::move(release)), open_(std::move(open)),
+        document_(doc), section_(page.section), print_only_(printing), attach_(std::move(attach)), release_(std::move(release)), open_(std::move(open)),
         position_changed_(std::move(position_changed)), copy_(std::move(copy)), resize_(std::move(resize)), outline_(std::move(toggle_outline)), filter_(std::move(filter)) {
     SetMirrored(false);
     SetUseDefaultFillLayout(false);
@@ -8690,9 +9575,9 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
       if (auto it = styles.resized_columns.find(c); it != styles.resized_columns.end()) width = it->second;
       columns_.push_back(base::ClampAdd(columns_.back(), pixels(width)));
     }
-    if (styles.view != WorksheetStyles::View::kNormal) {
+    if (print_only_ || styles.view != WorksheetStyles::View::kNormal) {
       const auto& print = styles.print_page;
-      bool preview = styles.view == WorksheetStyles::View::kPageBreakPreview;
+      bool preview = !print_only_ && styles.view == WorksheetStyles::View::kPageBreakPreview;
       CellRange area{{1, 0}, styles.last_cell};
       for (const auto& merge : styles.merges) {
         area.last.row = std::max(area.last.row, merge.last.row);
@@ -8847,6 +9732,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
     };
     inherited_borders_ = has_border(0) || std::ranges::any_of(styles.rows, [&](const auto& row) { return has_border(row.second); }) ||
         std::ranges::any_of(styles.columns, [&](const auto& column) { return has_border(column.second.second); });
+    if (print_only_) { IndexCells(page); return; }
     for (int n = 0; n < 9; ++n) {
       auto* clip = AddChildView(std::make_unique<views::View>());
       clips_[n] = clip;
@@ -8854,12 +9740,15 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
       clip->SetUseDefaultFillLayout(false);
       clip->SetPaintToLayer(ui::LAYER_NOT_DRAWN);
       clip->layer()->SetMasksToBounds(true);
+      if (n % 3 && n / 3 && styles.MonochromePage())
+        clip->layer()->SetLayerGrayscale(1.f);
       auto& pane = panes_[n];
       if (n % 3 && n / 3) {
         pane = clip->AddChildView(std::make_unique<WorksheetPane>(
             base::BindRepeating(&WorksheetGrid::ClickCell, base::Unretained(this), n),
             base::BindRepeating(&WorksheetGrid::PaintGrid, base::Unretained(this), n),
             base::BindRepeating(&WorksheetGrid::LinkAtPoint, base::Unretained(this), n),
+            base::BindRepeating(&WorksheetGrid::PivotTipAt, base::Unretained(this), n),
             base::BindRepeating(&WorksheetGrid::HandleRangeMouse, base::Unretained(this), n),
             base::BindRepeating(&WorksheetGrid::CancelRangeDrag, base::Unretained(this))));
         // Virtual children replace a view's accessible children. Give them a
@@ -8936,6 +9825,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
     auto include = [&](CellAddress cell) {
       used_.SetToMax(gfx::Size(header_width_ + ColumnEnd(cell.column + 1), header_height_ + RowOffset(cell.row + 1)));
     };
+    include(document_->SpillExtent(section_));
     include({std::max(1, frozen_rows_), std::max(0, frozen_columns_ - 1)});
     for (const auto& [addr, note] : styles.notes) {
       include(addr);
@@ -9410,7 +10300,12 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
     for (size_t side = 0; side < edges.size(); ++side)
       if (conditional.edges[side].kind != CellBorder::kAbsent) edges[side] = conditional.edges[side];
       else if (direct[side].kind != CellBorder::kAbsent) edges[side] = direct[side];
-    return {edges, EffectiveDiagonal(conditional, document_->cell_styles[style].appearance, table)};
+    auto diagonal = EffectiveDiagonal(conditional, document_->cell_styles[style].appearance, table);
+    if (document_->worksheet_styles[section_].MonochromePage(print_only_)) {
+      for (auto& side : edges) side.rgb = 0;
+      if (diagonal) diagonal->line.rgb = 0;
+    }
+    return {edges, diagonal};
   }
   void Materialize(size_t index) {
     const auto& entry = entries_.at(index);
@@ -9913,8 +10808,10 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
     auto end = point(d.to);
     return {start, {std::max(0, end.x() - start.x()), std::max(0, end.y() - start.y())}};
   }
-  void ShowDrawings(int pane, gfx::Rect source) {
-    const auto& drawings = document_->worksheet_styles[section_].drawings;
+  void ShowDrawings(int pane, gfx::Rect source, views::View* print_page = nullptr) {
+    const auto& styles = document_->worksheet_styles[section_];
+    if ((print_only_ || styles.view == WorksheetStyles::View::kPageLayout) && styles.print_page.draft) return;
+    const auto& drawings = styles.drawings;
     auto& shown = drawing_views_[pane];
     for (size_t i = 0; i < drawings.size(); ++i) {
       const auto& drawing = drawings[i];
@@ -9945,6 +10842,18 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
       auto painted = frame;
       painted.Inset(-padding);
       painted = transform.MapRect(painted);
+      if (print_page) {
+        if (!painted.Intersects(gfx::Rect(source.size()))) continue;
+        auto* view = print_page->AddChildView(std::make_unique<WorksheetDrawingView>(
+            *document_, drawing, frame.size(), *loader_, base::RepeatingClosure()));
+        if (drawing.group_member) {
+          transform.Translate(-padding.left(), -padding.top());
+          frame.Offset(padding.left(), padding.top());
+          view->SetTransform(transform);
+        }
+        view->SetFrame(frame, padding);
+        continue;
+      }
       auto found = shown.find(i);
       if (!painted.Intersects(gfx::Rect(source.size()))) {
         if (found != shown.end()) {
@@ -10016,6 +10925,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
   std::vector<PrintRegion> print_regions_;
   int64_t print_count_ = 0, note_first_page_ = 0;
   gfx::FontList note_font_;
+  views::ViewTracker printed_cells_;
   gfx::Size note_paper_size_;
   gfx::Insets note_margins_;
   gfx::Point note_paper_origin_;
@@ -10078,6 +10988,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
   std::map<std::pair<int, int>, raw_ptr<WorksheetHeading>> headers_;
   const raw_ref<OfficeDocument> document_;
   const size_t section_;
+  const bool print_only_;
   struct PaintedCell {
     gfx::Rect box;
     SheetBorders edges;
@@ -10138,14 +11049,14 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
     std::optional<uint32_t> color;
     const auto style = document_->ConditionalStyle(cell, result);
     auto formula = GridFormula(*document_, cell);
-    render->SetText(formula.empty() ? GridDisplayText(*document_, cell, result, &color, &style) : formula);
-    AlignSheetText(*document_, cell, *render, false, result, !formula.empty());
+    render->SetText(formula.empty() ? GridDisplayText(*document_, cell, result, &color, &style, print_only_) : formula);
+    AlignSheetText(*document_, cell, *render, false, result, !formula.empty(), style);
     render->SetWordWrapBehavior(gfx::WRAP_LONG_WORDS);
     TextLines lines;
-    const SkColor fill = StyleSheetText(*document_, cell, *render, style, color, lines, formula.empty());
+    const SkColor fill = StyleSheetText(*document_, cell, *render, style, color, lines, formula.empty(), print_only_);
     auto bar = style.bar;
     if (bar && !formula.empty()) bar->show_value = true;
-    return {box, Edges({cell.row, cell.column}, cell.cell_style, style), index, fill, bar, formula.empty() ? style.icon : std::nullopt, std::move(render), nullptr, std::move(lines), cell.cell_style, EffectiveCellBrush(*document_, cell, style)};
+    return {box, Edges({cell.row, cell.column}, cell.cell_style, style), index, fill, bar, formula.empty() ? style.icon : std::nullopt, std::move(render), nullptr, std::move(lines), cell.cell_style, EffectiveCellBrush(*document_, cell, style, print_only_)};
   }
   void CacheCell(int pane, const Block& cell, gfx::Rect box, size_t index) {
     auto prepared = PrepareCell(cell, box, index);
@@ -10167,13 +11078,47 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
     painted_[pane].emplace(address, std::move(prepared));
     accessible_[pane]->GetViewAccessibility().AddVirtualChildView(std::move(ax));
   }
+  template <typename Visit>
+  void VisitMissingPivotCells(CellRange range, Visit visit) const {
+    const auto& styles = document_->worksheet_styles[section_];
+    for (const auto& report : styles.pivots) {
+      if (!report.missing_caption || !report.data_origin.row) continue;
+      for (int r = std::max(range.first.row, report.data_origin.row); r <= std::min(range.last.row, report.result.last.row); ++r) {
+        for (int c = std::max(range.first.column, report.data_origin.column); c <= std::min(range.last.column, report.result.last.column); ++c) {
+          CellAddress at{r, c};
+          if (!report.IsValuePosition(at) || styles.Hidden(at) || styles.scalars->contains(at) || styles.Anchor(at) != at) continue;
+          const auto pos = document_->CellPosition(section_, at);
+          if (pos < document_->blocks.size()) {
+            const auto& block = document_->blocks[pos];
+            if (block.section == section_ && block.row == r && block.column == c) continue;
+          }
+          if (document_->HasLookupValues() && document_->LookupOrigin(section_, at)) continue;
+          Block blank;
+          blank.section = section_;
+          blank.row = r;
+          blank.column = c;
+          blank.sheet_value = SheetValue::kBlank;
+          blank.cell_style = styles.At(at);
+          visit(blank);
+        }
+      }
+    }
+  }
   void ShowScalars(int pane, gfx::Rect source) {
     const auto& styles = document_->worksheet_styles[section_];
-    if (styles.scalars->empty() && !document_->HasLookupValues()) return;
+    if (styles.scalars->empty() && !document_->HasLookupValues() &&
+        std::ranges::none_of(styles.pivots, [](const auto& p) { return p.missing_caption.has_value(); })) return;
     const int first_col = ColumnAt(source.x());
     const int last_col = ColumnAt(source.right() - 1);
     ForEachVisibleRow(source, [&](int row, int top, int bottom) {
       const CellAddress first{row, first_col};
+      VisitMissingPivotCells({first, {row, last_col}}, [&](const Block& cell) {
+        if (!painted_[pane].contains({row, cell.column})) {
+          gfx::Rect box(header_width_ + ColumnOffset(cell.column), top,
+                        ColumnEnd(cell.column + 1) - ColumnOffset(cell.column), bottom - top);
+          CacheCell(pane, cell, box, SIZE_MAX);
+        }
+      });
       document_->VisitLookupCells(section_, {first, {row, last_col}}, [&](const Block& cell) {
         CellAddress addr{cell.row, cell.column};
         if (painted_[pane].contains(addr) || styles.Hidden(addr) || styles.scalars->contains(addr)) return;
@@ -10208,6 +11153,10 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
     if (!CellRange{cell, cell}.IsValid() || x < header_width_ + ColumnOffset(cell.column) ||
         y < header_height_ + RowOffset(cell.row)) return {};
     return cell;
+  }
+  std::u16string PivotTipAt(int pane, gfx::Point point) const {
+    auto cell = CellAtPoint(pane, point);
+    return cell ? document_->PivotTooltip(section_, *cell) : std::u16string();
   }
   const WorksheetStyles::Hyperlink* LinkAtPoint(int pane, gfx::Point point) const {
     auto cell = CellAtPoint(pane, point);
@@ -10480,19 +11429,20 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
 
   struct SparklineValues {
     std::map<size_t, std::vector<std::optional<double>>> series;
+    std::vector<std::optional<double>> dates;
+    std::map<size_t, std::vector<double>> positions;
     double low = std::numeric_limits<double>::infinity(), high = -std::numeric_limits<double>::infinity();
   };
   std::map<size_t, SparklineValues> sparkline_cache_;
   std::pair<uint64_t, uint64_t> sparkline_revision_{};
-  void PaintSparklines(int pane, gfx::Canvas* canvas) {
+  void PaintSparklines(gfx::Rect source, gfx::Canvas* canvas) {
     const auto& sheet = document_->worksheet_styles[section_];
-    if (sheet.sparklines.empty()) return;
+    if (sheet.sparklines.empty() || ((print_only_ || sheet.view == WorksheetStyles::View::kPageLayout) && sheet.print_page.draft)) return;
     const std::pair<uint64_t, uint64_t> revision{document_->revision(), document_->calculation_generation()};
     if (revision != sparkline_revision_) {
       sparkline_cache_.clear();
       sparkline_revision_ = revision;
     }
-    const auto& source = cached_sources_[pane];
     ForEachVisibleRow(source, [&](int row, int top, int bottom) {
       for (auto it = sheet.sparklines.lower_bound({row, 0}); it != sheet.sparklines.end() && it->first.row == row; ++it) {
         const auto address = it->first;
@@ -10506,6 +11456,19 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
         const auto [index, member] = it->second;
         const auto& group = sheet.sparkline_groups[index];
         auto& data = sparkline_cache_[index];
+        if (group.dates && data.dates.empty()) {
+          const auto& dates = *group.dates;
+          data.dates.resize(dates.range.CellCount());
+          document_->VisitSheetCells(dates.sheet, dates.range, [&](const Block& cell) {
+            auto value = document_->ScalarValue(cell, document_->CalculatedValue(cell));
+            if (value) {
+              auto date = value->Number();
+              if (date && std::isfinite(*date) && std::abs(*date) <= 2958466.)
+                data.dates[cell.row - dates.range.first.row + cell.column - dates.range.first.column] = *date;
+            }
+            return true;
+          });
+        }
         auto load = [&](size_t member_index) {
           const auto& item = group.members[member_index];
           auto& series = data.series[member_index];
@@ -10517,13 +11480,26 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
             if (value) series[cell.row - item.range.first.row + cell.column - item.range.first.column] = value->Number();
             return true;
           });
+          auto& positions = data.positions[member_index];
+          const bool dated = !data.dates.empty() && data.dates.size() == series.size();
+          std::vector<std::pair<double, std::optional<double>>> chronological;
           size_t used = 0;
           for (size_t i = 0; i < series.size(); ++i) {
             if (!group.hidden && data_sheet.Hidden(item.range.AddressAt(i))) continue;
             auto value = series[i];
             if (!value && group.blanks == "zero") value = 0.;
-            series[used++] = value;
+            if (dated) {
+              if (!data.dates[i]) continue;
+              chronological.emplace_back(*data.dates[i], value);
+            } else series[used++] = value;
             if (value) { data.low = std::min(data.low, *value); data.high = std::max(data.high, *value); }
+          }
+          if (dated) {
+            std::stable_sort(chronological.begin(), chronological.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (const auto& [date, value] : chronological) {
+              series[used++] = value;
+              positions.push_back(date);
+            }
           }
           series.resize(used);
         };
@@ -10537,6 +11513,10 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
         double low = std::numeric_limits<double>::infinity(), high = -low;
         for (auto v : values) if (v) { low = std::min(low, *v); high = std::max(high, *v); }
         if (!std::isfinite(low) || !std::isfinite(high)) continue;
+        const double member_low = low, member_high = high;
+        const auto& dates = data.positions.at(member);
+        const size_t first = std::ranges::find_if(values, [](const auto& v) { return v.has_value(); }) - values.begin();
+        const size_t last = values.size() - 1 - (std::find_if(values.rbegin(), values.rend(), [](const auto& v) { return v.has_value(); }) - values.rbegin());
         if (group.group_min) low = data.low;
         if (group.group_max) high = data.high;
         if (group.type == group.kColumn) { low = std::min(low, 0.); high = std::max(high, 0.); }
@@ -10556,24 +11536,41 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
           canvas->DrawLine(gfx::PointF(box.x(), zero), gfx::PointF(box.right(), zero), pen);
         }
         std::optional<gfx::PointF> previous;
-        const float stride = box.width() / float(values.size());
+        double date_span = 0, date_step = 1;
+        if (dates.size() > 1 && dates.front() < dates.back()) {
+          date_span = dates.back() - dates.front();
+          date_step = date_span;
+          for (size_t i = 1; i < dates.size(); ++i)
+            if (dates[i] > dates[i - 1]) date_step = std::min(date_step, dates[i] - dates[i - 1]);
+        }
+        const float stride = dates.empty() ? box.width() / float(values.size()) :
+            box.width() * (date_step / (date_span + date_step));
         for (size_t i = 0; i < values.size(); ++i) {
           if (!values[i]) { if (group.blanks != "span") previous.reset(); continue; }
-          const size_t at = group.rtl ? values.size() - 1 - i : i;
+          double at = (i + .5) / values.size();
+          if (!dates.empty()) {
+            at = ((dates[i] - dates.front()) + .5 * date_step) / (date_span + date_step);
+          }
+          if (group.rtl) at = 1. - at;
           double v = *values[i];
-          const bool negative = group.negative && v < 0;
+          std::optional<uint32_t> color;
+          if (group.negative && v < 0) color = group.negative_color;
+          if (v == member_low && group.low_color) color = group.low_color;
+          if (v == member_high && group.high_color) color = group.high_color;
+          if (i == first && group.first_color) color = group.first_color;
+          if (i == last && group.last_color) color = group.last_color;
           if (group.type == group.kWinLoss) v = (v > 0) - (v < 0);
-          gfx::PointF point(box.x() + (at + .5) * stride, y(v));
+          gfx::PointF point(box.x() + at * box.width(), y(v));
           pen.setColor(SK_ColorBLACK | group.series_color);
           if (group.type == group.kLine) {
             if (previous) canvas->DrawLine(*previous, point, pen);
-            if (group.markers || negative) {
-              pen.setColor(SK_ColorBLACK | (negative ? group.negative_color : group.marker_color));
+            if (group.markers || color) {
+              pen.setColor(SK_ColorBLACK | color.value_or(group.marker_color));
               canvas->sk_canvas()->drawOval(SkRect::MakeXYWH(point.x() - 1.75f, point.y() - 1.75f, 3.5f, 3.5f), pen);
             }
             previous = point;
           } else if (v != 0) {
-            if (negative) pen.setColor(SK_ColorBLACK | group.negative_color);
+            if (color) pen.setColor(SK_ColorBLACK | *color);
             canvas->sk_canvas()->drawRect(SkRect::MakeXYWH(point.x() - stride * .38f, std::min(zero, point.y()),
                 std::max(1.f, stride * .76f), std::max(1.f, std::abs(point.y() - zero))), pen);
           }
@@ -10582,7 +11579,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
     });
   }
   void PaintCenteredCells(int pane, gfx::Canvas* canvas) {
-    PaintSparklines(pane, canvas);
+    PaintSparklines(cached_sources_[pane], canvas);
     if (centered_.empty()) return;
     const auto& source = cached_sources_[pane];
     if (source.IsEmpty()) return;
@@ -10603,8 +11600,11 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
         }
         const gfx::Rect box = PaneBounds(source, span);
         auto paint = [&](const PaintedCell& cell) {
-          if ((!cell.icon || cell.icon->show_value) && (!cell.bar || cell.bar->show_value))
-            PaintSheetCellText(*canvas, *cell.text, cell.double_lines, box, document_->cell_styles[cell.style_id], document_->worksheet_styles[section_].RowDescent(row));
+          if ((!cell.icon || cell.icon->show_value) && (!cell.bar || cell.bar->show_value)) {
+            auto text_box = box;
+            text_box.Inset(cell.double_lines.cell_indent);
+            PaintSheetCellText(*canvas, *cell.text, cell.double_lines, text_box, document_->cell_styles[cell.style_id], document_->worksheet_styles[section_].RowDescent(row));
+          }
         };
         auto cached = painted_[pane].find(addr);
         if (cached != painted_[pane].end()) paint(cached->second);
@@ -10632,9 +11632,9 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
       });
     }
   }
-  void PaintNotes(int pane, gfx::Canvas* canvas) {
+  void PaintNotes(int pane, gfx::Canvas* canvas) { PaintNotesIn(pane, canvas, cached_sources_[pane]); }
+  void PaintNotesIn(int pane, gfx::Canvas* canvas, gfx::Rect source) {
     const auto& styles = document_->worksheet_styles[section_];
-    const auto& source = cached_sources_[pane];
     auto paint_card = [&](const WorksheetStyles::Note& note, gfx::Point corner, auto point) {
       gfx::Rect card(corner.x() + 2, corner.y() + 4, 160, 72);
       if (note.anchor) {
@@ -10653,7 +11653,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
       text->SetDisplayRect(card);
       text->Draw(canvas);
     };
-    if (styles.view == WorksheetStyles::View::kPageLayout) {
+    if (print_only_ || styles.view == WorksheetStyles::View::kPageLayout) {
       if (styles.print_page.comments != WorksheetStyles::PrintPage::Comments::kAsDisplayed) return;
       VisitPrintPages(source, [&](const auto& x, int, const auto& y, int, const PrintRegion& region) {
         const int left = x.origin + header_width_ + pages_x_.margin() + x.centering + x.title;
@@ -10694,7 +11694,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
   void PaintCell(gfx::Canvas* canvas, gfx::Rect box, CellAddress address, const PaintedCell& cell, bool title) {
     const auto& styles = document_->worksheet_styles[section_];
     const auto& edges = cell.edges.sides;
-    if (styles.DrawGridlines())
+    if (styles.DrawGridlines(print_only_))
       box.Inset(gfx::Insets::TLBR(edges[2].kind == CellBorder::kAbsent, edges[0].kind == CellBorder::kAbsent,
                                   edges[3].kind == CellBorder::kAbsent, edges[1].kind == CellBorder::kAbsent));
     if (box.IsEmpty() || !canvas->IntersectsClipRect(gfx::RectToSkRect(box))) return;
@@ -10713,6 +11713,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
         box.Inset(gfx::Insets::TLBR(0, cell.icon->rtl ? 0 : 16, 0, cell.icon->rtl ? 16 : 0));
       }
       if (!centered_.contains(address) && (!cell.icon || cell.icon->show_value) && (!cell.bar || cell.bar->show_value)) {
+        box.Inset(cell.double_lines.cell_indent);
         PaintSheetCellText(*canvas, *cell.text, cell.double_lines, box, document_->cell_styles[cell.style_id], styles.RowDescent(address.row));
       }
     }
@@ -10733,7 +11734,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
     canvas->Save();
     canvas->ClipRect(PaneBounds(source, paper));
     canvas->FillRect(PaneBounds(source, paper), SK_ColorWHITE);
-    if (styles.print_page.gridlines) {
+    if (styles.DrawGridlines(print_only_)) {
       constexpr SkColor grid = SkColorSetRGB(220, 220, 220);
       for (int c = range.first.column; c <= range.last.column; ++c) {
         canvas->FillRect(PaneBounds(source, {columns_[c + 1] + dx - 1, paper.y(), 1, paper.height()}), grid);
@@ -10754,6 +11755,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
       return true;
     };
     document_->VisitSheetCells(section_, range, paint);
+    VisitMissingPivotCells(range, paint);
     // A merged title may start outside the viewport while its text is visible.
     for (const auto& merge : styles.merges) {
       if (!range.Contains(merge.first) && merge.first.row <= range.last.row && merge.last.row >= range.first.row &&
@@ -10768,8 +11770,10 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
         auto rect = PaneBounds(source, {columns_[addr.column] + dx, styles.row_geometry.Offset(addr.row) + dy,
             columns_[it->second+1] - columns_[addr.column], styles.row_geometry.Offset(addr.row+1) - styles.row_geometry.Offset(addr.row)});
         auto styled = PrepareCell(cell, rect, SIZE_MAX);
-        if ((!styled.icon || styled.icon->show_value) && (!styled.bar || styled.bar->show_value))
+        if ((!styled.icon || styled.icon->show_value) && (!styled.bar || styled.bar->show_value)) {
+          rect.Inset(styled.double_lines.cell_indent);
           PaintSheetCellText(*canvas, *styled.text, styled.double_lines, rect, document_->cell_styles[styled.style_id], styles.RowDescent(addr.row));
+        }
         return true;
       });
     }
@@ -10802,7 +11806,97 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
     return height;
   }
   void RepaintHeaderPictures() {
+    if (printed_cells_.view()) printed_cells_.view()->SchedulePaint();
     for (auto& pane : panes_) if (pane) pane->SchedulePaint();
+  }
+ public:
+  int64_t PrintedPages() const { return print_count_; }
+  std::unique_ptr<views::View> CreatePrintPage(int64_t index) {
+    if (index < 0 || index >= print_count_) return {};
+    const auto& style = document_->worksheet_styles[section_];
+    gfx::Rect source;
+    const PrintRegion* region = nullptr;
+    int row = 0, col = 0;
+    SheetPageAxis::Page x{}, y{};
+    if (!note_lines_.empty() && index >= note_first_page_) {
+      source = gfx::Rect(note_paper_size_);
+    } else {
+      auto it = std::ranges::upper_bound(print_regions_, index, {}, &PrintRegion::first_page);
+      if (it == print_regions_.begin()) return {};
+      region = &*std::prev(it);
+      const auto n = index - region->first_page;
+      if (style.print_page.over_then_down) { col = n % region->x.count(); row = n / region->x.count(); }
+      else { row = n % region->y.count(); col = n / region->y.count(); }
+      x = region->x.Printed(col);
+      y = region->y.Printed(row);
+      x.origin = pages_x_.Offset(x.track, x.raw) - pages_x_.margin() - x.title - x.item_titles - x.centering;
+      y.origin = pages_y_.Offset(y.track, y.raw) - pages_y_.margin() - y.title - y.item_titles - y.centering;
+      source = {header_width_ + x.origin, header_height_ + y.origin, x.paper, y.paper};
+    }
+    auto sheet = std::make_unique<views::View>();
+    sheet->SetUseDefaultFillLayout(false);
+    sheet->SetMirrored(false);
+    sheet->SetBoundsRect(gfx::Rect(style.print_page.paper));
+    sheet->SetBackground(views::CreateSolidBackground(SK_ColorWHITE));
+    sheet->SetPaintToLayer();
+    sheet->layer()->SetMasksToBounds(true);
+    if (style.MonochromePage(print_only_)) sheet->layer()->SetLayerGrayscale(1.f);
+    auto* content = sheet->AddChildView(std::make_unique<views::View>());
+    content->SetMirrored(false);
+    content->SetUseDefaultFillLayout(false);
+    content->SetBoundsRect(gfx::Rect(source.size()));
+    gfx::Transform scale;
+    scale.Scale(double(sheet->width()) / source.width(), double(sheet->height()) / source.height());
+    content->SetTransform(scale);
+    auto* cells = content->AddChildView(std::make_unique<WorksheetOverlay>(base::BindRepeating(
+        &WorksheetGrid::PaintPrintedCells, print_weak_.GetWeakPtr(), index, source, region, x, col, y, row)));
+    printed_cells_.SetView(cells);
+    cells->SetBoundsRect(gfx::Rect(source.size()));
+    if (region) {
+      gfx::Rect body(source.x() + pages_x_.margin() + x.centering + x.title,
+                     source.y() + pages_y_.margin() + y.centering + y.title + y.item_titles, x.length, y.length);
+      auto* clip = content->AddChildView(std::make_unique<views::View>());
+      clip->SetUseDefaultFillLayout(false);
+      clip->SetMirrored(false);
+      clip->SetBoundsRect(PaneBounds(source, body));
+      clip->SetPaintToLayer();
+      clip->layer()->SetFillsBoundsOpaquely(false);
+      clip->layer()->SetMasksToBounds(true);
+      ShowDrawings(0, body, clip);
+      auto* notes = content->AddChildView(std::make_unique<WorksheetOverlay>(base::BindRepeating(
+          [](base::WeakPtr<WorksheetGrid> grid, gfx::Rect page, gfx::Canvas* canvas) {
+            if (grid) grid->PaintNotesIn(0, canvas, page);
+          }, print_weak_.GetWeakPtr(), source)));
+      notes->SetBoundsRect(gfx::Rect(source.size()));
+    }
+    return sheet;
+  }
+ private:
+  void PaintPrintedCells(int64_t index, gfx::Rect source, const PrintRegion* region, SheetPageAxis::Page x, int col,
+                         SheetPageAxis::Page y, int row, gfx::Canvas* canvas) {
+    if (region) {
+      const gfx::Rect body(source.x() + pages_x_.margin() + x.centering + x.title,
+                           source.y() + pages_y_.margin() + y.centering + y.title + y.item_titles, x.length, y.length);
+      PaintTitleBand(canvas, source, body, {x.raw, y.raw});
+      {
+        gfx::ScopedCanvas clip(canvas);
+        canvas->ClipRect(PaneBounds(source, body));
+        PaintSparklines(source, canvas);
+      }
+      PaintPrintPage(canvas, source, x, col, y, row, *region);
+    } else {
+      x.origin = -header_width_; y.origin = -header_height_;
+      x.paper = source.width(); y.paper = source.height();
+      PaintPrintHeadFoot(canvas, source, x, y, index);
+      auto box = source;
+      box.Inset(note_margins_);
+      const size_t first = size_t(index - note_first_page_) * note_lines_per_page_;
+      for (int n = 0; n < note_lines_per_page_ && first + n < note_lines_.size(); ++n) {
+        gfx::Rect line(box.x(), box.y() + n * note_font_.GetHeight(), box.width(), note_font_.GetHeight());
+        canvas->DrawStringRectWithFlags(note_lines_[first+n], note_font_, SK_ColorBLACK, PaneBounds(source, line),
+            gfx::Canvas::TEXT_ALIGN_TO_HEAD | gfx::Canvas::NO_ELLIPSIS);
+      }
+    }
   }
   void PaintPrintPage(gfx::Canvas* canvas, gfx::Rect source, const SheetPageAxis::Page& x, int col,
                       const SheetPageAxis::Page& y, int row, const PrintRegion& region) {
@@ -10955,6 +12049,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
             break;
           }
           case u'G': {
+            if (print.draft) break;
             constexpr std::array suffix{"", "EVEN", "FIRST"};
             const auto id = std::string(1, std::string_view("LCR")[side]) + (footer ? 'F' : 'H') + suffix[slot];
             auto image = print.header_pictures.find(id);
@@ -11052,14 +12147,14 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
     canvas->FillRect(gfx::Rect(source.size()), kSheetPaperColor);
     constexpr SkColor color = SkColorSetRGB(220, 220, 220);
     const auto& styles = document_->worksheet_styles[section_];
-    for (int x = source.x(); styles.DrawGridlines() && x < source.right();) {
+    for (int x = source.x(); styles.DrawGridlines(print_only_) && x < source.right();) {
       int col = ColumnAt(x);
       if (col < 0 || col >= max_column_) break;
       x = header_width_ + ColumnEnd(col + 1);
       canvas->FillRect(PaneBounds(source, {x - 1, source.y(), 1, source.height()}), color);
     }
     ForEachVisibleRow(source, [&](int row, int top, int bottom) {
-      if (styles.DrawGridlines()) canvas->FillRect({0, bottom - source.y() - 1, source.width(), 1}, color);
+      if (styles.DrawGridlines(print_only_)) canvas->FillRect({0, bottom - source.y() - 1, source.width(), 1}, color);
       if (!styles.conditions.empty() || !styles.tables.empty() || inherited_borders_) {
         Block blank;
         blank.row = row;
@@ -11077,7 +12172,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
           auto fill = conditional.fill;
           if (!fill) fill = document_->cell_styles[blank.cell_style].appearance.fill;
           if (!fill) fill = styles.TableStyleAt(addr).fill;
-          if (fill) canvas->FillRect(rect, SK_ColorBLACK | *fill);
+          if (fill && !styles.OmitCellShading()) canvas->FillRect(rect, SK_ColorBLACK | *fill);
           PaintCellBrush(*canvas, rect, EffectiveCellBrush(*document_, blank, conditional).get());
           if (inherited_borders_ || !styles.tables.empty() || !styles.conditions.empty())
             SheetCellBorder(Edges(addr, blank.cell_style, conditional), {}).PaintBounds(canvas, rect);
@@ -11158,6 +12253,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
       }
     }
   }
+  base::WeakPtrFactory<WorksheetGrid> print_weak_{this};
 };
 BEGIN_METADATA(WorksheetGrid)
 END_METADATA
@@ -11167,9 +12263,9 @@ END_METADATA
 class ScaledSheet : public views::View {
   METADATA_HEADER(ScaledSheet, views::View)
  public:
-  ScaledSheet(std::unique_ptr<views::View> sheet, std::optional<gfx::Point> slide_origin)
-      : slide_origin_(slide_origin) {
-    if (slide_origin_) slide_origin_->Offset(24, 16);
+  ScaledSheet(std::unique_ptr<views::View> sheet, std::optional<gfx::Point> slide_origin, bool slide_margin = true)
+      : slide_origin_(slide_origin), wrap_notes_(!slide_margin) {
+    if (slide_margin && slide_origin_) slide_origin_->Offset(24, 16);
     SetUseDefaultFillLayout(false);
     sheet_ = AddChildView(std::move(sheet));
     sheet_->SetPaintToLayer(views::AsViewClass<WorksheetGrid>(sheet_) ? ui::LAYER_NOT_DRAWN : ui::LAYER_TEXTURED);
@@ -11230,16 +12326,139 @@ class ScaledSheet : public views::View {
     if (parent()) {
       if (auto* grid = views::AsViewClass<WorksheetGrid>(sheet_))
         size.SetToMax(grid->MinimumScrollExtent(gfx::ScaleToCeiledSize(parent()->size(), 1. / scale_)));
-      else size.set_width(std::max(size.width(), parent()->width()));
+      else if (wrap_notes_ && parent()->width() > 0) {
+        const int width = std::max(1, base::ClampFloor(parent()->width() / scale_));
+        size = sheet_->GetPreferredSize(views::SizeBounds(width, {}));
+        size.set_width(width);
+      } else size.set_width(std::max(size.width(), parent()->width()));
     }
     return size;
   }
   std::optional<gfx::Point> slide_origin_;
+  bool wrap_notes_;
   double scale_ = 1.0;
   base::RepeatingCallback<void(double)> on_fit_scale_;
   raw_ptr<views::View> sheet_;
 };
 BEGIN_METADATA(ScaledSheet)
+END_METADATA
+
+class NotesTextScrollView : public views::ScrollView {
+  METADATA_HEADER(NotesTextScrollView, views::ScrollView)
+ public:
+  void RestoreOrigin(gfx::PointF offset) {
+    pending_origin_ = offset;
+    InvalidateLayout();
+  }
+  void Layout(PassKey) override {
+    LayoutSuperclass<views::ScrollView>(this);
+    if (pending_origin_ && contents() && !GetVisibleRect().IsEmpty()) {
+      ScrollToOffset(*pending_origin_);
+      pending_origin_.reset();
+    }
+  }
+ private:
+  std::optional<gfx::PointF> pending_origin_;
+};
+BEGIN_METADATA(NotesTextScrollView)
+END_METADATA
+
+class PresentationOutlinePane : public views::View, public ui::TableModel, public views::TableViewObserver {
+  METADATA_HEADER(PresentationOutlinePane, views::View)
+ public:
+  using Collapse = base::RepeatingCallback<void(size_t, bool)>;
+  PresentationOutlinePane(base::RepeatingCallback<void(size_t)> jump, Collapse collapse)
+      : jump_(std::move(jump)), collapse_(std::move(collapse)) {
+    SetPreferredSize(gfx::Size(250, 0));
+    SetUseDefaultFillLayout(true);
+    ui::TableColumn column;
+    column.percent = 1;
+    auto table = std::make_unique<views::TableView>(this, std::vector<ui::TableColumn>{column}, views::TableType::kTextOnly, true);
+    table_ = table.get();
+    table_->SetSelectOnFocus(false);
+    table_->GetViewAccessibility().SetName(GetStringUTF16(IDS_CROFFICE_OUTLINE_VIEW));
+    table_->SetObserver(this);
+    AddChildView(views::TableView::CreateScrollViewWithTable(std::move(table), false));
+  }
+  ~PresentationOutlinePane() override {
+    table_->SetObserver(nullptr);
+    table_->SetModel(nullptr);
+  }
+  void Reset() { revision_.reset(); }
+  void Update(const OfficeDocument& doc, size_t section) {
+    base::AutoReset<bool> updating(&updating_, true);
+    if (revision_ != doc.revision()) {
+      revision_ = doc.revision();
+      std::set<size_t> folded;
+      for (const auto& part : doc.slide_view.collapsed_slide_parts) {
+        auto it = doc.slide_by_part.find(part);
+        if (it != doc.slide_by_part.end()) folded.insert(it->second);
+      }
+      std::vector<std::u16string> titles(doc.sections.size());
+      std::vector<std::vector<size_t>> bodies(doc.sections.size());
+      for (size_t i = 0; i < doc.blocks.size(); ++i) {
+        const auto& block = doc.blocks[i];
+        auto shape = doc.slide_shapes.find(block.shape);
+        if (shape == doc.slide_shapes.end() || block.section >= titles.size()) continue;
+        if (shape->second.title) {
+          auto& title = titles[block.section];
+          if (!title.empty()) title += u' ';
+          title += block.Text();
+        } else if (shape->second.outline_body) bodies[block.section].push_back(i);
+      }
+      entries_.clear();
+      headings_.clear();
+      for (size_t i = 0; i < titles.size(); ++i) {
+        headings_.push_back(entries_.size());
+        if (titles[i].empty()) titles[i] = l10n_util::GetStringFUTF16(IDS_CROFFICE_SLIDE_NUMBER, base::FormatNumber(i + 1));
+        const bool collapsed = folded.contains(i);
+        entries_.push_back({i, (collapsed ? u"▸ " : u"▾ ") + titles[i], true, collapsed});
+        if (collapsed) continue;
+        for (size_t index : bodies[i]) {
+          const auto& block = doc.blocks[index];
+          auto text = block.Text();
+          if (!text.empty()) entries_.push_back({i, std::u16string(2 + 2 * std::clamp(block.level, 0, 8), u' ') + text});
+        }
+      }
+      if (observer_) observer_->OnModelChanged();
+    }
+    auto selected = table_->GetFirstSelectedRow();
+    if (section < headings_.size() && (!selected || *selected >= entries_.size() || entries_[*selected].section != section))
+      table_->Select(headings_[section]);
+  }
+  size_t RowCount() const override { return entries_.size(); }
+  std::u16string GetText(size_t row, int) const override { return entries_[row].text; }
+  void SetObserver(ui::TableModelObserver* observer) override { observer_ = observer; }
+  void OnSelectionChanged() override {
+    auto selected = table_->GetFirstSelectedRow();
+    if (!updating_ && selected && *selected < entries_.size()) jump_.Run(entries_[*selected].section);
+  }
+  void OnDoubleClick() override {
+    auto selected = table_->GetFirstSelectedRow();
+    if (!selected || *selected >= entries_.size()) return;
+    const auto& entry = entries_[*selected];
+    if (entry.heading) collapse_.Run(entry.section, !entry.collapsed);
+  }
+  void OnKeyDown(ui::KeyboardCode key) override {
+    auto selected = table_->GetFirstSelectedRow();
+    if (!selected || *selected >= entries_.size()) return;
+    const auto& entry = entries_[*selected];
+    if (entry.heading && ((key == ui::VKEY_LEFT && !entry.collapsed) || (key == ui::VKEY_RIGHT && entry.collapsed)))
+      collapse_.Run(entry.section, !entry.collapsed);
+  }
+ private:
+  struct Entry { size_t section; std::u16string text; bool heading = false, collapsed = false; };
+  base::RepeatingCallback<void(size_t)> jump_;
+  Collapse collapse_;
+  raw_ptr<views::TableView> table_ = nullptr;
+  raw_ptr<ui::TableModelObserver> observer_ = nullptr;
+  std::optional<uint64_t> revision_;
+  std::vector<Entry> entries_;
+  std::vector<size_t> headings_;
+  bool updating_ = false;
+};
+
+BEGIN_METADATA(PresentationOutlinePane)
 END_METADATA
 
 class HeadingTable : public views::TableView {
@@ -11703,6 +12922,14 @@ class SlideNavigationPane : public views::ScrollView,
         [](SlideNavigationPane* pane, views::ScrollView*) { pane->Schedule(); }, base::Unretained(this)));
   }
 
+  void SetSorter(bool sorter) {
+    if (sorter_ == sorter) return;
+    CancelDrag();
+    sorter_ = sorter;
+    measured_width_ = 0;
+    displayed_selection_.reset();
+    PreferredSizeChanged();
+  }
   void RestorePaneWidth(std::optional<double> fraction = {}) {
     restored_fraction_ = fraction;
     requested_width_ = OfficeSlidePaneWidth();
@@ -11721,6 +12948,7 @@ class SlideNavigationPane : public views::ScrollView,
   }
 
   gfx::Size CalculatePreferredSize(const views::SizeBounds& available) const override {
+    if (sorter_) return {parent() ? parent()->width() : requested_width_, 0};
     if (restored_fraction_) {
       int width = available.width().value_or(parent() ? parent()->width() : 0);
       if (width > 0) return {base::ClampRound(width * *restored_fraction_), 0};
@@ -11805,7 +13033,7 @@ class SlideNavigationPane : public views::ScrollView,
       button->SetIndex(index, next);
       button->SetLifted(false);
       button->MoveTo(gfx::Transform(), false);
-      button->SetY(index * row_height_);
+      button->SetPosition(Slot(index));
       button->SetCurrent(index == selected, false);
       reordered.emplace(index, row);
     }
@@ -11856,8 +13084,10 @@ class SlideNavigationPane : public views::ScrollView,
     if (selected_) {
       size_t next = *selected_;
       switch (event.key_code()) {
-        case ui::VKEY_UP: next -= next > 0; break;
-        case ui::VKEY_DOWN: next = std::min(next + 1, count_ - 1); break;
+        case ui::VKEY_UP: next -= std::min<size_t>(next, columns_); break;
+        case ui::VKEY_DOWN: next = std::min(next + columns_, count_ - 1); break;
+        case ui::VKEY_LEFT: next -= next > 0; break;
+        case ui::VKEY_RIGHT: next = std::min(next + 1, count_ - 1); break;
         case ui::VKEY_HOME: next = 0; break;
         case ui::VKEY_END: next = count_ - 1; break;
         default: return ScrollView::OnKeyPressed(event);
@@ -11908,6 +13138,7 @@ class SlideNavigationPane : public views::ScrollView,
       // hit-test boundary back underneath a stationary pointer.
       if (target > drop_target_ && within < source->PreviewCenterY()) --target;
       else if (target < drop_target_ && within > source->PreviewCenterY()) ++target;
+      if (sorter_) target = size_t(y / row_height_) * columns_ + std::clamp(point.x() / slot_width_, 0, columns_ - 1);
       target = std::min(target, count_ - 1);
       if (target != drop_target_) {
         drop_target_ = target;
@@ -11967,18 +13198,16 @@ class SlideNavigationPane : public views::ScrollView,
   }
 
   void PositionRow(size_t index, SlideThumbnailButton* button, bool animate) {
-    int offset = 0;
+    size_t position = index;
     if (drag_source_) {
       if (index == *drag_source_) {
         if (!drop_submitted_) return;
-        offset = static_cast<int>(drop_target_) * row_height_ - button->y();
-      } else if (*drag_source_ < index && index <= drop_target_) {
-        offset = -row_height_;
-      } else if (drop_target_ <= index && index < *drag_source_) {
-        offset = row_height_;
-      }
+        position = drop_target_;
+      } else if (*drag_source_ < index && index <= drop_target_) --position;
+      else if (drop_target_ <= index && index < *drag_source_) ++position;
     }
-    button->MoveTo(gfx::Transform::MakeTranslation(0, offset), animate);
+    auto offset = Slot(position) - button->origin();
+    button->MoveTo(gfx::Transform::MakeTranslation(offset.x(), offset.y()), animate);
   }
 
   void ShowContextMenuForViewImpl(views::View* source, const gfx::Point& point,
@@ -12041,12 +13270,19 @@ class SlideNavigationPane : public views::ScrollView,
     }
   }
 
+  gfx::Point Slot(size_t index) const {
+    return {int(index % columns_) * slot_width_, int(index / columns_) * row_height_};
+  }
+  bool sorter_ = false;
+  int columns_ = 1, slot_width_ = 1;
   void UpdateRowSize(int pane_width) {
     measured_width_ = pane_width;
-    scale_ = SlideThumbnailScale(paper_, pane_width);
+    columns_ = sorter_ ? std::max(1, pane_width / 190) : 1;
+    slot_width_ = std::max(1, pane_width / columns_);
+    scale_ = SlideThumbnailScale(paper_, slot_width_);
     row_height_ = gfx::ScaleToCeiledSize(paper_, scale_).height() + 2 * kSlideThumbnailVerticalInset +
                   kSlideNumberGap + gfx::FontList().GetHeight();
-    contents()->SetPreferredSize(gfx::Size(1, base::saturated_cast<int>(count_ * row_height_)));
+    contents()->SetPreferredSize(gfx::Size(1, base::saturated_cast<int>(((count_ + columns_ - 1) / columns_) * row_height_)));
   }
 
   struct Row {
@@ -12065,13 +13301,13 @@ class SlideNavigationPane : public views::ScrollView,
     const bool selection_changed = selected_ != displayed_selection_;
     const bool animate_selection = selection_changed && displayed_selection_.has_value();
     if (selection_changed) {
-      if (contents()->height() < static_cast<int>(*selected_ + 1) * row_height_) return;
-      contents()->ScrollRectToVisible(gfx::Rect(0, *selected_ * row_height_, 1, row_height_));
+      if (contents()->height() < Slot(*selected_).y() + row_height_) return;
+      contents()->ScrollRectToVisible(gfx::Rect(Slot(*selected_), gfx::Size(1, row_height_)));
       displayed_selection_ = selected_;
       visible = GetVisibleRect();
     }
-    const size_t first = std::max(0, visible.y()) / row_height_;
-    const size_t end = std::min(count_, static_cast<size_t>((visible.bottom() - 1) / row_height_ + 1));
+    const size_t first = std::max(0, visible.y()) / row_height_ * columns_;
+    const size_t end = std::min(count_, static_cast<size_t>((visible.bottom() - 1) / row_height_ + 1) * columns_);
     const size_t keep_first = first > 0 ? first - 1 : 0;
     const size_t keep_end = end < count_ ? end + 1 : end;
     for (auto it = rows_.begin(); it != rows_.end();) {
@@ -12094,8 +13330,8 @@ class SlideNavigationPane : public views::ScrollView,
         row.button->set_context_menu_controller(this);
         row.button->SetDetails(*document_);
       }
-      row.button->FitPreview(measured_width_, scale_);
-      row.button->SetBounds(0, index * row_height_, visible.width(), row_height_);
+      row.button->FitPreview(slot_width_, scale_);
+      row.button->SetBoundsRect(gfx::Rect(Slot(index), gfx::Size(slot_width_, row_height_)));
       PositionRow(index, row.button, false);
       row.button->SetCurrent(selected_ == index, animate_selection);
       if (row.dirty && render_thumbnail) {
@@ -12357,6 +13593,7 @@ class WorksheetTabButton : public views::LabelButton, public views::ContextMenuC
         menu_.AddRadioItemWithStringId(id, id, 1);
       else menu_.AddItemWithStringId(id, id);
     }
+    if (enabled_.Run(IDS_CROFFICE_CUSTOM_VIEWS)) menu_.AddItemWithStringId(IDS_CROFFICE_CUSTOM_VIEWS, IDS_CROFFICE_CUSTOM_VIEWS);
     runner_ = std::make_unique<views::MenuRunner>(&menu_, views::MenuRunner::CONTEXT_MENU);
     runner_->RunMenuAt(GetWidget(), nullptr, gfx::Rect(point, gfx::Size()), views::MenuAnchorPosition::kTopLeft, type);
   }
@@ -12633,7 +13870,7 @@ BEGIN_METADATA(WorksheetTabRow)
 END_METADATA
 
 // Map active time to the simple timeline before sampling its keyframes.
-double SampleSlideClock(const OfficeDocument::SlideEffect::Clock& clock, double elapsed) {
+double SampleSlideClock(const OfficeDocument::SlideEffect::Clock& clock, double elapsed, double* completed = nullptr) {
   elapsed -= clock.offset;
   if (elapsed < 0) return elapsed;
   using Clock = OfficeDocument::SlideEffect::Clock;
@@ -12646,6 +13883,8 @@ double SampleSlideClock(const OfficeDocument::SlideEffect::Clock& clock, double 
   const double local_time = at_end ? clock.local_end : elapsed * std::abs(clock.rate);
   double t = std::fmod(local_time, cycle);
   if (!t && at_end && local_time > 0) t = cycle;
+  if (completed && !clock.reverse)
+    *completed = std::copysign(std::floor(local_time / cycle) - (at_end && t == cycle), clock.rate);
   if (t > clock.simple) t = cycle - t;
   t /= clock.simple;
   const double speed = 1. / (1. - (clock.accel + clock.decel) / 2.);
@@ -12743,7 +13982,14 @@ class SlideTransitionMask : public ui::LayerDelegate {
     const SkRect circle = SkRect::MakeLTRB(cx - radius, cy - radius, cx + radius, cy + radius);
     SkPathBuilder path;
     if (fraction >= 1) path.addRect(SkRect::MakeWH(2 * cx, 2 * cy));
-    else if (effect_.kind == OfficeDocument::SlideTransition::kDissolve) {
+    else if (effect_.kind == OfficeDocument::SlideTransition::kCircle)
+      path.addCircle(cx, cy, radius * fraction);
+    else if (effect_.kind == OfficeDocument::SlideTransition::kDiamond) {
+      const float dx = 2 * cx * fraction, dy = 2 * cy * fraction;
+      path.moveTo(cx, cy - dy).lineTo(cx + dx, cy).lineTo(cx, cy + dy).lineTo(cx - dx, cy).close();
+    } else if (effect_.kind == OfficeDocument::SlideTransition::kWedge) {
+      path.moveTo(cx, cy).arcTo(circle, -90.f - 180 * fraction, 360 * fraction, false).close();
+    } else if (effect_.kind == OfficeDocument::SlideTransition::kDissolve) {
       const int side = dissolve_tile_size_;
       for (int tile : base::span(dissolve_order_).first(size_t(fraction * dissolve_order_.size())))
         path.addRect(SkRect::MakeXYWH((tile % dissolve_columns_) * side, (tile / dissolve_columns_) * side, side, side));
@@ -12847,6 +14093,9 @@ class FullScreenSlideVideo : public ui::LayerDelegate {
   }
   void Resize(gfx::Size size) { layer_.SetBounds(gfx::Rect(layer_.bounds().origin(), size)); }
   SlideVideo& player() { return player_; }
+  void ShowMediaControls(bool show) {
+    if (std::exchange(media_controls_, show) != show) Repaint();
+  }
   const int shape;
  private:
   void Repaint() {
@@ -12858,11 +14107,80 @@ class FullScreenSlideVideo : public ui::LayerDelegate {
     ui::PaintRecorder recorder(context, layer_.size());
     recorder.canvas()->FillRect(gfx::Rect(layer_.size()), SK_ColorBLACK);
     player_.Paint(*recorder.canvas(), layer_.size(), true);
+    if (media_controls_) PaintVideoControls(*recorder.canvas(), layer_.size(), &player_);
   }
   raw_ref<views::View> host_;
   ui::LayerTextured layer_;
+  bool media_controls_ = false;
   SlideVideo player_;
 };
+
+class SlideInk : public views::View {
+  METADATA_HEADER(SlideInk, views::View)
+ public:
+  enum class Tool { kArrow, kPen, kLaser };
+  using Strokes = std::vector<std::vector<gfx::Point>>;
+  SlideInk(std::shared_ptr<Strokes> strokes, SkColor pen, SkColor laser)
+      : strokes_(std::move(strokes)), pen_(pen), laser_(laser) {
+    SetPaintToLayer();
+    layer()->SetFillsBoundsOpaquely(false);
+    GetViewAccessibility().SetIsIgnored(true);
+  }
+  void SetTool(Tool tool) {
+    tool_ = tool;
+    drawing_ = false;
+    spot_.reset();
+    SetCanProcessEventsWithinSubtree(tool != Tool::kArrow);
+    SchedulePaint();
+  }
+  ui::Cursor GetCursor(const ui::MouseEvent&) override {
+    return tool_ == Tool::kLaser ? ui::mojom::CursorType::kNone : ui::mojom::CursorType::kCross;
+  }
+  bool OnMousePressed(const ui::MouseEvent& e) override {
+    if (!e.IsOnlyLeftMouseButton()) return false;
+    if (tool_ == Tool::kPen && strokes_->size() < 4096) {
+      strokes_->push_back({e.location()});
+      drawing_ = true;
+    }
+    OnMouseMoved(e);
+    return true;
+  }
+  void OnMouseMoved(const ui::MouseEvent& e) override {
+    if (tool_ == Tool::kLaser) spot_ = e.location();
+    SchedulePaint();
+  }
+  bool OnMouseDragged(const ui::MouseEvent& e) override {
+    if (drawing_ && strokes_->back().size() < 16384 && strokes_->back().back() != e.location())
+      strokes_->back().push_back(e.location());
+    OnMouseMoved(e);
+    return true;
+  }
+  void OnMouseReleased(const ui::MouseEvent& e) override { OnMouseDragged(e); drawing_ = false; }
+  void OnMouseCaptureLost() override { drawing_ = false; }
+  void OnMouseExited(const ui::MouseEvent&) override { spot_.reset(); SchedulePaint(); }
+  void Clear() { drawing_ = false; strokes_->clear(); SchedulePaint(); }
+  void OnPaint(gfx::Canvas* canvas) override {
+    cc::PaintFlags paint;
+    paint.setAntiAlias(true);
+    paint.setColor(pen_);
+    paint.setStrokeWidth(2.5f);
+    for (const auto& stroke : *strokes_) {
+      if (stroke.empty()) continue;
+      canvas->DrawCircle(gfx::PointF(stroke.front()), 1.25f, paint);
+      for (size_t i = 1; i < stroke.size(); ++i) canvas->DrawLine(stroke[i-1], stroke[i], paint);
+    }
+    paint.setColor(laser_);
+    if (spot_) canvas->DrawCircle(*spot_, 5, paint);
+  }
+ private:
+  std::shared_ptr<Strokes> strokes_;
+  SkColor pen_, laser_;
+  Tool tool_ = Tool::kArrow;
+  bool drawing_ = false;
+  std::optional<gfx::Point> spot_;
+};
+BEGIN_METADATA(SlideInk)
+END_METADATA
 
 class SlidePlayback : public views::View, public views::WidgetObserver, public ui::EventObserver {
   METADATA_HEADER(SlidePlayback, views::View)
@@ -12911,6 +14229,15 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
     videos_.clear();
     video_source_ = document.snapshot;
     show_narration_ = document.show_narration;
+    show_media_controls_ = document.show_media_controls;
+    old_morph_objects_ = std::move(morph_objects_);
+    morph_objects_.clear();
+    track_morph_ = std::ranges::any_of(document.slide_transitions, [](const auto& transition) {
+      return transition.second.kind == OfficeDocument::SlideTransition::kMorph;
+    });
+    ink_section_ = section;
+    pen_color_ = document.slide_pen_color;
+    laser_color_ = document.slide_laser_color;
     auto sound = document.slide_sounds.find(section);
     if (sound != document.slide_sounds.end())
       sound_.Play(document.snapshot, sound->second.part, sound->second.loop);
@@ -12931,6 +14258,17 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
     cue_order_.clear();
     trigger_steps_.clear();
     order_ = 0;
+  }
+  void RegisterMorphObject(const OfficeDocument::ShapeInfo& info, views::View* artwork, views::View* picture, views::View* text) {
+    if (!track_morph_ || (info.name.empty() && info.morph_id.empty())) return;
+    const bool named = info.name.starts_with("!!") || info.morph_id.empty();
+    auto key = std::make_tuple(info.type, named, named ? info.name : info.morph_id);
+    auto [it, first] = morph_objects_.try_emplace(std::move(key));
+    if (!first) { it->second.reset(); return; }
+    auto& objects = it->second.emplace();
+    objects[0].SetView(artwork);
+    objects[1].SetView(picture);
+    objects[2].SetView(text);
   }
   using Cue = std::pair<int, int>;  // Sequence (0 is the main sequence), local step.
   using Timeline = std::vector<std::pair<Cue, OfficeDocument::SlideEffect>>;
@@ -13063,7 +14401,7 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
       layer->GetAnimator()->StopAnimatingProperty(ui::LayerAnimationElement::TRANSFORM);
       if (!base_transform) base_transform = layer->GetTargetTransform();
       layer->SetTransform(*base_transform);
-      if (!children().empty() && std::ranges::any_of(timeline, [](const auto& entry) { return entry.second.additive_sum || entry.second.clocks || entry.second.text_iteration || entry.second.color || entry.second.wipe_ms || entry.second.visibility.has_value() || entry.second.rotation || entry.second.scale; })) {
+      if (!children().empty() && std::ranges::any_of(timeline, [](const auto& entry) { return entry.second.additive_sum || entry.second.clocks || entry.second.text_iteration || entry.second.color || entry.second.wipe_ms || entry.second.visibility.has_value() || entry.second.rotation || entry.second.scale || entry.second.width || entry.second.height || !entry.second.motion_properties.empty(); })) {
         auto end = PlayTimed(view, timeline, current, delay, interactive, *base_transform, base_clip, forward);
         duration = std::max(duration, end);
         if (forward && current_motion && end) {
@@ -13208,14 +14546,22 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
     if (!effect.duration_ms) RemoveAllChildViews();
     page_ = page;
 
+    const bool centered = effect.kind == OfficeDocument::SlideTransition::kSplit ||
+                          effect.kind == OfficeDocument::SlideTransition::kZoom;
     const bool reveal = (effect.kind == OfficeDocument::SlideTransition::kPull && forward) ||
                         (effect.kind == OfficeDocument::SlideTransition::kCover && !forward);
     if (children().empty() && effect.duration_ms &&
-        (reveal || (effect.kind == OfficeDocument::SlideTransition::kSplit && effect.split_out != forward))) {
+        (reveal || (centered && effect.split_out != forward))) {
       auto* backdrop = AddChildView(std::make_unique<views::View>());
       backdrop->SetPaintToLayer();
       backdrop->SetBackground(views::CreateSolidBackground(SK_ColorBLACK));
     }
+    auto& strokes = ink_pages_[ink_section_];
+    if (!strokes) strokes = std::make_shared<SlideInk::Strokes>();
+    auto* ink = slide->AddChildView(std::make_unique<SlideInk>(strokes, pen_color_, laser_color_));
+    ink_view_.SetView(ink);
+    ink->SetBoundsRect(gfx::Rect(page));
+    ink->SetTool(pointer_tool_);
     auto* active = AddChildView(std::move(slide));
     active->SetBoundsRect(gfx::Rect(page));
     Position();
@@ -13228,6 +14574,10 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
         transition_timer_.Start(FROM_HERE, duration, this, &SlidePlayback::FinishCut);
         return;
       }
+      if (effect.kind == OfficeDocument::SlideTransition::kMorph) {
+        MorphObjects(duration);
+        effect.kind = OfficeDocument::SlideTransition::kFade;
+      }
       if (effect.kind != OfficeDocument::SlideTransition::kFade) {
         gfx::Vector2d direction = effect.direction;
         if (!forward) direction = -direction;
@@ -13235,17 +14585,21 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
         const gfx::Rect page_rect(page);
         if (effect.kind == OfficeDocument::SlideTransition::kDissolve || effect.kind == OfficeDocument::SlideTransition::kWheel || effect.kind == OfficeDocument::SlideTransition::kBlinds ||
             effect.kind == OfficeDocument::SlideTransition::kChecker || effect.kind == OfficeDocument::SlideTransition::kRandomBar ||
-            effect.kind == OfficeDocument::SlideTransition::kStrips || effect.kind == OfficeDocument::SlideTransition::kPlus) {
+            effect.kind == OfficeDocument::SlideTransition::kStrips || effect.kind == OfficeDocument::SlideTransition::kPlus ||
+            effect.kind == OfficeDocument::SlideTransition::kCircle || effect.kind == OfficeDocument::SlideTransition::kDiamond ||
+            effect.kind == OfficeDocument::SlideTransition::kWedge) {
           const bool enter = forward || children().size() < 2;
           auto* layer = (enter ? active : children().front().get())->layer();
           if (!enter) layer->parent()->StackAtTop(layer);
           transition_mask_ = std::make_unique<SlideTransitionMask>(layer, page, effect, enter, duration);
-        } else if (effect.kind == OfficeDocument::SlideTransition::kSplit) {
+        } else if (centered) {
           const bool expand = effect.split_out == forward;
           auto* layer = (expand ? active : children().front().get())->layer();
           if (!expand) layer->parent()->StackAtTop(layer);
           gfx::Rect center = page_rect;
-          if (effect.split_vertical) {
+          if (effect.kind == OfficeDocument::SlideTransition::kZoom) {
+            center = gfx::Rect(page.width() / 2, page.height() / 2, 1, 1);
+          } else if (effect.split_vertical) {
             center.set_x(page.width() / 2);
             center.set_width(1);
           } else {
@@ -13323,9 +14677,17 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
   void OnMouseReleased(const ui::MouseEvent& event) override { if (HitTestPoint(event.location())) Click(event.location()); }
   using views::View::OnEvent;
   void OnEvent(const ui::Event& event) override {
-    if (!mouse_monitor_ || !build_ || (build_->mouse_over.empty() && build_->mouse_out.empty())) return;
+    if (!mouse_monitor_ || pointer_tool_ != SlideInk::Tool::kArrow) return;
     auto point = mouse_monitor_->GetLastMouseLocation();
     ConvertPointFromScreen(this, &point);
+    if (show_media_controls_) {
+      const bool inside = event.type() != ui::EventType::kMouseExited && HitTestPoint(point);
+      const bool full = full_screen_video_ && full_screen_video_->player().active();
+      if (full) full_screen_video_->ShowMediaControls(inside);
+      for (auto& target : videos_) if (target.view)
+        target.view->ShowMediaControls(inside && !full && target.view->IsDrawn() &&
+            target.view->HitTestPoint(ConvertPointToTarget(this, target.view.get(), point)));
+    }
     UpdateHover(HitTestPoint(point) ? std::optional(point) : std::nullopt);
   }
   void OnGestureEvent(ui::GestureEvent* event) override {
@@ -13334,6 +14696,20 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
     Click(event->location());
   }
   bool OnKeyPressed(const ui::KeyEvent& event) override {
+    if (!kiosk_ && ink_view_.view()) {
+      auto* ink = static_cast<SlideInk*>(ink_view_.view());
+      if (event.IsControlDown() || event.IsCommandDown()) {
+        switch (event.key_code()) {
+          case ui::VKEY_P: pointer_tool_ = SlideInk::Tool::kPen; break;
+          case ui::VKEY_L: pointer_tool_ = SlideInk::Tool::kLaser; break;
+          case ui::VKEY_A: pointer_tool_ = SlideInk::Tool::kArrow; break;
+          default: return false;
+        }
+        ink->SetTool(pointer_tool_);
+        return true;
+      }
+      if (event.key_code() == ui::VKEY_E) { ink->Clear(); return true; }
+    }
     switch (event.key_code()) {
       case ui::VKEY_ESCAPE: advance_.Run(0, false); return true;
       case ui::VKEY_LEFT: case ui::VKEY_UP: case ui::VKEY_PRIOR: Navigate(-1, false, -1); return true;
@@ -13463,6 +14839,23 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
   }
   void Click(gfx::Point point) {
     const bool full_screen = full_screen_video_ && full_screen_video_->player().active();
+    if (show_media_controls_) for (auto& target : base::Reversed(videos_)) {
+      if (!target.view || (full_screen && full_screen_video_->shape != target.shape)) continue;
+      if (!full_screen && (!target.view->IsDrawn() || (target.view->layer() && target.view->layer()->opacity() <= 0))) continue;
+      auto local = full_screen ? point : ConvertPointToTarget(this, target.view.get(), point);
+      auto size = full_screen ? this->size() : target.view->size();
+      if (!full_screen) {
+        const int pad = target.view->VideoPadding();
+        local.Offset(-pad, -pad);
+        size.Enlarge(-2 * pad, -2 * pad);
+      }
+      auto bar = VideoControlsRect(size);
+      if (size.width() < 24 || bar.height() < 12 || !bar.Contains(local)) continue;
+      auto* player = full_screen ? &full_screen_video_->player() : target.view->active_video();
+      if (local.x() < 24 || !player) ControlVideo(target, SlideVideoAction::kTogglePause, {});
+      else if (bar.width() > 36) player->SeekFraction(double(local.x() - 26) / (bar.width() - 32));
+      return;
+    }
     if (full_screen && (!build_ || !build_->triggers.contains(full_screen_video_->shape))) {
       auto& player = full_screen_video_->player();
       player.SetPaused(!player.paused());
@@ -13537,6 +14930,51 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
       child->SetBounds((width() - base::ClampRound(scale * page_.width())) / 2,
                        (height() - base::ClampRound(scale * page_.height())) / 2, page_.width(), page_.height());
       child->SetTransform(gfx::Transform::MakeScale(scale));
+    }
+  }
+  using MorphObjectsById = std::map<std::tuple<std::string, bool, std::string>,
+                                    std::optional<std::array<views::ViewTracker, 3>>>;
+  MorphObjectsById old_morph_objects_, morph_objects_;
+  bool track_morph_ = false;
+  void MorphObjects(base::TimeDelta duration) {
+    auto bounds = [](views::View* view, const gfx::Transform& transform) {
+      auto box = transform.MapRect(gfx::RectF(view->GetLocalBounds()));
+      box.Offset(view->x(), view->y());
+      return box;
+    };
+    auto map_bounds = [](views::View* view, gfx::RectF from, gfx::RectF to, const gfx::Transform& end) {
+      gfx::Transform map;
+      map.Translate(to.x() - view->x(), to.y() - view->y());
+      map.Scale(to.width() / from.width(), to.height() / from.height());
+      map.Translate(view->x() - from.x(), view->y() - from.y());
+      return map * end;
+    };
+    auto animate = [&](views::View* view, const gfx::Transform& from, const gfx::Transform& to) {
+      if (from == to) return;
+      if (!view->layer()) {
+        view->SetPaintToLayer();
+        view->layer()->SetFillsBoundsOpaquely(false);
+      }
+      auto* layer = view->layer();
+      layer->SetTransform(from);
+      ui::ScopedLayerAnimationSettings animation(layer->GetAnimator());
+      animation.SetTransitionDuration(duration);
+      animation.SetTweenType(gfx::Tween::LINEAR);
+      layer->SetTransform(to);
+    };
+    for (auto& [key, incoming] : morph_objects_) {
+      auto old = old_morph_objects_.find(key);
+      if (!incoming || old == old_morph_objects_.end() || !old->second) continue;
+      for (size_t i = 0; i < incoming->size(); ++i) {
+        auto* previous = (*old->second)[i].view();
+        auto* next = (*incoming)[i].view();
+        if (!previous || !next) continue;
+        const auto a = previous->GetTransform(), b = next->GetTransform();
+        const auto before = bounds(previous, a), after = bounds(next, b);
+        if (before.IsEmpty() || after.IsEmpty()) continue;
+        animate(previous, a, map_bounds(previous, before, after, a));
+        animate(next, map_bounds(next, after, before, b), b);
+      }
     }
   }
   void FinishCut() { children().back()->layer()->SetOpacity(1); }
@@ -13617,13 +15055,14 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
       std::optional<SkColor> animated_fill, animated_stroke, animated_text;
       SlideParagraphView::RangeColors range_colors;
       SlideParagraphView::RangeAlpha range_alpha;
+      SlideParagraphView::FontScales font_scales;
       bool preset_visible = visible;
       std::optional<gfx::Rect> wipe_clip;
       std::optional<SkPath> pattern;
       uint64_t wipe_order = 0, fade_order = 0;
       std::optional<bool> explicit_visibility;
       double opacity = 1, x = 0, y = 0;
-      double rotation_delta = 0, shape_angle = 0;
+      double rotation_delta = 0, shape_angle = 0, shear_x = 0, shear_y = 0;
       float scale_x = 1, scale_y = 1;
       auto pivot = bounds.CenterPoint();
       auto moved = transform;
@@ -13649,38 +15088,44 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
           }
           continue;
         }
+        double completed = 0;
         if (effect.clocks) for (const auto& clock : *effect.clocks) {
-          t = SampleSlideClock(clock, t);
+          t = SampleSlideClock(clock, t, effect.accumulate && &clock == &effect.clocks->back() ? &completed : nullptr);
           if (t < 0) break;
         }
         if (t < 0) continue;
-        auto sample = [&](const Effect::Track& track, bool horizontal) {
+        auto sample = [&](const Effect::Track& track, bool horizontal, double time, bool extent, bool scalar) {
+          const double dimension = scalar ? 1. : horizontal ? page.width() : page.height();
+          const double base = extent && !effect.shape_size.IsEmpty() ?
+              (horizontal ? effect.shape_size.width() : effect.shape_size.height()) : (horizontal ? bounds.width() : bounds.height());
+          const double center = extent ? 0 : (horizontal ? bounds.CenterPoint().x() : bounds.CenterPoint().y());
           auto project = [&](const Effect::Position& point) {
-            return point.slide * (horizontal ? page.width() : page.height()) +
-                point.extent * (horizontal ? bounds.width() : bounds.height()) -
-                (effect.additive_sum ? 0 : 1 - point.relative) * (horizontal ? bounds.CenterPoint().x() : bounds.CenterPoint().y());
+            return point.slide * dimension + point.extent * base - (effect.additive_sum ? 0 : 1 - point.relative) * center;
           };
-          auto next = std::ranges::upper_bound(track, t, {}, &Effect::Position::ms);
+          auto next = std::ranges::upper_bound(track, time, {}, &Effect::Position::ms);
           if (next == track.begin()) return project(*next);
           const auto& last = *std::prev(next);
           const double value = next == track.end() || last.discrete ? project(last) :
-              std::lerp(project(last), project(*next), (t - last.ms) / (next->ms - last.ms));
+              std::lerp(project(last), project(*next), (time - last.ms) / (next->ms - last.ms));
           // At the terminal key, sample the end of the preceding formula interval.
           const auto& formula = next == track.end() && !last.formula && track.size() > 1 ?
               track[track.size() - 2].formula : last.formula;
           if (!formula || page.IsEmpty()) return value;
-          const double center = horizontal ? bounds.CenterPoint().x() : bounds.CenterPoint().y();
-          const int dimension = horizontal ? page.width() : page.height();
-          auto position = formula->Evaluate((value + center) / dimension, bounds, page);
+          auto formula_bounds = bounds;
+          if (extent && !effect.shape_size.IsEmpty()) {
+            formula_bounds.set_size(effect.shape_size);
+            if (effect.transform_center) formula_bounds.Offset(*effect.transform_center - formula_bounds.CenterPoint());
+          }
+          auto position = formula->Evaluate((value + center) / dimension, formula_bounds, page);
           return position ? *position * dimension - center : value;
         };
-        if (effect.rotation || effect.scale) {
+        if (effect.rotation || effect.scale || effect.width || effect.height || !effect.motion_properties.empty()) {
           pivot = effect.transform_center.value_or(bounds.CenterPoint());
           shape_angle = effect.shape_angle;
         }
         if (effect.scale) {
           const auto& scale = *effect.scale;
-          const float progress = std::clamp(t / scale.duration, 0., 1.);
+          const float progress = completed + std::clamp(t / scale.duration, 0., 1.);
           const float sx = std::lerp(scale.from.x(), scale.to.x(), progress);
           const float sy = std::lerp(scale.from.y(), scale.to.y(), progress);
           scale_x = effect.additive_sum ? scale_x + sx - 1 : sx;
@@ -13690,7 +15135,7 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
           const auto& track = *effect.rotation;
           const double previous = shape_angle + rotation_delta;
           const double from = track.from.value_or(effect.additive_sum ? 0. : previous);
-          const double angle = std::lerp(from, track.to.value_or(from + track.by), std::clamp(t / track.duration, 0., 1.));
+          const double angle = std::lerp(from, track.to.value_or(from + track.by), completed + std::clamp(t / track.duration, 0., 1.));
           rotation_delta = effect.additive_sum ? rotation_delta + angle : angle - shape_angle;
         }
         if (effect.color) {
@@ -13708,8 +15153,53 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
               break;
           }
         }
-        if (effect.x) x = (effect.additive_sum ? x : 0) + sample(*effect.x, true);
-        if (effect.y) y = (effect.additive_sum ? y : 0) + sample(*effect.y, false);
+        auto position = [&](const Effect::Track& track, bool horizontal, bool extent = false, bool scalar = false) {
+          double value = sample(track, horizontal, t, extent, scalar);
+          if (completed) value += completed * (sample(track, horizontal, track.back().ms, extent, scalar) -
+                                              sample(track, horizontal, track.front().ms, extent, scalar));
+          return value;
+        };
+        auto resize = [&](const auto& track, bool horizontal, float& scale) {
+          if (!track) return;
+          const auto size = effect.shape_size.IsEmpty() ? bounds.size() : effect.shape_size;
+          const float base = horizontal ? size.width() : size.height();
+          if (base <= 0) return;
+          const double next = (effect.additive_sum ? scale : 0.) + position(*track, horizontal, true) / base;
+          if (std::isfinite(next) && next <= std::numeric_limits<float>::max()) scale = std::max(0., next);
+        };
+        using Property = Effect::MotionProperty;
+        for (const auto& [property, track] : effect.motion_properties) {
+          const double value = position(*track, true, true, true);
+          if (!std::isfinite(value)) continue;
+          switch (property) {
+            case Property::kRotation:
+              rotation_delta = effect.additive_sum ? rotation_delta + value : value - shape_angle;
+              break;
+            case Property::kScaleX:
+            case Property::kScaleY: {
+              auto& scale = property == Property::kScaleX ? scale_x : scale_y;
+              scale = effect.additive_sum ? scale + value - 1 : value;
+              break;
+            }
+            case Property::kSkewX:
+            case Property::kSkewY:
+            case Property::kShearX:
+            case Property::kShearY: {
+              auto& shear = property == Property::kSkewX || property == Property::kShearX ? shear_x : shear_y;
+              const double coefficient = property == Property::kSkewX || property == Property::kSkewY ?
+                  std::tan(base::DegToRad(value)) : value;
+              if (std::isfinite(coefficient)) shear = (effect.additive_sum ? shear : 0.) + coefficient;
+              break;
+            }
+            case Property::kFontSize:
+              font_scales.emplace_back(effect.text_range, value, effect.additive_sum);
+              break;
+          }
+        }
+        resize(effect.width, true, scale_x);
+        resize(effect.height, false, scale_y);
+        if (effect.x) x = (effect.additive_sum ? x : 0) + position(*effect.x, true);
+        if (effect.y) y = (effect.additive_sum ? y : 0) + position(*effect.y, false);
         if (entry.order > wipe_order && (!effect.motion_only || effect.visibility.has_value())) {
           wipe_clip.reset();
           pattern.reset();
@@ -13748,12 +15238,13 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
           if (effect.fade_ms) fade_order = entry.order;
         }
       }
-      if (rotation_delta || scale_x != 1 || scale_y != 1) {
+      if (rotation_delta || scale_x != 1 || scale_y != 1 || shear_x || shear_y) {
         auto center = ConvertRectToTarget(slide, view->parent(), gfx::RectF(pivot, gfx::SizeF())).origin();
         center.Offset(-view->x(), -view->y());
         gfx::Transform animated;
         animated.Translate(center.x(), center.y());
         animated.Rotate(shape_angle + rotation_delta);
+        if (shear_x || shear_y) animated.PreConcat(gfx::Transform::Affine(1, shear_y, shear_x, 1, 0, 0));
         animated.Scale(scale_x, scale_y);
         animated.Rotate(-shape_angle);
         animated.Translate(-center.x(), -center.y());
@@ -13764,7 +15255,8 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
       moved.PostTranslate(offset.x() - origin.x(), offset.y() - origin.y());
       view->layer()->SetTransform(moved);
       if (auto* shape = views::AsViewClass<SlideGeometryView>(view)) shape->ShowAnimatedColors(animated_fill, animated_stroke);
-      if (auto* text = views::AsViewClass<SlideParagraphView>(view)) text->ShowAnimatedTextColor(animated_text, std::move(range_colors), std::move(range_alpha));
+      if (auto* text = views::AsViewClass<SlideParagraphView>(view))
+        text->ShowAnimatedText(animated_text, std::move(range_colors), std::move(range_alpha), std::move(font_scales));
       if (original_mask) {
         if (pattern && !original_mask->isEmpty())
           pattern = Op(*pattern, *original_mask, kIntersect_SkPathOp).value_or(*original_mask);
@@ -13810,6 +15302,12 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
   std::shared_ptr<const PackageData> video_source_;
   std::unique_ptr<FullScreenSlideVideo> full_screen_video_;
   std::vector<VideoTarget> videos_;
+  SlideInk::Tool pointer_tool_ = SlideInk::Tool::kArrow;
+  views::ViewTracker ink_view_;
+  size_t ink_section_ = 0;
+  std::map<size_t, std::shared_ptr<SlideInk::Strokes>> ink_pages_;
+  SkColor pen_color_ = SK_ColorRED, laser_color_ = SK_ColorRED;
+  bool show_media_controls_ = true;
   bool show_narration_ = true;
   raw_ptr<const OfficeDocument::SlideBuild> media_build_ = nullptr;
   std::map<int, std::unique_ptr<SlideVideo>> audio_players_;
@@ -13823,6 +15321,18 @@ class SlidePlayback : public views::View, public views::WidgetObserver, public u
 BEGIN_METADATA(SlidePlayback)
 END_METADATA
 
+using WordStoryHeights = std::map<std::tuple<size_t, std::string, bool, bool>, std::pair<int, std::vector<gfx::Rect>>>;
+
+// The edited document owns these measurements until its visible pages are ready.
+struct PreparedWordViewport {
+  std::unique_ptr<WordPagination> layout;
+  std::vector<WordMetrics> metrics;
+  WordStoryHeights story_heights;
+  gfx::PointF offset;
+  int visible_bottom = 0;
+  bool complete = false;
+};
+
 class EditorView : public OfficeEditor,
                      public views::FocusChangeListener,
                      public views::TextfieldController,
@@ -13831,6 +15341,8 @@ class EditorView : public OfficeEditor,
   METADATA_HEADER(EditorView, OfficeEditor)
  public:
   explicit EditorView(EditorHost& host) : host_(host), icon_(DocumentIcon({})) {
+    AddAccelerator(ui::Accelerator(ui::VKEY_F9, ui::EF_ALT_DOWN));
+    AddAccelerator(ui::Accelerator(ui::VKEY_F1, ui::EF_NONE));
     AddAccelerator(ui::Accelerator(ui::VKEY_F5, ui::EF_NONE));
     AddAccelerator(ui::Accelerator(ui::VKEY_F5, ui::EF_SHIFT_DOWN));
     SetBackground(views::CreateSolidBackground(ui::kColorPrimaryBackground));
@@ -13898,6 +15410,16 @@ class EditorView : public OfficeEditor,
         base::BindRepeating(&EditorView::EditSlide, weak_.GetWeakPtr())));
     slide_pane_->SetVerticalScrollBar(
         libcr::OverlayScrollBar::CreateWithExpandingThumb(views::ScrollBar::Orientation::kVertical));
+    presentation_outline_ = workspace_->AddChildView(std::make_unique<PresentationOutlinePane>(
+        base::BindRepeating(&EditorView::Jump, weak_.GetWeakPtr()),
+        base::BindRepeating([](base::WeakPtr<EditorView> editor, size_t section, bool collapse) {
+          if (!editor || !editor->document_ || !editor->document_->can_manage_slides || editor->busy_ || editor->saving_ ||
+              editor->close_pending_ || !editor->FinishComposition()) return;
+          DocumentEdits action;
+          action.slide_last_view = "outlineView";
+          action.slide_outline_collapse.emplace(section, collapse);
+          editor->ApplyPackageAction(std::move(action), IDS_CROFFICE_SLIDE_EDIT_FAILED);
+        }, weak_.GetWeakPtr())));
     slide_divider_ = workspace_->AddChildView(std::make_unique<SlidePaneDivider>(slide_pane_));
     auto* center = workspace_->AddChildView(std::make_unique<views::View>());
     center_layout_ = center->SetLayoutManager(std::make_unique<views::BoxLayout>(Orientation::kVertical));
@@ -13919,7 +15441,7 @@ class EditorView : public OfficeEditor,
             window->ScheduleWordViewport();
           }
         }, weak_.GetWeakPtr()));
-    notes_pane_ = center->AddChildView(std::make_unique<views::ScrollView>());
+    notes_pane_ = center->AddChildView(std::make_unique<NotesTextScrollView>());
     notes_pane_->SetPreferredSize(gfx::Size());
     notes_pane_->SetHorizontalScrollBarMode(views::ScrollView::ScrollBarMode::kDisabled);
     notes_pane_->GetViewAccessibility().SetName(GetStringUTF16(IDS_CROFFICE_SPEAKER_NOTES));
@@ -13929,7 +15451,11 @@ class EditorView : public OfficeEditor,
     codex_panel_ = workspace_->AddChildView(std::make_unique<CodexPanel>(
         base::BindRepeating(&EditorView::SendCodexCommand, weak_.GetWeakPtr()),
         base::BindRepeating(&EditorView::NewCodexConversation, weak_.GetWeakPtr()),
-        base::BindRepeating(&EditorView::OpenCodex, weak_.GetWeakPtr())));
+        base::BindRepeating(&EditorView::OpenCodex, weak_.GetWeakPtr()),
+        base::BindRepeating([](EditorView* editor) { return editor->host_->MentionDocuments(editor); },
+                            base::Unretained(this)),
+        base::BindRepeating(&EditorView::ObjectMentionCandidates, base::Unretained(this)),
+        base::BindRepeating(&EditorView::PreviewSlideMention, weak_.GetWeakPtr())));
     layout->SetFlexForView(workspace_, 1);
     start_ = AddChildView(std::make_unique<views::View>());
     auto* start_layout = start_->SetLayoutManager(std::make_unique<views::BoxLayout>(
@@ -13974,9 +15500,6 @@ class EditorView : public OfficeEditor,
     selection_status_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
     selection_status_->SetElideBehavior(gfx::ELIDE_TAIL);
     static_cast<views::BoxLayout*>(footer_->GetLayoutManager())->SetFlexForView(selection_status_, 1);
-    ai_undo_ = Button(footer_, IDS_CROFFICE_UNDO, &EditorView::UndoAiEdit);
-    ai_undo_->SetRequestFocusOnPress(false);
-    ai_undo_->SetVisible(false);
     codex_button_ = Button(footer_, IDS_CROFFICE_CODEX_EDIT, &EditorView::OpenCodex);
     codex_button_->SetFocusBehavior(views::View::FocusBehavior::ACCESSIBLE_ONLY);
     codex_button_->SetRequestFocusOnPress(false);
@@ -13999,6 +15522,11 @@ class EditorView : public OfficeEditor,
     zoom_ = Button(footer_, IDS_CROFFICE_ACTUAL_SIZE, &EditorView::ActualSize);
     zoom_->SetTooltipText(GetStringUTF16(IDS_CROFFICE_ACTUAL_SIZE));
     zoom_->GetViewAccessibility().SetName(GetStringUTF16(IDS_CROFFICE_ACTUAL_SIZE));
+    for (auto* button : {codex_button_.get(), zoom_.get()}) {
+      const auto padding = button->GetInsets();
+      button->SetCustomPadding(gfx::Insets::TLBR(padding.top() / 2, padding.left(),
+                                                 padding.bottom() / 2, padding.right()));
+    }
     ai_feedback_ = AddChildView(std::make_unique<WordAiFeedback>(
         base::BindRepeating(&EditorView::StopFollowingAiEdits, weak_.GetWeakPtr())));
     AddPreTargetHandler(ai_feedback_);
@@ -14027,6 +15555,17 @@ class EditorView : public OfficeEditor,
     scroll_->SetContents(nullptr);
   }
 
+  std::optional<MentionDocument> MentionInfo() const override {
+    if (!document_ || busy_ || document_->opening_viewport || close_pending_) return {};
+    return MentionDocument{mention_id_, path_.empty() ? GetStringUTF16(IDS_CROFFICE_UNTITLED) : path_.BaseName().LossyDisplayName(),
+        path_.empty() ? std::u16string() : path_.DirName().LossyDisplayName(), icon_};
+  }
+  std::shared_ptr<const DocumentReference> CaptureMention() const override {
+    auto info = MentionInfo();
+    if (!info) return {};
+    return std::make_shared<DocumentReference>(*document_, std::move(info->name));
+  }
+
   void LoadDraft(WordDraft draft) override {
     opening_draft_ = std::move(draft);
     Load(base::FilePath());
@@ -14044,7 +15583,9 @@ class EditorView : public OfficeEditor,
     viewport_in_flight_ = false;
     wanted_viewport_.reset();
     codex_client_.Reset();
+    mention_id_ = base::UnguessableToken::Create();
     path_ = path;
+    read_only_source_ = false;
     codex_panel_->Reset();
     SetCodexPanelVisible(false);
     codex_thread_ = OfficeCodexThread(path);
@@ -14055,8 +15596,9 @@ class EditorView : public OfficeEditor,
         FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
         base::BindOnce([](base::FilePath source, int height, OfficeDocument::PreviewCallback preview) {
           bool depth_exceeded = false;
-          auto document = OfficeDocument::Open(source, height, std::move(preview), &depth_exceeded);
-          return std::make_pair(std::move(document), depth_exceeded);
+          std::string unsupported_part;
+          auto document = OfficeDocument::Open(source, height, std::move(preview), &depth_exceeded, &unsupported_part);
+          return std::make_tuple(std::move(document), depth_exceeded, std::move(unsupported_part));
         }, std::move(path), height() > 0 ? height() : 740,
            base::BindPostTaskToCurrentDefault(base::BindOnce(&EditorView::Loaded, weak_.GetWeakPtr()))),
         base::BindOnce(&EditorView::OpenFinished, weak_.GetWeakPtr()));
@@ -14064,6 +15606,24 @@ class EditorView : public OfficeEditor,
 
  private:
   bool AcceleratorPressed(const ui::Accelerator& key) override {
+    if (key.key_code() == ui::VKEY_F9 && key.IsAltDown() && document_ && document_->format == "pptx") {
+      auto& visible = document_->slide_view.show_guides;
+      visible = !visible;
+      if (auto* overlay = guide_overlay_.view()) overlay->SetVisible(visible);
+      return true;
+    }
+    if (key.key_code() == ui::VKEY_F1 && document_ && GetFocusManager()) {
+      auto* anchor = GetFocusManager()->GetFocusedView();
+      auto id = FormViewId(anchor);
+      if (!id || *id >= document_->checkboxes.size()) return false;
+      const auto& form = document_->checkboxes[*id];
+      if (form.help_text.empty()) return false;
+      ui::DialogModel::Builder dialog;
+      dialog.SetAccessibleTitle(anchor->GetViewAccessibility().GetCachedName());
+      dialog.AddParagraph(ui::DialogModelLabel(form.help_text));
+      ShowCommentBubble(anchor, dialog);
+      return true;
+    }
     if (key.key_code() != ui::VKEY_F5) return false;
     return key.IsShiftDown() ? StartPlayback(page_) : StartPlayback();
   }
@@ -14342,6 +15902,7 @@ class EditorView : public OfficeEditor,
   void OnDidChangeFocus(views::View* before, views::View* now) override {
     if (installing_viewport_ || before == now) return;
     if (auto id = FormViewId(before)) FinishFormReference(*id);
+    if (FormViewId(before) || FormViewId(now)) UpdateSelectionStatus();
   }
   void FinishFormReference(size_t id) {
     if (!document_ || id >= document_->checkboxes.size() || form_drafts_.contains(id)) return;
@@ -14353,10 +15914,43 @@ class EditorView : public OfficeEditor,
                  form.current.value() ? u"1" : u"0";
     if (form.reference_result == value) return;
     form.reference_result = std::move(value);
+    if (document_->has_calculated_forms) document_->UpdateWordFields(false, false, true);
     reflow_pending_ = true;
     reflow_timer_.Start(FROM_HERE, base::TimeDelta(), this, &EditorView::Reflow);
   }
+  void ClearCodexSelection() {
+    if (!codex_selection_) return;
+    const size_t index = codex_selection_->cursor.block;
+    codex_selection_.reset();
+    for (auto it = fields_.lower_bound({index, 0}); it != fields_.end() && it->first.first == index; ++it)
+      it->second->SetCodexSelection({});
+    for (auto it = fragments_.lower_bound({index, 0, 0}); it != fragments_.end() && std::get<0>(it->first) == index; ++it)
+      it->second->SetCodexSelection({});
+  }
+
+  void DiscardStaleCodexSelection() {
+    if (!codex_selection_) return;
+    const size_t block = codex_selection_->cursor.block;
+    if (!document_ || codex_selection_->revision != document_->revision() || block >= document_->blocks.size() ||
+        (IsSlideDocument() && (page_ >= pages_.size() || document_->blocks[block].section != pages_[page_].section))) {
+      ClearCodexSelection();
+    }
+  }
+
+  void RememberCodexSelection(views::View* source) {
+    if ((!IsWordDocument() && !IsSlideDocument()) || !scroll_->Contains(source)) return;
+    auto* field = views::AsViewClass<ParagraphField>(source);
+    if (!field) return;
+    const auto range = field->DocumentSelection();
+    if (range.is_empty()) return;
+    codex_selection_ = CodexSelection{{field->index, range}, field->CaretLineRange(),
+                                      document_->revision(), field->GetReadOnly()};
+    field->SetCodexSelection(range);
+  }
+
   void OnWillChangeFocus(views::View* before, views::View* now) override {
+    if (codex_panel_ && codex_panel_->Contains(now)) RememberCodexSelection(before);
+    else if (scroll_ && scroll_->Contains(now)) ClearCodexSelection();
     if (draft_ && before != now && !sheet_tools_->IsFormulaAction(now) &&
         (before == ActiveField() || before == sheet_tools_->input() ||
          (sheet_tools_->IsFormulaAction(before) && now != sheet_tools_->input()))) CommitCell();
@@ -14383,6 +15977,7 @@ class EditorView : public OfficeEditor,
   }
   void LeaveTab() override {
     resume_codex_focus_ = codex_panel_->input()->HasFocus();
+    codex_panel_->SetOpen(codex_panel_->is_open(), false);
     StopFollowingAiEdits();
     StopPlayback();
     if (grid_) grid_->StopTouchpad();
@@ -14406,7 +16001,7 @@ class EditorView : public OfficeEditor,
     SetVisible(true);
     if (GetWidget()) {
       parent()->DeprecatedLayoutImmediately();
-      if (resume_codex_focus_ && codex_panel_->GetVisible()) {
+      if (resume_codex_focus_ && codex_panel_->is_open()) {
         codex_panel_->input()->RequestFocus();
       } else if (resume_focus_) {
         if (auto* field = ActiveField()) {
@@ -14458,11 +16053,9 @@ class EditorView : public OfficeEditor,
           !close_pending_ && !script_running_ && !document_->filling_forms;
       case IDS_CROFFICE_INSERT_TABLE: return editing && !script_running_ && field && !field->GetReadOnly() &&
           document_->CanInsertTable(field->index, 1, 1);
-      case IDS_CROFFICE_RUN_SCRIPT: return ready && !close_pending_ && !script_running_ && document_ &&
-          !pages_.empty() && (document_->format == "xlsx" || (document_->format == "pptx" && !document_->opening_viewport) || (document_->format == "docx" && (field || !document_->filling_forms || !document_->checkboxes.empty())));
       case IDS_CROFFICE_NEW:
       case IDS_CROFFICE_OPEN: return !picker_ && !close_pending_;
-      case IDS_CROFFICE_SAVE: return ready && document_ && (document_->dirty() || HasFormDraft() || document_->HasUnsavedSheetSelection() || ChangedWorkbookTabs() != saved_workbook_tabs_ || !length_drafts_.empty() || draft_ || path_.empty());
+      case IDS_CROFFICE_SAVE: return ready && document_ && (document_->dirty() || HasFormDraft() || document_->HasUnsavedSheetSelection() || ChangedWorkbookTabs() != saved_workbook_tabs_ || selected_slide_view_ != saved_slide_view_ || !length_drafts_.empty() || draft_ || path_.empty());
       case IDS_CROFFICE_SAVE_AS: return ready && document_;
       case IDS_CROFFICE_FILL_FORMS: return ready && !close_pending_ && !script_running_ && document_ &&
           document_->can_change_forms_protection && (document_->filling_forms || !document_->checkboxes.empty());
@@ -14470,6 +16063,7 @@ class EditorView : public OfficeEditor,
       case IDS_CROFFICE_ORIGINAL_PREVIEW:
       case IDS_CROFFICE_MARKUP_PREVIEW: return ready && IsWordDocument() && document_->snapshot &&
           !close_pending_ && !script_running_;
+      case IDS_CROFFICE_WORD_COUNT: return ready && document_ && document_->format == "docx" && !document_->opening_viewport;
       case IDS_CROFFICE_UPDATE_INDEX: return ready && document_ && document_->can_update_index &&
           !pages_.empty() && !close_pending_ && !script_running_;
       case IDS_CROFFICE_ACCEPT_ONE:
@@ -14513,21 +16107,27 @@ class EditorView : public OfficeEditor,
            (document_->format == "xlsx" && !std::ranges::all_of(document_->sheet_locked, [](bool locked) { return locked; })));
       case IDS_CROFFICE_APPEND_TABLE_ROW: return ready && !close_pending_ && !script_running_ && grid_ &&
           grid_->selected_address() && document_->TableToExtend(pages_[page_].section, *grid_->selected_address());
+      case IDS_CROFFICE_PRINT_SHEET: return ready && grid_ && !document_->opening_viewport;
+      case IDS_CROFFICE_PRINT_HANDOUTS:
+      case IDS_CROFFICE_PRINT_NOTES_PAGES:
+      case IDS_CROFFICE_HANDOUT_THREE:
+      case IDS_CROFFICE_HANDOUT_SIX:
+      case IDS_CROFFICE_PRINT_NOTES_PAGE:
+      case IDS_CROFFICE_OUTLINE_VIEW:
+      case IDS_CROFFICE_SLIDE_SORTER:
+      case IDS_CROFFICE_NOTES_PAGE: return ready && document_ && !document_->opening_viewport && document_->format == "pptx" && page_ < pages_.size();
       case IDS_CROFFICE_SPEAKER_NOTES: return ready && document_ && page_ < pages_.size() &&
           document_->format == "pptx" && (document_->speaker_notes.contains(pages_[page_].section) ||
           document_->editable_note_text.contains({NoteKind::kSpeaker, pages_[page_].section}));
+      case IDS_CROFFICE_TAB_GRID: return IsWordDocument();
       case IDS_CROFFICE_NAVIGATION: return document_ && document_->format != "xlsx";
       case IDS_CROFFICE_SHOW_CROP_MARKS:
       case IDS_CROFFICE_PLAY_FROM_SLIDE:
       case IDS_CROFFICE_SLIDE_SHOW: return ready && !close_pending_ && !script_running_ && document_ && document_->format == "pptx" && !pages_.empty();
       case IDS_CROFFICE_FIT_WIDTH: return document_ && document_->format == "docx";
       case IDS_CROFFICE_ACTUAL_SIZE: return document_ != nullptr;
-      case IDS_CROFFICE_UNDO: return codex_panel_->input()->HasFocus() ?
-          codex_panel_->input()->IsTextEditCommandEnabled(ui::TextEditCommand::UNDO) :
-          editing && (document_->can_undo() || (!saving_ && !contents_undo_.empty()));
-      case IDS_CROFFICE_REDO: return codex_panel_->input()->HasFocus() ?
-          codex_panel_->input()->IsTextEditCommandEnabled(ui::TextEditCommand::REDO) :
-          editing && (document_->can_redo() || (!saving_ && CanRedoContents()));
+      case IDS_CROFFICE_UNDO: return editing && (document_->can_undo() || (!saving_ && !contents_undo_.empty()));
+      case IDS_CROFFICE_REDO: return editing && (document_->can_redo() || (!saving_ && CanRedoContents()));
       case IDS_APP_CUT: return editing && clipboard && clipboard->IsTextEditCommandEnabled(ui::TextEditCommand::CUT);
       case IDS_APP_COPY: return editing && (SheetCopyRange() ||
           (clipboard && clipboard->IsTextEditCommandEnabled(ui::TextEditCommand::COPY)));
@@ -14537,6 +16137,7 @@ class EditorView : public OfficeEditor,
   }
   bool IsViewCommandChecked(int id) const override {
     if (id == IDS_CROFFICE_FILL_FORMS) return document_ && document_->filling_forms;
+    if (id == IDS_CROFFICE_TAB_GRID) return IsWordDocument() && show_word_grid_;
     if (id == IDS_CROFFICE_NAVIGATION) return IsCommandIdEnabled(id) && show_pane_;
     if (id == IDS_CROFFICE_SHOW_CROP_MARKS) return IsCommandIdEnabled(id) && ShowOfficeCropMarks();
     return id == IDS_CROFFICE_FIT_WIDTH && IsCommandIdEnabled(id) && fit_width_;
@@ -14573,15 +16174,27 @@ class EditorView : public OfficeEditor,
         ApplyPackageAction(std::move(action), IDS_CROFFICE_EXTEND_TABLE_FAILED);
         break;
       }
+      case IDS_CROFFICE_PRINT_HANDOUTS:
+      case IDS_CROFFICE_PRINT_NOTES_PAGES: SelectSlidePrintOptions(id); break;
+      case IDS_CROFFICE_PRINT_NOTES_PAGE: ShowPaperPages(IDS_CROFFICE_NOTES_PAGE); break;
+      case IDS_CROFFICE_PRINT_SHEET:
+      case IDS_CROFFICE_HANDOUT_THREE:
+      case IDS_CROFFICE_HANDOUT_SIX: ShowPaperPages(id); break;
+      case IDS_CROFFICE_OUTLINE_VIEW:
+      case IDS_CROFFICE_SLIDE_SORTER:
+      case IDS_CROFFICE_NOTES_PAGE:
+        SetSlideView(id == IDS_CROFFICE_OUTLINE_VIEW ? "outlineView" : id == IDS_CROFFICE_SLIDE_SORTER ? "sldSorterView" : "notesView");
+        break;
       case IDS_CROFFICE_SPEAKER_NOTES: {
         NoteKey key{NoteKind::kSpeaker, pages_[page_].section};
         if (document_->editable_note_text.contains(key)) { OpenNoteEditor(key); break; }
         if (!document_->speaker_notes.contains(key.id)) break;
         ui::DialogModel::Builder dialog;
         dialog.SetTitle(GetStringUTF16(IDS_CROFFICE_SPEAKER_NOTES)).OverrideShowCloseButton(true);
-        auto scroll = std::make_unique<views::ScrollView>();
+        auto scroll = std::make_unique<NotesTextScrollView>();
         scroll->ClipHeightTo(0, 420);
-        scroll->SetContents(BuildSlideNotes(document_->speaker_notes.at(pages_[page_].section), 380));
+        SetNotesContents(*scroll, BuildSlideNotes(document_->speaker_notes.at(pages_[page_].section),
+            base::ClampRound(380 / document_->slide_view.notes_text_scale)));
         dialog.AddCustomField(std::make_unique<views::BubbleDialogModelHost::CustomView>(
             std::move(scroll), views::BubbleDialogModelHost::FieldType::kText));
         ShowDocumentDialog(GetWidget(), dialog.Build());
@@ -14598,6 +16211,29 @@ class EditorView : public OfficeEditor,
               base::BindOnce(&EditorView::ShowReviewPreview, weak_.GetWeakPtr(), id));
         }
         break;
+      case IDS_CROFFICE_WORD_COUNT: {
+        if (!FinishComposition()) break;
+        auto panel = std::make_unique<views::View>();
+        panel->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical, gfx::Insets(), 8));
+        auto* checkbox = panel->AddChildView(std::make_unique<views::Checkbox>(GetStringUTF16(IDS_CROFFICE_COUNT_NOTES)));
+        auto* label = panel->AddChildView(std::make_unique<views::Label>());
+        label->SetMultiLine(true);
+        label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+        auto update = base::BindRepeating([](views::Checkbox* include, views::Label* result, WordStatistics body, WordStatistics all) {
+          const auto& stats = include->GetChecked() ? all : body;
+          result->SetText(GetStringUTF16(IDS_CROFFICE_COUNT_WORDS) + u"  " + base::FormatNumber(stats.words) + u"\n" +
+                          GetStringUTF16(IDS_CROFFICE_COUNT_CHARACTERS) + u"  " + base::FormatNumber(stats.characters) + u"\n" +
+                          GetStringUTF16(IDS_CROFFICE_COUNT_WITH_SPACES) + u"  " + base::FormatNumber(stats.with_spaces));
+        }, base::Unretained(checkbox), base::Unretained(label), document_->CountWordStatistics(), document_->CountWordStatistics(true));
+        update.Run();
+        checkbox->SetCallback(update);
+        ui::DialogModel::Builder dialog;
+        dialog.SetTitle(GetStringUTF16(id)).OverrideShowCloseButton(true);
+        dialog.AddCustomField(std::make_unique<views::BubbleDialogModelHost::CustomView>(
+            std::move(panel), views::BubbleDialogModelHost::FieldType::kControl));
+        ShowDocumentDialog(GetWidget(), dialog.Build());
+        break;
+      }
       case IDS_CROFFICE_UPDATE_INDEX:
         if (FinishComposition()) {
           if (opening_layout_ || reflow_pending_) Reflow();
@@ -14648,7 +16284,6 @@ class EditorView : public OfficeEditor,
         break;
       case IDS_CROFFICE_PAGE_SETUP: ChoosePageSetup(); break;
       case IDS_CROFFICE_INSERT_TABLE: ChooseTable(); break;
-      case IDS_CROFFICE_RUN_SCRIPT: ChooseScript(); break;
       case IDS_CROFFICE_NEW: NewDocument(); break;
       case IDS_CROFFICE_OPEN: ChooseOpen(); break;
       case IDS_CROFFICE_SAVE: Save(); break;
@@ -14710,12 +16345,16 @@ class EditorView : public OfficeEditor,
           UpdateControls();
         }
         break;
-      case IDS_CROFFICE_UNDO: QueueHistory(false); break;
-      case IDS_CROFFICE_REDO: QueueHistory(true); break;
+      case IDS_CROFFICE_UNDO: QueueHistory(/*keep_word_viewport=*/true, /*redo=*/false); break;
+      case IDS_CROFFICE_REDO: QueueHistory(/*keep_word_viewport=*/true, /*redo=*/true); break;
       case IDS_APP_CUT: Cut(); break;
       case IDS_APP_COPY: Copy(); break;
       case IDS_APP_PASTE: Paste(); break;
       case IDS_CROFFICE_NAVIGATION: ToggleNavigation(); break;
+      case IDS_CROFFICE_TAB_GRID:
+        show_word_grid_ = !show_word_grid_;
+        for (auto& [page, view] : live_pages_) view->SetDrawingGrid(show_word_grid_);
+        break;
       case IDS_CROFFICE_SHOW_CROP_MARKS: SetOfficeCropMarks(!ShowOfficeCropMarks()); break;
       case IDS_CROFFICE_PLAY_FROM_SLIDE: PlayFromThumbnail(page_); break;
       case IDS_CROFFICE_SLIDE_SHOW: StartPlayback(); break;
@@ -14724,8 +16363,23 @@ class EditorView : public OfficeEditor,
     }
   }
 
+  void SetSlideView(std::string mode) {
+    if (!FinishComposition()) return;
+    active_slide_view_ = std::move(mode);
+    show_pane_ = active_slide_view_ == "sldThumbnailView" || active_slide_view_ == "sldSorterView" || active_slide_view_ == "outlineView";
+    if (document_->can_manage_slides) selected_slide_view_ = active_slide_view_;
+    DrawPage();
+  }
+
   void ToggleNavigation() {
+    if (document_ && document_->format == "pptx" &&
+        (active_slide_view_ == "sldSorterView" || active_slide_view_ == "notesView" || active_slide_view_ == "outlineView")) {
+      SetSlideView("sldThumbnailView");
+      return;
+    }
     show_pane_ = !show_pane_;
+    if (document_ && document_->format == "pptx" && document_->can_manage_slides)
+      selected_slide_view_ = active_slide_view_ = show_pane_ ? "sldThumbnailView" : "sldView";
     if (show_pane_ && document_ && document_->format == "pptx" && !fit_slide_)
       FitSlideToViewport();
     UpdateControls();
@@ -14750,6 +16404,9 @@ class EditorView : public OfficeEditor,
     return button;
   }
   void ScaleSlidePictures(double scale) {
+    if (slide_mention_outline_) slide_mention_outline_->SetZoom(scale);
+    if (slide_hover_outline_) slide_hover_outline_->SetZoom(scale);
+    if (slide_selection_outline_) slide_selection_outline_->SetZoom(scale);
     if (auto* background = views::AsViewClass<OfficePictureView>(slide_background_picture_.view()))
       background->SetVectorScale(scale);
     for (auto& [shape, frame] : slide_frames_) {
@@ -14874,6 +16531,19 @@ class EditorView : public OfficeEditor,
     auto it = fields_.find({*active_, active_page_});
     return it == fields_.end() ? nullptr : it->second.get();
   }
+  ParagraphField* WriterFormatField() {
+    if (active_) return ActiveField();
+    if (!IsWordDocument() || page_ >= pages_.size() || !live_pages_.contains(page_) ||
+        pending_style_cursor_ || selected_word_chart_ || document_->original_preview) return nullptr;
+    // Before the user places a caret, show formatting for the first editable
+    // paragraph on the current page without moving focus or scrolling.
+    for (const auto& piece : pages_[page_].pieces) {
+      if (piece.repeated || document_->blocks[piece.block].floating_text) continue;
+      auto* field = WordFieldAt(piece.block, page_, piece.text_start);
+      if (field && !field->GetReadOnly()) return field;
+    }
+    return nullptr;
+  }
   views::Textfield* ClipboardTarget() const {
     if (codex_panel_->input()->HasFocus()) return codex_panel_->input();
     if (sheet_tools_->input()->HasFocus()) return sheet_tools_->input();
@@ -14929,6 +16599,7 @@ class EditorView : public OfficeEditor,
         slot >= document_->visible_sheets.size()) return false;
     const auto& visible = document_->visible_sheets;
     const auto& style = document_->worksheet_styles[visible[slot]];
+    if (id == IDS_CROFFICE_CUSTOM_VIEWS) return !document_->custom_workbook_views.empty();
     if (auto mode = SheetViewMode(id)) return !style.chart_sheet && *mode != static_cast<size_t>(style.view);
     if (id == IDS_CROFFICE_TAB_GRID) return !style.chart_sheet && style.view != WorksheetStyles::View::kPageLayout;
     if (id == IDS_CROFFICE_TAB_COLOR || id == IDS_CROFFICE_TAB_RGB || (id > 0 && std::cmp_less_equal(id, std::size(kWordHighlights)))) return true;
@@ -14967,7 +16638,11 @@ class EditorView : public OfficeEditor,
     }
     ui::DialogModel::Builder dialog;
     dialog.SetTitle(GetStringUTF16(id));
-    if (id == IDS_CROFFICE_TAB_SHOW) {
+    if (id == IDS_CROFFICE_CUSTOM_VIEWS) {
+      std::vector<ui::SimpleComboboxModel::Item> items;
+      for (const auto& view : document_->custom_workbook_views) items.emplace_back(view.second);
+      dialog.AddCombobox(kSheetOption, GetStringUTF16(id), std::make_unique<ui::SimpleComboboxModel>(std::move(items)));
+    } else if (id == IDS_CROFFICE_TAB_SHOW) {
       std::vector<ui::SimpleComboboxModel::Item> items;
       for (size_t hidden : document_->hidden_sheets) items.emplace_back(document_->sections[hidden]);
       dialog.AddCombobox(kSheetOption, GetStringUTF16(IDS_CROFFICE_TAB_SHOW), std::make_unique<ui::SimpleComboboxModel>(std::move(items)));
@@ -14981,7 +16656,9 @@ class EditorView : public OfficeEditor,
     dialog.AddOkButton(base::BindRepeating([](base::WeakPtr<EditorView> editor, std::shared_ptr<const PackageData> snapshot,
         size_t slot, size_t sheet, int id, ui::DialogModel* model) {
       if (!editor || !editor->CanSheetCommand(slot, id) || editor->document_->snapshot != snapshot) return true;
-      if (id == IDS_CROFFICE_TAB_SHOW) {
+      if (id == IDS_CROFFICE_CUSTOM_VIEWS) {
+        editor->ApplySheetAction({Kind::kCustomView, sheet, model->GetComboboxByUniqueId(kSheetOption)->selected_index(), {}, {}});
+      } else if (id == IDS_CROFFICE_TAB_SHOW) {
         auto index = model->GetComboboxByUniqueId(kSheetOption)->selected_index();
         editor->ApplySheetAction({Kind::kShow, editor->document_->hidden_sheets.at(index), 0, {}, {}});
       } else {
@@ -15250,13 +16927,23 @@ class EditorView : public OfficeEditor,
     button->SetBoundsRect(bounds);
   }
 
+  void SetNotesContents(NotesTextScrollView& scroll, std::unique_ptr<views::View> content) {
+    const auto& view = document_->slide_view;
+    scroll.SetHorizontalScrollBarMode(views::ScrollView::ScrollBarMode::kHiddenButEnabled);
+    auto scaled = std::make_unique<ScaledSheet>(std::move(content), view.notes_text_origin, false);
+    scaled->SetScale(view.notes_text_scale);
+    scroll.SetContents(std::move(scaled));
+    scroll.RestoreOrigin(gfx::PointF(std::max(0, view.notes_text_origin.x()) * view.notes_text_scale,
+                                     std::max(0, view.notes_text_origin.y()) * view.notes_text_scale));
+  }
+
   std::unique_ptr<views::View> BuildSlideNotes(const std::shared_ptr<const std::vector<Block>>& notes, int width) {
     auto content = std::make_unique<views::View>();
     content->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical,
                                                                  gfx::Insets(), 4));
     if (notes) for (const auto& paragraph : *notes) {
       auto* label = content->AddChildView(std::make_unique<SlideParagraphView>(
-          paragraph, base::RepeatingClosure(), SlideParagraphView::Follow(), std::shared_ptr<const Block>(notes, &paragraph), width));
+          paragraph, pictures_.get(), base::RepeatingClosure(), SlideParagraphView::Follow(), std::shared_ptr<const Block>(notes, &paragraph), width));
       const bool rtl = paragraph.slide_rtl.value_or(false);
       const int indent = std::clamp(paragraph.left_indent + paragraph.first_indent, 0, 160);
       label->SetBorder(views::CreateEmptyBorder(gfx::Insets::TLBR(0, rtl ? 0 : indent, 0, rtl ? indent : 0)));
@@ -15264,8 +16951,343 @@ class EditorView : public OfficeEditor,
     return content;
   }
 
+  std::unique_ptr<views::View> CreateNotesPage(size_t page, bool print = true) {
+    auto mode = print ? document_->slide_print_color : OfficeDocument::SlidePrintColor::kColor;
+    const auto paper = document_->notes_paper;
+    const size_t section = pages_[page].section;
+    auto it = document_->notes_pages.find(section);
+    const auto& layout = it == document_->notes_pages.end() ? document_->default_notes_page : it->second;
+    auto sheet = std::make_unique<views::View>();
+    sheet->SetUseDefaultFillLayout(false);
+    sheet->SetMirrored(false);
+    sheet->SetPreferredSize(paper);
+    sheet->SetBoundsRect(gfx::Rect(paper));
+    sheet->SetBackground(views::CreateSolidBackground(SK_ColorWHITE));
+    sheet->SetPaintToLayer();
+    sheet->layer()->SetMasksToBounds(true);
+    auto add_slide = [&] {
+      if (!layout.slide || layout.slide->IsEmpty()) return;
+      const gfx::Size slide_size(document_->paper_width, document_->paper_height);
+      const double scale = std::min(double(layout.slide->width()) / slide_size.width(),
+                                    double(layout.slide->height()) / slide_size.height());
+      auto* slide = sheet->AddChildView(CreateSlide(*document_, pages_[page], SlideDisplay::kThumbnail, mode));
+      slide->SetBoundsRect(gfx::Rect(slide_size));
+      gfx::Transform fit;
+      fit.Translate(layout.slide->x() + (layout.slide->width() - slide_size.width() * scale) / 2,
+                    layout.slide->y() + (layout.slide->height() - slide_size.height() * scale) / 2);
+      fit.Scale(scale, scale);
+      slide->SetTransform(fit);
+    };
+    auto add_text = [&](gfx::Rect bounds, const std::shared_ptr<const std::vector<Block>>& paragraphs) {
+      if (bounds.IsEmpty()) return;
+      auto* text = sheet->AddChildView(BuildSlideNotes(paragraphs, bounds.width()));
+      ApplySlidePrintMode(text, mode);
+      text->SetBoundsRect(bounds);
+      text->SetPaintToLayer();
+      text->layer()->SetMasksToBounds(true);
+      text->layer()->SetFillsBoundsOpaquely(false);
+    };
+    std::set<std::string> painted;
+    auto placeholder = [&](const std::string& kind) {
+      if (!painted.insert(kind).second) return;
+      if (kind == "sldImg") add_slide();
+      else if (kind == "body") {
+        if (layout.body && document_->speaker_notes.contains(section)) add_text(*layout.body, document_->speaker_notes.at(section));
+      } else {
+        auto found = std::ranges::find(layout.headers_footers, kind, &OfficeDocument::NotesPage::Placeholder::kind);
+        if (found != layout.headers_footers.end()) add_text(found->bounds, found->paragraphs);
+      }
+    };
+    for (const auto& layer : layout.layers) {
+      if (auto* kind = std::get_if<std::string>(&layer)) placeholder(*kind);
+      else {
+        const auto& art = *std::get<std::shared_ptr<const OfficeDocument>>(layer);
+        sheet->AddChildView(CreateSlide(art, {0, 0, art.blocks.size()}, SlideDisplay::kThumbnail, mode))->SetBoundsRect(gfx::Rect(paper));
+      }
+    }
+    placeholder("sldImg");
+    placeholder("body");
+    for (const auto& decoration : layout.headers_footers) placeholder(decoration.kind);
+    return sheet;
+  }
+
+  std::unique_ptr<views::View> CreateHandoutPage(int per_page, int64_t index, const std::vector<size_t>& printable) {
+    const auto paper = document_->notes_paper;
+    auto sheet = std::make_unique<views::View>();
+    sheet->SetMirrored(false);
+    sheet->SetUseDefaultFillLayout(false);
+    sheet->SetBoundsRect(gfx::Rect(paper));
+    sheet->SetPaintToLayer();
+    sheet->layer()->SetMasksToBounds(true);
+    sheet->SetBackground(views::CreateSolidBackground(SK_ColorWHITE));
+    const int left = paper.width() / 14, gap = std::max(1, paper.width() / 28);
+    int top = paper.height() / 10, bottom = paper.height() - top;
+    for (const auto& layer : document_->handout_layers) {
+      if (auto* artwork = std::get_if<std::shared_ptr<const OfficeDocument>>(&layer)) {
+        const auto& master = **artwork;
+        sheet->AddChildView(CreateSlide(master, {0, 0, master.blocks.size()}, SlideDisplay::kThumbnail, document_->slide_print_color))
+            ->SetBoundsRect(gfx::Rect(paper));
+        continue;
+      }
+      const auto& item = std::get<OfficeDocument::NotesPage::Placeholder>(layer);
+      if (item.bounds.bottom() < paper.height()/3) top = std::max(top, item.bounds.bottom());
+      if (item.bounds.y() > 2*paper.height()/3) bottom = std::min(bottom, item.bounds.y());
+      auto paragraphs = std::make_shared<std::vector<Block>>(*item.paragraphs);
+      for (auto& para : *paragraphs) for (auto& run : para.runs)
+        if (run.field_code == "HANDOUT_PAGE") run.text = base::NumberToString16(index + 1);
+      auto* text = sheet->AddChildView(BuildSlideNotes(paragraphs, item.bounds.width()));
+      ApplySlidePrintMode(text, document_->slide_print_color);
+      text->SetBoundsRect(item.bounds);
+    }
+    const int columns = per_page == 9 ? 3 : per_page >= 3 ? 2 : 1;
+    const int rows = per_page == 3 ? 3 : (per_page + columns - 1) / columns;
+    const int w = std::max(1, (paper.width() - 2 * left - (columns - 1) * gap) / columns);
+    const int h = std::max(1, (bottom - top - (rows - 1) * gap) / rows);
+    const gfx::Size slide_size(document_->paper_width, document_->paper_height);
+    const double fit = std::min(double(w)/slide_size.width(), double(h)/slide_size.height());
+    for (int i = 0; i < per_page; ++i) {
+      const size_t slide_index = index * per_page + i;
+      if (slide_index >= printable.size()) break;
+      const int row = per_page == 3 ? i : i / columns, col = per_page == 3 ? 0 : i % columns;
+      const int y = top + row * (h + gap);
+      auto* slide = sheet->AddChildView(CreateSlide(*document_, pages_[printable[slide_index]], SlideDisplay::kThumbnail, document_->slide_print_color));
+      slide->SetBoundsRect(gfx::Rect(slide_size));
+      gfx::Transform placement;
+      placement.Translate(left + col * (w + gap) + (w - slide_size.width() * fit)/2,
+                          y + (h - slide_size.height() * fit)/2);
+      placement.Scale(fit, fit);
+      slide->SetTransform(placement);
+      if (document_->frame_printed_slides) {
+        auto* border = sheet->AddChildView(std::make_unique<views::View>());
+        border->SetPaintToLayer();
+        border->layer()->SetFillsBoundsOpaquely(false);
+        border->SetBorder(views::CreateSolidBorder(1, SK_ColorBLACK));
+        border->SetBoundsRect(gfx::ToEnclosingRect(placement.MapRect(gfx::RectF(gfx::SizeF(slide_size)))));
+      }
+      if (per_page == 3) for (int line = 1; line <= 5; ++line) {
+        auto* rule = sheet->AddChildView(std::make_unique<views::View>());
+        rule->SetBackground(views::CreateSolidBackground(SK_ColorGRAY));
+        rule->SetBounds(left + w + gap, y + h * line / 6, w, 1);
+      }
+    }
+    if (document_->slide_print_color == OfficeDocument::SlidePrintColor::kColor) return sheet;
+    auto surface = std::make_unique<views::View>();
+    surface->SetUseDefaultFillLayout(false);
+    surface->SetMirrored(false);
+    surface->SetBoundsRect(gfx::Rect(paper));
+    surface->SetPaintToLayer();
+    surface->layer()->SetMasksToBounds(true);
+    surface->AddChildView(std::move(sheet));
+    return surface;
+  }
+
+  std::unique_ptr<views::View> CreatePaper(int command, int per_page, int64_t index, WorksheetGrid* print_grid, const std::vector<size_t>& printable) {
+    if (command == IDS_CROFFICE_PRINT_SHEET) return print_grid ? print_grid->CreatePrintPage(index) : nullptr;
+    if (command == IDS_CROFFICE_NOTES_PAGE || command == IDS_CROFFICE_PRINT_NOTES_PAGES) return CreateNotesPage(printable.at(index));
+    return CreateHandoutPage(per_page, index, printable);
+  }
+
+  // Record each composited worksheet layer in logical units, then rasterize at
+  // printer resolution. Scaling the preview bitmap would also scale its pixels.
+  static void DrawPrintLayer(ui::Layer& layer, SkCanvas& canvas, bool root) {
+    if (!layer.visible() || layer.opacity() <= 0) return;
+    SkAutoCanvasRestore restore(&canvas, true);
+    if (!root) {
+      canvas.translate(layer.bounds().x(), layer.bounds().y());
+      canvas.concat(gfx::TransformToSkM44(layer.transform()));
+    }
+    const auto bounds = gfx::RectToSkRect(gfx::Rect(layer.bounds().size()));
+    if (layer.GetMasksToBounds()) canvas.clipRect(bounds);
+    if (!layer.clip_rect().IsEmpty()) canvas.clipRect(gfx::RectToSkRect(layer.clip_rect()));
+    if (layer.layer_grayscale() || layer.opacity() < 1) {
+      SkPaint paint;
+      paint.setAlphaf(layer.opacity());
+      if (layer.layer_grayscale()) {
+        constexpr float gray[] = {.2126f,.7152f,.0722f,0,0, .2126f,.7152f,.0722f,0,0,
+                                  .2126f,.7152f,.0722f,0,0, 0,0,0,1,0};
+        paint.setColorFilter(SkColorFilters::Matrix(gray));
+      }
+      canvas.saveLayer(nullptr, &paint);
+    }
+    if (layer.type() == ui::LAYER_SOLID_COLOR) {
+      SkPaint paint;
+      paint.setColor4f(layer.AsSolidColor()->background_color());
+      canvas.drawRect(bounds, paint);
+    } else if (layer.delegate() && layer.type() != ui::LAYER_NOT_DRAWN) {
+      auto list = base::MakeRefCounted<cc::DisplayItemList>();
+      ui::PaintContext context(list.get(), 1.f, gfx::Rect(layer.bounds().size()), false);
+      layer.delegate()->OnPaintLayer(context);
+      list->Finalize();
+      list->Raster(&canvas);
+    }
+    for (const auto& child : layer.children()) DrawPrintLayer(*child, canvas, false);
+  }
+
+  static void CaptureWorksheet(std::shared_ptr<views::ViewTracker> tracker, gfx::Size dpi,
+                               SlideNotesPrinter::PageReply reply) {
+    auto* view = tracker->view();
+    if (!view || !view->layer() || view->size().IsEmpty()) { std::move(reply).Run({}); return; }
+    double w = view->width() * (dpi.width() / 96.), h = view->height() * (dpi.height() / 96.);
+    // Bound one raster at a time, including nonstandard paper and printer settings.
+    const double fit = std::min({1., std::sqrt(16000000. / (w * h)), 16384. / w, 16384. / h});
+    SkBitmap image;
+    if (!image.tryAllocN32Pixels(std::max(1, base::ClampRound(w * fit)), std::max(1, base::ClampRound(h * fit)))) {
+      std::move(reply).Run({});
+      return;
+    }
+    SkCanvas canvas(image);
+    canvas.clear(SK_ColorWHITE);
+    canvas.scale(float(image.width()) / view->width(), float(image.height()) / view->height());
+    DrawPrintLayer(*view->layer(), canvas, true);
+    std::move(reply).Run(gfx::Image::CreateFrom1xBitmap(image));
+  }
+
+  static void CapturePaper(std::shared_ptr<views::ViewTracker> tracker, SlideNotesPrinter::PageReply reply) {
+    if (!tracker->view() || !tracker->view()->layer()) { std::move(reply).Run({}); return; }
+    auto request = std::make_unique<viz::CopyOutputRequest>(viz::CopyOutputRequest::ResultFormat::RGBA,
+        viz::CopyOutputRequest::ResultDestination::kSystemMemory, base::BindOnce(
+        [](SlideNotesPrinter::PageReply reply, std::unique_ptr<viz::CopyOutputResult> result) {
+          auto bitmap = result->ScopedAccessSkBitmap().GetOutScopedBitmap();
+          std::move(reply).Run(bitmap.readyToDraw() ? gfx::Image::CreateFrom1xBitmap(bitmap) : gfx::Image());
+        }, std::move(reply)));
+    request->set_result_task_runner(base::SingleThreadTaskRunner::GetCurrentDefault());
+    tracker->view()->layer()->RequestCopyOfOutput(std::move(request));
+  }
+
+  void SelectSlidePrintOptions(int command) {
+    if (!document_ || pages_.empty()) return;
+    ui::DialogModel::Builder dialog;
+    dialog.SetTitle(GetStringUTF16(command));
+    std::vector<int> counts{document_->handout_slides_per_page};
+    if (command == IDS_CROFFICE_PRINT_HANDOUTS) {
+      for (int n : {1, 2, 3, 4, 6, 9}) if (n != counts.front()) counts.push_back(n);
+      std::vector<ui::SimpleComboboxModel::Item> items;
+      for (int n : counts) items.emplace_back(base::NumberToString16(n));
+      dialog.AddCombobox(kHandoutCount, GetStringUTF16(IDS_CROFFICE_SLIDES_PER_PAGE),
+                         std::make_unique<ui::SimpleComboboxModel>(std::move(items)));
+    }
+    dialog.AddTextfield(kPrintSlides, GetStringUTF16(IDS_CROFFICE_SLIDE_RANGE), u"1-" + base::NumberToString16(pages_.size()));
+    dialog.AddOkButton(base::BindRepeating([](base::WeakPtr<EditorView> editor, std::shared_ptr<const PackageData> snapshot,
+        int command, std::vector<int> counts, ui::DialogModel* model) {
+      if (!editor || !editor->document_ || editor->document_->snapshot != snapshot) return true;
+      std::vector<int> boundaries(editor->pages_.size() + 1);
+      auto text = base::UTF16ToUTF8(model->GetTextfieldByUniqueId(kPrintSlides)->text());
+      if (text.empty()) return false;
+      for (auto item : base::SplitStringPiece(text, ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_ALL)) {
+        const auto dash = item.find('-');
+        size_t first, last;
+        if (!base::StringToSizeT(base::TrimWhitespaceASCII(item.substr(0, dash), base::TRIM_ALL), &first) || !first) return false;
+        last = first;
+        if (dash != item.npos && !base::StringToSizeT(base::TrimWhitespaceASCII(item.substr(dash + 1), base::TRIM_ALL), &last)) return false;
+        if (last < first || last > editor->pages_.size()) return false;
+        ++boundaries[first - 1];
+        --boundaries[last];
+      }
+      std::set<size_t> selected;
+      int included = 0;
+      for (size_t i = 0; i < editor->pages_.size(); ++i) {
+        included += boundaries[i];
+        if (included) selected.insert(selected.end(), i);
+      }
+      int count = command == IDS_CROFFICE_PRINT_HANDOUTS ? counts.at(model->GetComboboxByUniqueId(kHandoutCount)->selected_index()) : 1;
+      editor->ShowPaperPages(command, count, selected);
+      return true;
+    }, weak_.GetWeakPtr(), document_->snapshot, command, counts, dialog.model()));
+    dialog.AddCancelButton(base::DoNothing());
+    ShowDocumentDialog(GetWidget(), dialog.Build());
+  }
+
+  void ShowPaperPages(int command, int selected_count = 0, const std::set<size_t>& selected = {}) {
+    const bool worksheet = command == IDS_CROFFICE_PRINT_SHEET;
+    const auto paper = worksheet ? document_->worksheet_styles[pages_[page_].section].print_page.paper : document_->notes_paper;
+    const int per_page = selected_count ? selected_count : command == IDS_CROFFICE_NOTES_PAGE ? 1 :
+                         command == IDS_CROFFICE_HANDOUT_THREE ? 3 : 6;
+    // A separate, detached grid computes paper coordinates without changing the workbook view.
+    struct PrintLayout {
+      views::ScrollView scroll;
+      std::vector<size_t> printable;
+      gfx::Size dpi;
+      std::unique_ptr<WorksheetGrid> grid;
+    };
+    auto layout = std::make_shared<PrintLayout>();
+    if (worksheet) {
+      layout->dpi = document_->worksheet_styles[pages_[page_].section].print_page.dpi;
+      layout->grid = std::make_unique<WorksheetGrid>(*pictures_, WorksheetGrid::DrawingLink(), layout->scroll,
+          *document_, pages_[page_], WorksheetGrid::Attach(), WorksheetGrid::Release(), WorksheetGrid::Open(),
+          base::RepeatingClosure(), base::RepeatingClosure(), WorksheetGrid::Resize(), WorksheetGrid::OutlineClick(),
+          SheetFilterButton::Apply(), true);
+    } else if (command == IDS_CROFFICE_NOTES_PAGE) {
+      layout->printable.push_back(page_);
+    } else {
+      for (size_t i = 0; i < pages_.size(); ++i)
+        if ((selected.empty() || selected.contains(i)) &&
+            (document_->print_hidden_slides || !document_->hidden_slides.contains(pages_[i].section)))
+          layout->printable.push_back(i);
+    }
+    const int64_t count = worksheet ? layout->grid->PrintedPages() : command == IDS_CROFFICE_NOTES_PAGE ? 1 :
+                          static_cast<int64_t>((layout->printable.size() + per_page - 1) / per_page);
+    if (!count) { Message(IDS_CROFFICE_PRINT_FAILED); return; }
+    auto sheet = CreatePaper(command, per_page, 0, layout->grid.get(), layout->printable);
+    if (!sheet) { Message(IDS_CROFFICE_PRINT_FAILED); return; }
+    const double scale = std::min({1., 400. / paper.width(), 480. / paper.height()});
+    auto frame = std::make_unique<views::View>();
+    frame->SetUseDefaultFillLayout(false);
+    frame->SetPreferredSize(gfx::ScaleToCeiledSize(paper, scale));
+    gfx::Transform fit;
+    fit.Scale(scale, scale);
+    sheet->SetTransform(fit);
+    auto tracker = std::make_shared<views::ViewTracker>(frame.get());
+    frame->AddChildView(std::move(sheet));
+    ui::DialogModel::Builder dialog;
+    dialog.SetTitle(GetStringUTF16(command)).OverrideShowCloseButton(true);
+    dialog.AddCustomField(std::make_unique<views::BubbleDialogModelHost::CustomView>(
+        std::move(frame), views::BubbleDialogModelHost::FieldType::kText));
+    ui::DialogModel::Button::Params print;
+    print.SetLabel(GetStringUTF16(command == IDS_CROFFICE_NOTES_PAGE ? IDS_CROFFICE_PRINT_NOTES_PAGE : command));
+    auto render = base::BindRepeating([](base::WeakPtr<EditorView> editor, std::shared_ptr<views::ViewTracker> frame,
+        int command, int per_page, gfx::Transform fit, std::shared_ptr<const PackageData> snapshot, size_t active, std::shared_ptr<PrintLayout> layout,
+        int64_t index, SlideNotesPrinter::PageReply reply) {
+      if (!editor || !editor->document_ || editor->document_->snapshot != snapshot || editor->page_ != active ||
+          !frame->view()) { std::move(reply).Run({}); return; }
+      {
+        frame->view()->RemoveAllChildViews();
+        auto sheet = editor->CreatePaper(command, per_page, index, layout->grid.get(), layout->printable);
+        if (!sheet) { std::move(reply).Run({}); return; }
+        sheet->SetTransform(fit);
+        frame->view()->AddChildView(std::move(sheet));
+      }
+      auto current = std::make_shared<views::ViewTracker>(frame->view()->children().front());
+      current->view()->DeprecatedLayoutImmediately();
+      // Painting starts lazy header and picture requests. Wait for their replies before capturing the page.
+      CapturePaper(current, base::BindOnce([](base::WeakPtr<EditorView> editor,
+          std::shared_ptr<views::ViewTracker> page, gfx::Size dpi, SlideNotesPrinter::PageReply reply, gfx::Image first) {
+        if (!editor || first.IsEmpty() || !page->view()) { std::move(reply).Run({}); return; }
+        if (dpi.IsEmpty())
+          editor->pictures_->WhenReady(base::BindOnce(&EditorView::CapturePaper, std::move(page), std::move(reply)));
+        else
+          editor->pictures_->WhenReady(base::BindOnce(&EditorView::CaptureWorksheet, std::move(page), dpi, std::move(reply)));
+      }, editor, current, layout->dpi, std::move(reply)));
+    }, weak_.GetWeakPtr(), tracker, command, per_page, fit, document_->snapshot, page_, std::move(layout));
+    dialog.AddOkButton(base::BindRepeating([](base::WeakPtr<EditorView> editor, int command, int64_t count,
+        gfx::Size paper, SlideNotesPrinter::RenderPage render) {
+      if (!editor) return true;
+      if (editor->printing_notes_) return false;
+      editor->printing_notes_ = true;
+      editor->notes_printer_.PrintPages(count, paper, GetStringUTF16(command),
+          editor->GetWidget()->GetNativeWindow()->GetHost()->GetAcceleratedWidget(), std::move(render),
+          base::BindOnce([](base::WeakPtr<EditorView> editor, bool ok) {
+            if (!editor) return;
+            editor->printing_notes_ = false;
+            if (!ok) editor->Message(IDS_CROFFICE_PRINT_FAILED);
+          }, editor));
+      return false;
+    }, weak_.GetWeakPtr(), command, count, paper, render), print);
+    dialog.AddCancelButton(base::DoNothing());
+    ShowDocumentDialog(GetWidget(), dialog.Build());
+  }
+
   void UpdateSlideNotes(bool slide) {
-    const double fraction = slide ? document_->slide_view.slide_height_fraction.value_or(1.) : 1.;
+    const double fraction = slide && active_slide_view_ != "notesView" ? document_->slide_view.slide_height_fraction.value_or(1.) : 1.;
     if (fraction != slide_height_fraction_) {
       slide_height_fraction_ = fraction;
       const int top = base::ClampRound(1000 * fraction);
@@ -15286,7 +17308,7 @@ class EditorView : public OfficeEditor,
     if (displayed_notes_ != notes || displayed_note_key_ != edit_key) {
       displayed_notes_ = notes;
       displayed_note_key_ = edit_key;
-      auto content = BuildSlideNotes(notes, std::max(1, notes_pane_->width()));
+      auto content = BuildSlideNotes(notes, std::max(1, base::ClampRound(notes_pane_->width() / document_->slide_view.notes_text_scale)));
       if (edit_key) {
         auto button = std::make_unique<NoteEditButton>(
             base::BindRepeating(&EditorView::OpenNoteEditor, weak_.GetWeakPtr(), *edit_key), NoteKind::kSpeaker);
@@ -15296,12 +17318,12 @@ class EditorView : public OfficeEditor,
         button->AddChildView(std::move(content));
         content = std::move(button);
       }
-      notes_pane_->SetContents(std::move(content));
-      notes_pane_->ScrollToOffset(gfx::PointF());
+      SetNotesContents(*notes_pane_, std::move(content));
     }
   }
 
   void UpdateControls() {
+    DiscardStaleCodexSelection();
     const bool ready = document_ && (!busy_ || document_->opening_viewport);
     const bool can_edit = document_ && (!busy_ || saving_) && !close_pending_;
     bool word = document_ && document_->format == "docx";
@@ -15310,26 +17332,32 @@ class EditorView : public OfficeEditor,
     open_->SetEnabled(IsCommandIdEnabled(IDS_CROFFICE_OPEN));
     auto* field = ActiveField();
     const bool slide = document_ && document_->format == "pptx";
+    if (slide_selection_outline_) {
+      const bool enabled = slide && can_edit && !busy_ && !script_running_;
+      if (!enabled) slide_selection_outline_->CancelActiveDrag();
+      slide_selection_outline_->SetEnabled(enabled);
+    }
     UpdateSlideNotes(slide);
     fit_slide_button_->SetVisible(slide);
     fit_slide_button_->SetEnabled(slide && !pages_.empty() && !close_pending_);
     fit_slide_button_->SetToggled(fit_slide_);
-    const bool can_style = can_edit && field && !field->GetReadOnly();
     if (!word || ai_edit_revision_ != document_->revision()) ClearAiSummary();
-    ai_undo_->SetEnabled(can_edit && !confirm_cell_ && (document_->can_undo() || (!saving_ && !contents_undo_.empty())));
     codex_button_->SetVisible(word || book || slide);
     const bool can_send = !pages_.empty() && !busy_ && !picker_ && !script_running_ &&
                            !close_pending_ && !confirm_cell_ && (book || (slide && !document_->opening_viewport) || (word && can_edit && !document_->blocks.empty() &&
                            (!document_->filling_forms || !document_->checkboxes.empty())));
     codex_panel_->SetActionsEnabled(can_send, !codex_thread_.empty());
-    codex_button_->SetEnabled(can_send || codex_panel_->GetVisible() || codex_panel_->pending());
+    codex_button_->SetEnabled(can_send || codex_panel_->is_open() || codex_panel_->pending());
 
     // Font pickers take focus while the active slide text selection is retained.
     writer_scroll_->SetVisible(word || (slide && field));
     if (word || (slide && field)) {
-      auto range = field ? field->DocumentSelection() : gfx::Range();
-      writer_tools_->Update(field ? &document_->blocks[field->index] : nullptr, range,
-                            field ? typing_.At(field->index, range) : nullptr, can_style, slide, ready && !script_running_);
+      auto* target = WriterFormatField();
+      const Block* block = target ? &document_->blocks[target->index] : nullptr;
+      const auto range = field ? field->DocumentSelection() : gfx::Range(target ? target->fragment_start() : 0);
+      writer_tools_->Update(block, range, field ? typing_.At(field->index, range) : nullptr,
+                            can_edit && target && !target->GetReadOnly() && !document_->original_preview, slide,
+                            ready && !script_running_ && block && !block->permission_range);
     }
     sheet_tools_->SetVisible(book);
     if (book) UpdateSheetToolbar(field, can_edit && !confirm_cell_);
@@ -15345,11 +17373,18 @@ class EditorView : public OfficeEditor,
     start_->SetVisible(!document_);
     workspace_->SetVisible(document_ != nullptr);
     pane_->SetVisible(word && show_pane_);
-    if (slide_pane_->GetVisible() && !(slide && show_pane_)) slide_pane_->Reset();
-    slide_pane_->SetVisible(slide && show_pane_);
-    slide_divider_->SetVisible(slide && show_pane_);
+    const bool outline_view = slide && active_slide_view_ == "outlineView";
+    presentation_outline_->SetVisible(outline_view);
+    presentation_outline_->SetEnabled(ready && !close_pending_);
+    if (outline_view && page_ < pages_.size()) presentation_outline_->Update(*document_, pages_[page_].section);
+    if (slide_pane_->GetVisible() && !(slide && show_pane_ && !outline_view)) slide_pane_->Reset();
+    slide_pane_->SetVisible(slide && show_pane_ && !outline_view);
+    const bool sorter = slide && active_slide_view_ == "sldSorterView";
+    slide_pane_->SetSorter(sorter);
+    scroll_->parent()->SetVisible(!sorter);
+    slide_divider_->SetVisible(slide && show_pane_ && !sorter && !outline_view);
     slide_pane_->SetEnabled(can_edit || (ready && !close_pending_));
-    if (slide && show_pane_ && page_ < pages_.size()) {
+    if (slide && show_pane_ && !outline_view && page_ < pages_.size()) {
       slide_pane_->Update(pages_.size(), pages_[page_].section,
                           *document_, CanEditSlides(),
                           IsCommandIdEnabled(IDS_CROFFICE_SLIDE_SHOW));
@@ -15399,27 +17434,49 @@ class EditorView : public OfficeEditor,
   }
 
   void Message(int id) {
+    Message(id ? GetStringUTF16(id) : std::u16string());
+  }
+
+  void Message(std::u16string_view text) {
     if (confirm_cell_) { UpdateControls(); return; }
-    status_->SetText(id ? GetStringUTF16(id) : std::u16string());
+    status_->SetText(text);
     UpdateControls();
   }
 
-  void OpenFinished(std::pair<std::unique_ptr<OfficeDocument>, bool> result) {
+  void OpenFinished(std::unique_ptr<OfficeDocument> document, bool depth, std::string part) {
     auto draft = std::exchange(opening_draft_, std::nullopt);
     std::optional<Cursor> after;
-    if (draft && result.first) after = result.first->InsertDraft({0, gfx::Range(0)}, *draft, nullptr);
-    InstallDocument(std::move(result.first), false, after, false, result.second);
+    if (draft && document) after = document->InsertDraft({0, gfx::Range(0)}, *draft, nullptr);
+    const bool recommended = document && document->read_only_recommended && !document->path.empty();
+    read_only_source_ = recommended;
+    InstallDocument(std::move(document), false, after, false, depth, part);
+    if (recommended && GetWidget()) {
+      ui::DialogModel::Builder dialog;
+      dialog.SetTitle(GetStringUTF16(IDS_CROFFICE_OPEN_READ_ONLY));
+      ui::DialogModel::Button::Params read, edit;
+      read.SetLabel(GetStringUTF16(IDS_CROFFICE_READ_ONLY));
+      edit.SetLabel(GetStringUTF16(IDS_CROFFICE_EDIT));
+      dialog.AddCancelButton(base::DoNothing(), read);
+      dialog.OverrideDefaultButton(ui::mojom::DialogButton::kCancel);
+      dialog.AddOkButton(base::BindOnce([](base::WeakPtr<EditorView> editor, uint64_t generation) {
+        if (editor && editor->opening_generation_ == generation) editor->read_only_source_ = false;
+      }, weak_.GetWeakPtr(), opening_generation_), edit);
+      ShowDocumentDialog(GetWidget(), dialog.Build());
+    }
   }
 
   void Loaded(std::unique_ptr<OfficeDocument> result) { InstallDocument(std::move(result), false); }
 
   void InstallDocument(std::unique_ptr<OfficeDocument> result, bool contents_change,
-                       std::optional<Cursor> restore = {}, bool reordered_slides = false, bool depth_exceeded = false) {
+                       std::optional<Cursor> restore = {}, bool reordered_slides = false, bool depth_exceeded = false, std::string_view part = {},
+                       std::unique_ptr<PreparedWordViewport> prepared = {}, bool reveal_cursor = true) {
     pane_->Reset();
     StopPlayback();
+    ClearCodexSelection();
     ClearAiSummary();
     ai_feedback_->Stop();
     pending_style_cursor_ = restore;
+    reveal_style_cursor_ = reveal_cursor;
     base::AutoReset<bool> installing(&installing_viewport_, true);
     const bool replacing = document_ && document_->opening_viewport;
     const bool partial = result && result->opening_viewport;
@@ -15434,7 +17491,8 @@ class EditorView : public OfficeEditor,
       }
       wanted_viewport_.reset();
       path_.clear();
-      Message(depth_exceeded ? IDS_CROFFICE_OPEN_TOO_DEEP : IDS_CROFFICE_OPEN_ERROR);
+      if (part.empty()) Message(depth_exceeded ? IDS_CROFFICE_OPEN_TOO_DEEP : IDS_CROFFICE_OPEN_ERROR);
+      else Message(GetStringUTF16(IDS_CROFFICE_REQUIRED_MARKUP) + u" (" + base::UTF8ToUTF16(part) + u")");
       if (close_pending_) host_->ResumeClose();
       if (opening_layout_) SchedulePagination();
       return;
@@ -15490,6 +17548,7 @@ class EditorView : public OfficeEditor,
     scroll_->SetContents(nullptr);
     typing_.cursor.reset();
     const bool kept_previews = reordered_slides && slide_pane_->AdoptSlideOrder(*result, target.value_or(0));
+    presentation_outline_->Reset();
     if (!kept_previews) slide_pane_->Reset();
     ++comment_epoch_;
     selected_comment_.reset();
@@ -15515,7 +17574,7 @@ class EditorView : public OfficeEditor,
     }
     if (contents_change) {
       result->update_fields_on_open = false;
-      if (result->has_file_name_field && result->has_property_fields) result->UpdateWordFields(false, true);
+      if (!prepared && result->has_file_name_field && result->has_property_fields) result->UpdateWordFields(false, true);
     }
     document_ = std::move(result);
     writer_tools_->SetStyles(document_->paragraph_style_names, document_->quick_styles, document_->other_styles);
@@ -15529,14 +17588,18 @@ class EditorView : public OfficeEditor,
     if (!replacing && !contents_change) {
       selected_sheet_tab_.reset();
       saved_workbook_tabs_.reset();
+      active_slide_view_ = document_->slide_view.last_view;
+      selected_slide_view_.reset();
+      saved_slide_view_.reset();
       pending_first_tab_ = document_->opening_tab_slot;
       shown_slide_.reset();
       previous_slide_.reset();
       show_pane_ = document_->format == "pptx";
       if (show_pane_) {
         slide_pane_->RestorePaneWidth(document_->slide_view.side_fraction);
-        show_pane_ = document_->slide_view.side_fraction.value_or(1) > 0;
-        if (!show_pane_) slide_pane_->RestorePaneWidth();
+        show_pane_ = document_->slide_view.thumbnails.value_or(document_->slide_view.side_fraction.value_or(1) > 0);
+        if (active_slide_view_ == "sldSorterView" || active_slide_view_ == "notesView") show_pane_ = active_slide_view_ == "sldSorterView";
+        if (!show_pane_ || document_->slide_view.side_fraction == 0.) slide_pane_->RestorePaneWidth();
       }
       fit_slide_ = false;
       use_opening_zoom_ = true;
@@ -15560,6 +17623,14 @@ class EditorView : public OfficeEditor,
     IndexFields();
     if (document_->format == "docx") {
       locations_.resize(document_->blocks.size());
+      if (prepared) {
+        metrics_ = std::move(prepared->metrics);
+        opening_layout_ = std::move(prepared->layout);
+        static_story_heights_ = std::move(prepared->story_heights);
+        PublishOpening(prepared->complete, prepared->offset);
+        if (close_pending_) host_->ResumeClose();
+        return;
+      }
       opening_layout_ = std::make_unique<WordPagination>(document_->blocks.size(), StoryMeasurer());
       UpdateControls();
       AdvanceOpening();
@@ -15711,8 +17782,10 @@ class EditorView : public OfficeEditor,
     active_ = cursor.block;
     active_page_ = PageForBlock(cursor.block, cursor.selection.end());
     EnsureWordPage(active_page_);
-    if (auto* field = WordFieldAt(cursor.block, active_page_, cursor.selection.end()))
-      field->RevealSelection(cursor.selection);
+    if (auto* field = WordFieldAt(cursor.block, active_page_, cursor.selection.end())) {
+      if (reveal_style_cursor_) field->RevealSelection(cursor.selection);
+      else field->SelectDocumentRange(cursor.selection);
+    }
     UpdateControls();
   }
 
@@ -15721,6 +17794,11 @@ class EditorView : public OfficeEditor,
     const bool first = pages_.empty();
     const bool done = opening_layout_->Advance(*document_, metrics_,
         base::TimeTicks::Now() + base::Milliseconds(6), first ? 1u : SIZE_MAX);
+    PublishOpening(done);
+  }
+
+  void PublishOpening(bool done, std::optional<gfx::PointF> offset = {}) {
+    const bool first = pages_.empty();
     if (done) {
       if (std::ranges::any_of(fields_, [](const auto& item) { return item.second->IsIMEComposing(); })) {
         pagination_timer_.Start(FROM_HERE, base::Milliseconds(100), this, &EditorView::AdvanceOpening);
@@ -15730,7 +17808,7 @@ class EditorView : public OfficeEditor,
       if (first) {
         opening_layout_.reset();
         RebuildPages(std::move(measured));
-        DrawPage();
+        DrawPage(offset);
         Message(document_->blocks.empty() ? IDS_CROFFICE_EMPTY : 0);
       } else {
         ReflowWithPages(std::move(measured));
@@ -15748,7 +17826,7 @@ class EditorView : public OfficeEditor,
     }
     if (pages_.size() != published) {
       if (first) {
-        DrawPage();
+        DrawPage(offset);
         Message(0);
       } else {
         SetWordCanvasSize();
@@ -15905,7 +17983,9 @@ class EditorView : public OfficeEditor,
 
   void Reflow() { ReflowWithPages({}); }
 
-  void ReflowWithPages(std::vector<BlockPage> measured, bool refresh_layout = false) {
+  using WordEditRanges = std::map<size_t, std::vector<gfx::Range>>;
+  void ReflowWithPages(std::vector<BlockPage> measured, bool refresh_layout = false,
+                       const WordEditRanges* changed_paragraphs = nullptr) {
     if (!document_ || document_->format != "docx" || pages_.empty())
       return;
     const gfx::Rect visible = scroll_->GetVisibleRect();
@@ -15970,6 +18050,16 @@ class EditorView : public OfficeEditor,
     // Keep controls whose paragraph range is unchanged, including a live caret.
     for (auto it = live_pages_.begin(); it != live_pages_.end();) {
       size_t n = it->first;
+      // An ordinary body edit can preserve a page even after remeasurement.
+      // A run's formatting can change without changing its layout rectangles.
+      if (changed_paragraphs && !note_labels_changed_ && n < pages_.size() &&
+          !it->second->has_page_fields() && old_pages[n] == pages_[n] &&
+          std::ranges::none_of(pages_[n].pieces, [&](const auto& piece) {
+            return changed_paragraphs->contains(piece.block);
+          })) {
+        ++it;
+        continue;
+      }
       if (!refresh_layout && n < pages_.size() && old_pages[n].section == pages_[n].section && old_pages[n].number == pages_[n].number &&
           old_pages[n].first_in_section == pages_[n].first_in_section && old_pages[n].pieces == pages_[n].pieces &&
           old_pages[n].body_top == pages_[n].body_top && old_pages[n].body_bottom == pages_[n].body_bottom &&
@@ -16019,7 +18109,10 @@ class EditorView : public OfficeEditor,
       if (auto range = grid_->SelectedRange(); range && range->first != range->last)
         summary = grid_->SelectionStatus(*range);
     }
-    if (ai_undo_->GetVisible()) return;
+    if (document_ && GetFocusManager()) {
+      auto id = FormViewId(GetFocusManager()->GetFocusedView());
+      if (id && *id < document_->checkboxes.size()) summary = document_->checkboxes[*id].status_text;
+    }
     selection_status_->SetText(summary);
     selection_status_->SetTooltipText(summary);
   }
@@ -16115,7 +18208,7 @@ class EditorView : public OfficeEditor,
       list_layout = host->SetLayoutManager(std::make_unique<views::BoxLayout>(Orientation::kHorizontal));
     }
     auto* field = host->AddChildView(std::make_unique<ParagraphField>(
-        i, *document_, this, base::BindRepeating(&EditorView::QueueHistory, weak_.GetWeakPtr()),
+        i, *document_, pictures_.get(), this, base::BindRepeating(&EditorView::QueueHistory, weak_.GetWeakPtr(), false),
         base::BindRepeating(&EditorView::FollowTextLink, weak_.GetWeakPtr()),
         word ? WordInsets(*document_, i) : document_->format == "pptx" && document_->blocks[i].shape >= 0 ? gfx::Insets() : document_->format == "xlsx" ? gfx::Insets::VH(0, 2) : gfx::Insets::VH(4, 6), word, typing_,
         base::BindRepeating(&EditorView::FieldFocused, weak_.GetWeakPtr(), i, page)));
@@ -16128,6 +18221,8 @@ class EditorView : public OfficeEditor,
       field->SetReadOnly(true);
     }
     fields_[{i, page}] = field;
+    if (codex_selection_ && codex_selection_->revision == document_->revision() && codex_selection_->cursor.block == i)
+      field->SetCodexSelection(codex_selection_->cursor.selection);
     if (list_layout) {
       list_layout->SetFlexForView(field, 1);
       host->AddChildView(std::make_unique<CellListButton>(field, *document_, i, *rule,
@@ -16391,7 +18486,8 @@ class EditorView : public OfficeEditor,
         if (i == slide.first || block.shape != document_->blocks[i - 1].shape) align(block.shape, block.bounds.size());
       }
     }
-    for (const auto& guide : settings.visible_guides) {
+    auto guides = settings.guides.find(slide.section);
+    if (settings.show_guides && guides != settings.guides.end()) for (const auto& guide : *guides->second) {
       if (guide.horizontal) {
         for (float edge : {bounds.y(), bounds.CenterPoint().y(), bounds.bottom()}) adjust(guide.position - edge, best_y, dy);
       } else {
@@ -16474,14 +18570,22 @@ class EditorView : public OfficeEditor,
             if (frame.text_layout) frame.text_layout->set_inside_border_insets(insets);
           }
         }
-        frame.artwork->ShowFill({}, selected_shape_ == id);
       }
-      if (frame.artwork && document_->group_first_shape.contains(id))
-        frame.artwork->ShowFill({}, selected_shape_ == id);
-      const auto fill = document_->shape_fills.find(id);
-      if (frame.artwork && fill != document_->shape_fills.end())
-        frame.artwork->ShowFill(fill->second, selected_shape_ == id);
+      if (frame.artwork) {
+        const auto fill = document_->shape_fills.find(id);
+        frame.artwork->ShowFill(fill == document_->shape_fills.end() ? std::nullopt : fill->second, selected_shape_ == id);
+      }
     }
+  }
+
+  void CommitSlideTransform(SlideTransformEdit edit) {
+    if (!document_ || busy_ || script_running_ || close_pending_ || selected_shape_ != edit.shape) {
+      if (slide_selection_outline_) slide_selection_outline_->CancelTransform();
+      return;
+    }
+    DocumentEdits action;
+    action.slide_transform_edits.push_back(std::move(edit));
+    ApplyPackageAction(std::move(action), IDS_CROFFICE_SLIDE_EDIT_FAILED);
   }
 
   void SelectSlideShape(int shape) {
@@ -16498,6 +18602,12 @@ class EditorView : public OfficeEditor,
     typing_.cursor.reset();
     selected_shape_ = shape;
     RefreshSlideFills();
+    auto permissions = document_->transform_permissions.find(shape);
+    auto frame = slide_frames_.find(shape);
+    if (slide_selection_outline_ && permissions != document_->transform_permissions.end() && frame != slide_frames_.end()) {
+      slide_selection_outline_->ConfigureHandles(shape, permissions->second, frame->second.text,
+          base::BindRepeating(&EditorView::CommitSlideTransform, weak_.GetWeakPtr()));
+    }
     UpdateControls();
   }
 
@@ -16673,6 +18783,22 @@ class EditorView : public OfficeEditor,
     if (document_->SetCheckbox(id, value)) RefreshCheckbox(id);
   }
 
+  void MoveWordPicture(base::WeakPtr<OfficePictureView> picture, gfx::Point start, gfx::Point grid_origin,
+                       const std::string& id, gfx::Vector2d delta, bool commit) {
+    if (!picture || busy_ || !IsWordDocument()) return;
+    const auto& grid = document_->drawing_grid;
+    const auto target = delta.IsZero() ? start : grid.Snap(start + delta, grid_origin);
+    picture->SetPosition(commit ? start : target);
+    if (commit && start != target) CommitWordDrawingMove(id, target - start);
+  }
+
+  void CommitWordDrawingMove(const std::string& id, gfx::Vector2d delta) {
+    if (busy_ || !IsWordDocument()) return;
+    DocumentEdits change;
+    change.word_drawing_move.emplace(id, delta);
+    ApplyPackageAction(std::move(change), IDS_CROFFICE_SAVE_ERROR);
+  }
+
   void SelectWordChart(base::WeakPtr<OfficePictureView> view, std::shared_ptr<const OfficeChart> chart) {
     if (!view || view.get() == selected_word_chart_view_.get()) return;
     if (selected_word_chart_view_) selected_word_chart_view_->ShowSelection(false, {});
@@ -16734,7 +18860,7 @@ class EditorView : public OfficeEditor,
             base::BindRepeating(&EditorView::EditFormText, weak_.GetWeakPtr(), id),
             base::BindRepeating(&EditorView::TrackFormDraft, weak_.GetWeakPtr(), id),
             base::BindRepeating(&EditorView::NavigateCheckbox, weak_.GetWeakPtr(), id),
-            base::BindRepeating(&EditorView::History, weak_.GetWeakPtr()),
+            base::BindRepeating(&EditorView::History, weak_.GetWeakPtr(), false),
             base::BindRepeating(&EditorView::SelectFormEntry, weak_.GetWeakPtr(), id)));
         if (form) input->SetID(WordCheckboxButton::ViewId(id));
         input->SetReadOnly(!form || !form->CanFill(document_->filling_forms));
@@ -16869,7 +18995,7 @@ class EditorView : public OfficeEditor,
     return view;
   }
 
-  PageText* AddListMarker(WordPageView* sheet, views::View* host, const Block& block,
+  views::View* AddListMarker(WordPageView* sheet, views::View* host, const Block& block,
                           size_t page, int left, int top) {
     Block marker;
     marker.line = block.line;
@@ -16884,6 +19010,14 @@ class EditorView : public OfficeEditor,
     marker.runs.push_back(block.list_marker);
     auto rect = WordMarkerBounds(block);
     rect.Offset(left, top);
+    if (block.word_bullet_image) {
+      const auto& bullet = *block.word_bullet_image;
+      auto* picture = host->AddChildView(std::make_unique<OfficePictureView>(InlinePicture{bullet.part, bullet.size}, *pictures_));
+      picture->SetBulletSize(bullet.size);
+      picture->SetBoundsRect(rect);
+      picture->SetCanProcessEventsWithinSubtree(false);
+      return picture;
+    }
     auto* label = sheet->AddPageText(host, marker, pages_[page].number, PageCount(), references_);
     label->SetCanProcessEventsWithinSubtree(false);
     rect.set_height(label->HeightForWidth(std::max(1, rect.width())));
@@ -17112,7 +19246,7 @@ class EditorView : public OfficeEditor,
                 if (cell.cell_fill) frame->SetBackground(std::make_unique<WordShadingBackground>(*cell.cell_fill));
                 frame->SetBorder(std::make_unique<SheetCellBorder>(cell.cell_edges, gfx::Insets()));
                 frame->SetBounds(left, table.height, span, 0);
-                layout_cell = &table.layout.emplace_back(Table::Cell{frame, std::max(row, cell.merge_end_row), 0, cell.cell_alignment});
+                layout_cell = &table.layout.emplace_back(Table::Cell{frame, std::max(row, cell.merge_end_row), 0, cell.EffectiveCellAlignment()});
                 table.cells.push_back(frame);
               }
               gfx::Size size;
@@ -17120,8 +19254,8 @@ class EditorView : public OfficeEditor,
               used += spacing.top();
               const int cell_left = left + cell.cell_margins.left();
               int indent = WordSideIndent(cell, false);
-              if (cell.list_marker.text.empty()) indent += std::min(0, cell.first_indent);
-              if (layout_cell && !cell.list_marker.text.empty()) {
+              if (!cell.HasWordMarker()) indent += std::min(0, cell.first_indent);
+              if (layout_cell && cell.HasWordMarker()) {
                 auto* marker = AddListMarker(sheet, sheet, cell, page, cell_left, table.height + used);
                 table.cells.push_back(marker);
                 layout_cell->text.push_back(marker);
@@ -17166,12 +19300,12 @@ class EditorView : public OfficeEditor,
         for (const auto& object : original.floating_pictures) pictures.push_back({&object, height, {}});
       }
       height += spacing.top();
-      if (sheet && !block.list_marker.text.empty())
+      if (sheet && block.HasWordMarker())
         lines.push_back(AddListMarker(sheet, sheet, block, page, section.LeftMargin(number.value) + WordMirrorOffset(block, page), height));
       const int paragraph_top = height;
       if (block.position_tabs.empty()) {
         int inset = WordSideIndent(block, false);
-        if (block.list_marker.text.empty()) inset += std::min(0, block.first_indent);
+        if (!block.HasWordMarker()) inset += std::min(0, block.first_indent);
         int available = std::max(1, width - inset - WordSideIndent(block, true));
         gfx::Size size;
         auto* view = AddStorySpan(sheet, block, number, section, available, false, size);
@@ -17307,6 +19441,8 @@ class EditorView : public OfficeEditor,
     auto sheet = std::make_unique<WordPageView>(*document_,
         base::BindRepeating(&EditorView::FollowBookmark, weak_.GetWeakPtr()),
         base::BindRepeating(&EditorView::FieldResultFocused, weak_.GetWeakPtr()), pages_[page]);
+    sheet->SetDrawingGrid(!preview && show_word_grid_);
+    if (!preview && document_->snapshot) sheet->move_drawing = base::BindRepeating(&EditorView::CommitWordDrawingMove, weak_.GetWeakPtr());
     sheet->SetUseDefaultFillLayout(false);
     sheet->SetPaintToLayer();
     sheet->layer()->SetMasksToBounds(true);
@@ -17319,20 +19455,64 @@ class EditorView : public OfficeEditor,
     auto draw_pictures = [&](bool behind) {
       for (const auto& item : artwork) {
         const auto& object = document_->blocks[item.block].floating_pictures[item.index];
-        if (object.behind == behind) AddFloatingPicture(sheet.get(), object, item.bounds);
+        if (object.behind != behind) continue;
+        auto* view = AddFloatingPicture(sheet.get(), object, item.bounds);
+        auto* picture = views::AsViewClass<OfficePictureView>(view);
+        if (preview || !picture || object.move_id.empty() || !document_->snapshot) continue;
+        const auto& section = document_->word_sections[document_->blocks[item.block].section];
+        const auto grid_origin = document_->drawing_grid.Origin(section, layout.number.value);
+        picture->SetEditCallbacks(base::BindRepeating(&EditorView::SelectWordChart, weak_.GetWeakPtr(),
+            picture->GetWeakPtr(), object.image.chart), base::BindRepeating(&EditorView::MoveWordPicture,
+            weak_.GetWeakPtr(), picture->GetWeakPtr(), item.bounds.origin(), grid_origin, object.move_id), {}, false);
       }
     };
     draw_pictures(true);
+    struct TableViews {
+      raw_ptr<views::View> table = nullptr;
+      std::map<int, views::View*> rows;
+      std::map<std::pair<int, int>, views::View*> cells;
+    };
+    std::map<size_t, TableViews> accessible_tables;
     for (const auto& piece : pages_[page].pieces) {
       const size_t i = piece.block;
       const auto& block = document_->blocks[i];
       if (!piece.source_y && !piece.text_start && !block.polygons.empty()) sheet->AddArtwork(block, piece, pages_[page].textbox_height_changes);
       views::View* host = sheet.get();
+      auto alternative = document_->table_alternatives.find(block.formula_table);
+      if (block.row >= 0 && alternative != document_->table_alternatives.end()) {
+        auto add = [&](views::View* parent, ax::mojom::Role role) {
+          auto* view = parent->AddChildView(std::make_unique<views::View>());
+          view->SetUseDefaultFillLayout(false);
+          view->GetViewAccessibility().SetRole(role);
+          return view;
+        };
+        auto& group = accessible_tables[block.formula_table];
+        auto expand = [&](views::View* container, views::View* parent, gfx::Rect page_rect) {
+          auto bounds = views::View::ConvertRectToTarget(sheet.get(), parent, page_rect);
+          if (!container->bounds().IsEmpty()) bounds.Union(container->bounds());
+          auto shift = container->origin() - bounds.origin();
+          if (!shift.IsZero()) for (views::View* child : container->children()) child->SetPosition(child->origin() + shift);
+          container->SetBoundsRect(bounds);
+        };
+        if (!group.table) {
+          group.table = add(host, ax::mojom::Role::kTable);
+          if (!alternative->second.name.empty()) group.table->GetViewAccessibility().SetName(alternative->second.name);
+          if (!alternative->second.description.empty()) group.table->GetViewAccessibility().SetDescription(alternative->second.description);
+        }
+        expand(group.table, host, piece.bounds);
+        auto& row = group.rows[block.row];
+        if (!row) row = add(group.table, ax::mojom::Role::kRow);
+        expand(row, group.table, piece.bounds);
+        auto& cell = group.cells[{block.row, block.column}];
+        if (!cell) cell = add(row, ax::mojom::Role::kCell);
+        expand(cell, row, piece.bounds);
+        host = cell;
+      }
       const bool extend = block.floating_text || (block.hang_punctuation && block.cell_direction == Block::CellDirection::kHorizontal);
       const int left_extra = extend ? metrics_[i].overflow_left : 0;
       const int right_extra = extend ? metrics_[i].overflow_right : 0;
       const auto extra = gfx::Insets::TLBR(0, left_extra, 0, right_extra);
-      gfx::Rect bounds = piece.bounds;
+      gfx::Rect bounds = views::View::ConvertRectToTarget(sheet.get(), host, piece.bounds);
       bounds.Inset(-extra);
       if (piece.textbox_orientation) {
         host = sheet->AddChildView(std::make_unique<views::View>());
@@ -17345,7 +19525,18 @@ class EditorView : public OfficeEditor,
         host->SetTransform(transform);
         bounds = gfx::Rect(bounds.size());
       }
-      if (piece.source_y || piece.bounds.height() < piece.source_height) {
+      if (piece.vertical_section) {
+        auto* column = host->AddChildView(std::make_unique<views::View>());
+        column->SetUseDefaultFillLayout(false);
+        column->SetBounds(bounds.x(), bounds.y(), bounds.height(), bounds.width());
+        gfx::Transform turn;
+        turn.Translate(bounds.width(), 0);
+        turn.Rotate(90);
+        column->SetTransform(turn);
+        bounds = gfx::Rect(column->size());
+        host = column;
+      }
+      if (piece.source_y || (piece.vertical_section ? bounds.height() : piece.bounds.height()) < piece.source_height) {
         host = host->AddChildView(std::make_unique<views::View>());
         host->SetUseDefaultFillLayout(false);
         host->SetBoundsRect(bounds);
@@ -17405,12 +19596,12 @@ class EditorView : public OfficeEditor,
           auto it = metrics_[i].field_values.find(display.runs[r].origin);
           if (it != metrics_[i].field_values.end()) metrics.field_values[r] = it->second;
         }
-        MeasureInlineParagraph(display, insets, vertical_cell ? bounds.width() : piece.bounds.width(), sec.paper_height - sec.margin_top - sec.margin_bottom, metrics);
+        MeasureInlineParagraph(display, insets, (vertical_cell || piece.vertical_section) ? bounds.width() : piece.bounds.width(), sec.paper_height - sec.margin_top - sec.margin_bottom, metrics);
         sheet->TrackPageFields(display);
         view = AddInlineParagraph(host, display, metrics, gfx::Rect(-left_extra, 0, bounds.width(), bounds.height()));
       } else if (!slice && block.UsesInlineLayout()) {
         sheet->TrackPageFields(block);
-        view = AddInlineParagraph(host, block, metrics_[i], vertical_cell ? bounds :
+        view = AddInlineParagraph(host, block, metrics_[i], (vertical_cell || piece.vertical_section) ? bounds :
             gfx::Rect(-left_extra, piece.source_y, bounds.width(), piece.bounds.height()));
       } else if (preview || (block.floating_text && (!piece.textbox_frame || !block.editable)) || std::ranges::any_of(block.runs, [&](const Run& r) { return !r.field_code.empty() && (!block.editable || !r.word_field_cache); })) {
         auto number = pages_[page].number;
@@ -17424,7 +19615,7 @@ class EditorView : public OfficeEditor,
       } else {
         auto* field = AddField(host, i, page, true);
         if (display.adjust_right_indent && display.word_grid.character_pitch > 0) {
-          const int available = piece.bounds.width() - insets.width();
+          const int available = (piece.vertical_section ? bounds.width() : piece.bounds.width()) - insets.width();
           insets.set_right(insets.right() + available - WordGridTextWidth(available, display.word_grid.character_pitch));
           field->SetBorder(views::CreateEmptyBorder(insets));
         }
@@ -17472,7 +19663,7 @@ class EditorView : public OfficeEditor,
         AddBarTabs(host, block, area);
       }
       if (!preview && block.note_address) AddWordNoteEditor(host, block, NoteKind::kEndnote, bounds);
-      if (!piece.source_y && !piece.text_start && !block.list_marker.text.empty())
+      if (!piece.source_y && !piece.text_start && block.HasWordMarker())
         AddListMarker(sheet.get(), host, block, page, host == sheet.get() ? piece.bounds.x() : bounds.x(), bounds.y() + WordInsets(*document_, i).top());
     }
     if (!pages_[page].cell_borders.empty())
@@ -17552,12 +19743,19 @@ class EditorView : public OfficeEditor,
   }
   enum class SlideDisplay { kEditor, kThumbnail, kPlayback, kDiagram };
 
-  void AddSlideColumns(views::View* box, size_t first, base::span<const Block> body,
+  void AddSlideColumns(const OfficeDocument& source, views::View* box, size_t first, base::span<const Block> body,
                        SlideDisplay display = SlideDisplay::kEditor) {
     const bool thumbnail = display != SlideDisplay::kEditor;
     const bool playing = display == SlideDisplay::kPlayback;
     const auto& shape = body.front();
-    const auto area = box->GetLocalBounds();
+    const bool allow_overflow = shape.slide_vertical_overflow == TextOverflow::kOverflow &&
+                                !shape.fit_shape_to_text && !shape.slide_table_cell;
+    const bool rotated = shape.slide_direction != Block::TextDirection::kHorizontal &&
+                         shape.slide_direction != Block::TextDirection::kOther;
+    gfx::Rect inside(shape.bounds.size());
+    inside.Inset(source.SlideTextInsets(shape, shape.bounds.size()));
+    auto area = box->GetLocalBounds();
+    if (allow_overflow) area.set_height(rotated ? inside.width() : inside.height());
     int columns = std::clamp(shape.slide_columns, 1, std::max(1, area.width()));
     int gap = columns > 1 ? std::min(shape.slide_column_gap, (area.width() - columns) / (columns - 1)) : 0;
     const int stripe_width = std::max(1, (area.width() - (columns - 1) * gap) / columns);
@@ -17578,6 +19776,14 @@ class EditorView : public OfficeEditor,
       }
       if (shape.wrap_text_in_shape) width = std::min(width, stripe_width);
     }
+    struct Tail {
+      views::View* view;
+      size_t paragraph, from, line_start, end;
+      int height;
+    };
+    std::optional<Tail> last_visible;
+    bool truncated = false;
+    const bool ellipsis = !shape.fit_shape_to_text && shape.slide_vertical_overflow == TextOverflow::kEllipsis;
     int column = 0, y = 0;
     std::vector<std::pair<views::View*, int>> positioned;
     std::vector<int> heights(columns);
@@ -17615,7 +19821,7 @@ class EditorView : public OfficeEditor,
         }
         y += before;
         size_t end = line + 1;
-        while (end < count && (column + 1 == columns || y + line_y(end + 1) - line_y(line) <= area.height())) ++end;
+        while (shape.slide_direction != Block::TextDirection::kWordArt && end < count && (column + 1 == columns || y + line_y(end + 1) - line_y(line) <= area.height())) ++end;
         int stripe = shape.slide_rtl_columns ? columns - 1 - column : column;
         const int x = area.x() + stripe * (stripe_width + gap) + (stripe_width - width) / 2;
         const int height = std::max(1, line_y(end) - line_y(line));
@@ -17625,7 +19831,7 @@ class EditorView : public OfficeEditor,
         if (thumbnail) {
           fragment = box->AddChildView(std::make_unique<views::View>());
           fragment->SetUseDefaultFillLayout(false);
-          auto* text = fragment->AddChildView(std::make_unique<SlideParagraphView>(block, base::RepeatingClosure(), PlaybackLink(playing), retained));
+          auto* text = fragment->AddChildView(std::make_unique<SlideParagraphView>(block, pictures_.get(), base::RepeatingClosure(), PlaybackLink(playing), retained));
           text->SetBounds(0, -line_y(line), text_width, full);
           ApplySlideAnimations(text, block.section, block.shape, first + p - block.slide_body, playing, true);
         } else {
@@ -17642,7 +19848,20 @@ class EditorView : public OfficeEditor,
         fragment->SetBounds(x + (rtl ? trail : indent), area.y() + y, text_width, height);
         ApplySlideAnimations(fragment, block.section, block.shape, first + p - block.slide_body, playing);
         positioned.emplace_back(fragment, column);
-        if (!line && bullet) {
+        bool visible_line = true;
+        if (ellipsis) {
+          size_t fits = line;
+          while (fits < end && y + line_y(fits + 1) - line_y(line) <= area.height()) ++fits;
+          truncated |= column + 1 == columns && fits < end;
+          visible_line = fits > line;
+          if (visible_line) {
+            last_visible = Tail{fragment, p, from, render->GetTextIndexOfLine(fits - 1),
+                fits == count ? render->text().size() : render->GetTextIndexOfLine(fits),
+                line_y(fits) - line_y(line)};
+          } else if (thumbnail) fragment->SetVisible(false);
+          else views::AsViewClass<ParagraphField>(fragment)->SetOverflowPreview(std::make_unique<views::View>());
+        }
+        if (!line && bullet && visible_line) {
           views::View* mark;
           if (block.slide_bullet_image) mark = AddPictureMarker(box, block, 0);
           else {
@@ -17657,15 +19876,78 @@ class EditorView : public OfficeEditor,
         }
         y += !line && block.slide_bullet_image ? std::max(marker_size.height(), height) : height;
         line = end;
-        if (line < count) { heights[column] = y; ++column; y = 0; }
+        if (line < count && column + 1 < columns && y + line_y(line + 1) - line_y(line) > area.height()) { heights[column] = y; ++column; y = 0; }
       }
       y += spacing.bottom();
       heights[column] = y;
     }
+    int overflow_before = 0;
+    if (allow_overflow) {
+      const int extra = std::max(0, *std::ranges::max_element(heights) - area.height());
+      if (shape.cell_alignment == Block::CellAlignment::kCenter) overflow_before = extra / 2;
+      if (shape.cell_alignment == Block::CellAlignment::kBottom) overflow_before = extra;
+      // Keep the artwork and its transform fixed. Only the text view grows,
+      // measured from the authored frame again after every edit.
+      const bool clockwise = rotated && shape.slide_direction != Block::TextDirection::kCounterclockwise;
+      const int left = rotated ? (clockwise ? extra - overflow_before : overflow_before) : 0;
+      auto transform = SlideTextTransform(source, shape, shape.bounds.size());
+      transform.Translate(-left, rotated ? 0 : -overflow_before);
+      auto* frame = box->parent();
+      frame->SetSize(gfx::Size(shape.bounds.width() + (rotated ? extra : 0),
+                               shape.bounds.height() + (rotated ? 0 : extra)));
+      frame->SetTransform(transform);
+      box->SetBounds(inside.x() + (clockwise ? extra : 0), inside.y(), area.width(), area.height() + extra);
+    }
+    if (truncated && last_visible) {
+      const auto& tail = *last_visible;
+      const auto& block = body[tail.paragraph];
+      const auto text = block.Text();
+      size_t end = tail.end;
+      while (end > tail.line_start && (text[end - 1] == u'\n' || text[end - 1] == u'\r')) --end;
+      auto shortened = [&](size_t cut) {
+        auto part = std::make_shared<Block>(WordFragment(block, tail.from, cut));
+        part->shape = block.shape;
+        part->mark = block.mark;
+        part->runs.back().text += u'…';
+        return part;
+      };
+      std::vector<size_t> cuts{tail.line_start};
+      base::i18n::BreakIterator chars(std::u16string_view(text).substr(tail.line_start, end - tail.line_start),
+                                     base::i18n::BreakIterator::BREAK_CHARACTER);
+      if (chars.Init()) while (chars.Advance()) cuts.push_back(tail.line_start + chars.pos());
+      const int available = tail.view->width();
+      auto fits = [&](size_t cut) {
+        auto part = shortened(cut);
+        auto render = gfx::RenderText::CreateRenderText();
+        render->SetFontList(BlockFont(*part));
+        render->SetMultiline(true);
+        render->SetWordWrapBehavior(gfx::WRAP_LONG_WORDS);
+        render->SetDisplayRect(gfx::Rect(available, 100000));
+        render->SetText(part->Text());
+        StyleRuns(render.get(), *part, part->runs);
+        const auto size = render->GetStringSize();
+        return size.height() <= tail.height && size.width() <= available;
+      };
+      auto it = std::partition_point(cuts.begin(), cuts.end(), fits);
+      auto preview = shortened(it == cuts.begin() ? cuts.front() : *std::prev(it));
+      if (thumbnail) {
+        auto* text_view = views::AsViewClass<SlideParagraphView>(tail.view->children().front());
+        text_view->DisplayFragment(preview, pictures_.get());
+        text_view->SetBounds(0, 0, available, tail.height);
+      } else {
+        auto view = std::make_unique<SlideParagraphView>(*preview, pictures_.get(), base::RepeatingClosure(), SlideParagraphView::Follow(), preview);
+        view->SetBounds(0, 0, available, tail.height);
+        views::AsViewClass<ParagraphField>(tail.view)->SetOverflowPreview(std::move(view));
+      }
+    }
     for (auto [view, col] : positioned) {
-      int offset = std::max(0, area.height() - heights[col]);
+      int offset = area.height() - heights[col];
+      if (!allow_overflow) offset = std::max(0, offset);
       if (shape.cell_alignment == Block::CellAlignment::kCenter) offset /= 2;
-      if (shape.cell_alignment != Block::CellAlignment::kTop) view->SetY(view->y() + offset);
+      if (shape.cell_alignment != Block::CellAlignment::kTop) view->SetY(view->y() + overflow_before + offset);
+      // The clockwise flow already puts its first line at the right edge.
+      if (shape.slide_direction == Block::TextDirection::kWordArt)
+        view->SetY(area.y() + area.bottom() - view->bounds().bottom());
     }
   }
 
@@ -17686,7 +19968,7 @@ class EditorView : public OfficeEditor,
     for (size_t i = first; i < first + body.size(); ++i) fields_.erase({i, page});
     fragments_.erase(fragments_.lower_bound({first, page, 0}), fragments_.lower_bound({first + body.size(), page, 0}));
     box->RemoveAllChildViews();
-    AddSlideColumns(box, first, body);
+    AddSlideColumns(*document_, box, first, body);
     if (restore) {
       auto* next = WordFieldAt(index, page, character);
       next->RequestFocus();
@@ -17770,7 +20052,8 @@ class EditorView : public OfficeEditor,
     return CreateSlide(*document_, pages_[index], SlideDisplay::kThumbnail);
   }
 
-  std::unique_ptr<views::View> CreateSlide(const OfficeDocument& source, const BlockPage& page, SlideDisplay display) {
+  std::unique_ptr<views::View> CreateSlide(const OfficeDocument& source, const BlockPage& page, SlideDisplay display,
+      OfficeDocument::SlidePrintColor print = OfficeDocument::SlidePrintColor::kColor) {
     const bool thumbnail = display != SlideDisplay::kEditor;
     const bool playing = display == SlideDisplay::kPlayback;
     const bool retain_for_thumbnail = display == SlideDisplay::kThumbnail;
@@ -17778,6 +20061,8 @@ class EditorView : public OfficeEditor,
     double slide_scale = view_scale_;
     if (playing) slide_scale = std::max(1., double(playback_window_->GetWindowBoundsInScreen().width()) / source.paper_width);
     else if (thumbnail) slide_scale = SlideThumbnailScale({source.paper_width, source.paper_height}, kMaxSlidePaneWidth);
+    auto hover_outline = thumbnail ? nullptr : std::make_unique<SlideObjectOutline>(slide_scale);
+    auto selection_outline = thumbnail ? nullptr : std::make_unique<SlideObjectOutline>(slide_scale);
     auto shape_scale = [&](int id) {
       const auto& matrix = source.slide_transforms.at(id);
       return std::max(std::hypot(matrix.rc(0, 0), matrix.rc(1, 0)), std::hypot(matrix.rc(0, 1), matrix.rc(1, 1)));
@@ -17799,7 +20084,12 @@ class EditorView : public OfficeEditor,
     slide->SetMirrored(false);
     if (page.section < source.slide_backgrounds.size()) {
       const auto& background = source.slide_backgrounds.at(page.section);
-      slide->SetBackground(std::make_unique<SlidePageBackground>(background));
+      auto* backdrop = slide.get();
+      if (print != OfficeDocument::SlidePrintColor::kColor && !source.slide_bw_modes.empty()) {
+        backdrop = slide->AddChildView(std::make_unique<views::View>());
+        backdrop->SetBounds(0, 0, source.paper_width, source.paper_height);
+      }
+      backdrop->SetBackground(std::make_unique<SlidePageBackground>(background));
       if (background.image.picture) {
         auto* image = slide->AddChildView(std::make_unique<OfficePictureView>(*background.image.picture, *pictures_, background.image.tile));
         image->SetVectorScale(slide_scale);
@@ -17813,12 +20103,12 @@ class EditorView : public OfficeEditor,
     auto add_paragraph = [&](views::View* host, size_t index) -> views::View* {
       const auto& block = source.blocks[index];
       if (thumbnail || (block.slide_fixed && block.link_targets.empty()))
-        return host->AddChildView(std::make_unique<SlideParagraphView>(block, base::RepeatingClosure(), PlaybackLink(playing),
+        return host->AddChildView(std::make_unique<SlideParagraphView>(block, pictures_.get(), base::RepeatingClosure(), PlaybackLink(playing),
             retain_for_thumbnail ? std::make_shared<const Block>(block) : nullptr));
       if (!block.link_targets.empty())
         return AddField(host, index, page_, false);
       if (page.end - page.first > 64) {
-        auto* view = host->AddChildView(std::make_unique<SlideParagraphView>(source.blocks[index],
+        auto* view = host->AddChildView(std::make_unique<SlideParagraphView>(source.blocks[index], pictures_.get(),
             base::BindRepeating(&EditorView::ActivateSlideField, weak_.GetWeakPtr(), index)));
         slide_hosts_[index] = view;
         return view;
@@ -17859,8 +20149,10 @@ class EditorView : public OfficeEditor,
           base::RepeatingClosure select;
           if (!thumbnail && (fill != source.shape_fills.end() || item.group_frame || (item.chart && !item.chart->embedded_workbook.empty()) || source.connector_bends.contains(item.shape)))
             select = base::BindRepeating(&EditorView::SelectSlideShape, weak_.GetWeakPtr(), item.shape);
+          const bool selectable = !select.is_null();
           auto* view = slide->AddChildView(std::make_unique<SlideGeometryView>(item, *pictures_, std::move(select), retain_for_thumbnail,
               page.section < source.slide_backgrounds.size() ? &source.slide_backgrounds[page.section] : nullptr));
+          if (selectable) view->SetSlideOutlines(*hover_outline, *selection_outline, view->Padding());
           if (!thumbnail && source.shape_offsets.contains(item.shape)) {
             view->SetMoveCallback(base::BindRepeating(&EditorView::DragSlideShape, weak_.GetWeakPtr(), item.shape));
           }
@@ -17893,6 +20185,7 @@ class EditorView : public OfficeEditor,
         auto* view = slide->AddChildView(std::make_unique<OfficePictureView>(picture.image, *pictures_, picture.tile));
         const int pad = view->SetSlidePicture(picture);
         if (!thumbnail && source.picture_edits.contains(picture.shape)) {
+          view->SetSlideOutlines(*hover_outline, *selection_outline, pad);
           const auto& edit = source.picture_edits.at(picture.shape);
           base::RepeatingCallback<void(gfx::Vector2d, bool)> move;
           base::RepeatingCallback<void(gfx::Size)> resize;
@@ -17931,8 +20224,9 @@ class EditorView : public OfficeEditor,
     };
     for (size_t i = page.first; i < page.end; ++i) {
       const auto& block = source.blocks[i];
-      if (&source == document_.get() && block.normal_autofit_scale &&
-          (i == page.first || source.blocks[i - 1].slide_body != block.slide_body))
+      if (&source == document_.get() && (i == page.first || source.blocks[i - 1].slide_body != block.slide_body) &&
+          (block.normal_autofit_scale || std::ranges::any_of(SlideBodyAt(source, i),
+              [](const Block& p) { return p.diagram_minimum_scale.has_value(); })))
         FitSlideText(*document_, i);
       views::View* host = slide.get();
       if (block.shape >= 0) {
@@ -17956,14 +20250,15 @@ class EditorView : public OfficeEditor,
           ApplySlideAnimations(box, page.section, block.shape, OfficeDocument::kWholeShape, playing);
           if (block.slide_table_cell) {
             const auto& style = source.slide_cells.at(block.shape);
-            if (style.brush) box->SetBackground(std::make_unique<SlidePageBackground>(*style.brush));
+            if (style.picture) box->SetBackground(std::make_unique<SlideCellPictureBackground>(*style.picture, *pictures_, box));
+            else if (style.brush) box->SetBackground(std::make_unique<SlidePageBackground>(*style.brush));
             else if (style.fill) box->SetBackground(views::CreateSolidBackground(*style.fill));
             box->SetBorder(std::make_unique<SlideCellBorder>(style));
           }
           const bool horizontal = block.slide_direction == Block::TextDirection::kHorizontal;
           const bool vertical = !horizontal && block.slide_direction != Block::TextDirection::kOther;
           const bool columns = horizontal && block.slide_columns > 1 && !block.fit_shape_to_text && !block.slide_table_cell;
-          if (columns || vertical || block.slide_anchor_center) {
+          if (columns || vertical || block.slide_anchor_center || (block.slide_vertical_overflow && !block.fit_shape_to_text)) {
             box->SetMirrored(false);
             box->SetUseDefaultFillLayout(false);
             box->SetPaintToLayer();
@@ -17975,6 +20270,11 @@ class EditorView : public OfficeEditor,
             area.Inset(source.SlideTextInsets(block, block.bounds.size()));
             auto* flow = box->AddChildView(std::make_unique<views::View>());
             flow->SetMirrored(false);
+            if (block.slide_vertical_overflow && *block.slide_vertical_overflow != TextOverflow::kOverflow) {
+              flow->SetPaintToLayer();
+              flow->layer()->SetMasksToBounds(true);
+              flow->layer()->SetFillsBoundsOpaquely(false);
+            }
             flow->SetUseDefaultFillLayout(false);
             if (!vertical) frames[block.shape].centered_flow = flow;
             if (vertical) {
@@ -17993,7 +20293,7 @@ class EditorView : public OfficeEditor,
               SizeSlideFrame(source, i, frames[block.shape]);
             }
             auto body = SlideBodyAt(source, i);
-            AddSlideColumns(flow, i, body, display);
+            AddSlideColumns(source, flow, i, body, display);
             i += body.size() - 1;
             continue;
           }
@@ -18062,12 +20362,41 @@ class EditorView : public OfficeEditor,
     }
     add_artwork(std::numeric_limits<int>::max());
     for (const auto& [id, frame] : frames) {
+      if (playing) {
+        auto info = source.slide_shapes.find(id);
+        if (info != source.slide_shapes.end())
+          views::AsViewClass<SlidePlayback>(playback_surface_.view())->RegisterMorphObject(
+              info->second, frame.artwork.get(), frame.picture.get(), frame.text.get());
+      }
       auto connection = source.slide_connections.find(id);
       if (frame.artwork && connection != source.slide_connections.end() &&
           (source.fitted_slide_sizes.contains(connection->second.start_shape) || source.fitted_slide_sizes.contains(connection->second.end_shape)))
         frame.artwork->PositionConnector(source, connection->second);
     }
+    if (print != OfficeDocument::SlidePrintColor::kColor) {
+      if (source.slide_bw_modes.empty()) ApplySlidePrintMode(slide.get(), print);
+      else {
+        std::map<views::View*, std::string_view> overrides;
+        for (const auto& [shape, frame] : frames) {
+          auto mode = source.slide_bw_modes.find(shape);
+          if (mode == source.slide_bw_modes.end()) {
+            auto cell = source.slide_cells.find(shape);
+            if (cell != source.slide_cells.end()) mode = source.slide_bw_modes.find(cell->second.frame_shape);
+          }
+          if (mode == source.slide_bw_modes.end()) continue;
+          if (frame.text) overrides[frame.text.get()] = UsesPrintOutline(mode->second) ?
+              (mode->second == "grayWhite" ? "gray" : "black") : std::string_view(mode->second);
+          if (frame.artwork) overrides[frame.artwork.get()] = frame.artwork->SetPrintOutline(mode->second) ?
+              std::string_view("clr") : std::string_view(mode->second);
+          if (frame.picture) overrides[frame.picture.get()] = mode->second;
+        }
+        for (views::View* child : slide->children()) ApplySlidePrintMode(child, print, overrides[child]);
+      }
+    }
     if (thumbnail) return slide;
+    slide_mention_outline_ = slide->AddChildView(std::make_unique<SlideObjectOutline>(slide_scale))->GetWeakPtr();
+    slide_hover_outline_ = slide->AddChildView(std::move(hover_outline))->GetWeakPtr();
+    slide_selection_outline_ = slide->AddChildView(std::move(selection_outline))->GetWeakPtr();
     if (auto found = source.slide_comments.find(page.section); found != source.slide_comments.end()) {
       for (const auto& note : found->second) {
         auto* button = slide->AddChildView(views::CreateVectorImageButtonWithNativeTheme(
@@ -18089,13 +20418,15 @@ class EditorView : public OfficeEditor,
       }
     }
     for (auto& [shape, frame] : frames) frame.display_offset = source.SlideOffset(shape, source.shape_offsets);
-    if (!source.slide_view.visible_guides.empty()) {
+    if (auto it = source.slide_view.guides.find(page.section); it != source.slide_view.guides.end()) {
       auto* guides = slide->AddChildView(std::make_unique<views::View>());
       guides->SetCanProcessEventsWithinSubtree(false);
       guides->GetViewAccessibility().SetIsIgnored(true);
       guides->SetPaintToLayer();
       guides->layer()->SetFillsBoundsOpaquely(false);
-      guides->SetBackground(std::make_unique<SlideGuideBackground>(source.slide_view));
+      guides->SetBackground(std::make_unique<SlideGuideBackground>(it->second));
+      guides->SetVisible(source.slide_view.show_guides);
+      guide_overlay_.SetView(guides);
       guides->SetBounds(0, 0, source.paper_width, source.paper_height);
     }
     auto prefetch_slide = [&](size_t index) {
@@ -18302,6 +20633,29 @@ class EditorView : public OfficeEditor,
       OpenOfficeLink(name.substr(1));
       return;
     }
+    if (name.starts_with(kWordPercentLink)) {
+      unsigned percent;
+      if (!base::StringToUint(std::string_view(name).substr(1), &percent) || percent > 100 || !FinishComposition()) return;
+      if (opening_layout_) Reflow();
+      auto length = [](const Block& block) {
+        size_t count = 0;
+        for (const auto& run : block.runs) count += run.text.size();
+        return count;
+      };
+      uint64_t total = document_->blocks.size() - 1;
+      for (const auto& block : document_->blocks) total += length(block);
+      uint64_t position = total * percent / 100;
+      for (size_t i = 0; i < document_->blocks.size(); ++i) {
+        const size_t chars = length(document_->blocks[i]);
+        if (position <= chars) {
+          typing_.cursor.reset();
+          RevealWordOffset(i, position, position);
+          return;
+        }
+        position -= chars + 1;
+      }
+      return;
+    }
     auto found = document_->bookmarks.find(name);
     if (found == document_->bookmarks.end() && !name.empty()) return;
     const Bookmark mark = found == document_->bookmarks.end() ? Bookmark{0, 0} : found->second;
@@ -18313,16 +20667,22 @@ class EditorView : public OfficeEditor,
   }
 
   void RevealWordPosition(size_t block, Bookmark mark) {
-    const size_t page = PageForBlock(block, BookmarkOffset({block, mark.first_run}));
+    const size_t offset = BookmarkOffset({block, mark.first_run});
+    const size_t caret = mark.block == document_->blocks[block].source_index ? offset :
+        BookmarkOffset({block, document_->blocks[block].original.size()});
+    RevealWordOffset(block, offset, caret);
+  }
+
+  void RevealWordOffset(size_t block, size_t offset, size_t caret) {
+    const size_t page = PageForBlock(block, offset);
     EnsureWordPage(page);
     auto* sheet = live_pages_.at(page).get();
     sheet->DeprecatedLayoutImmediately();
     views::View* target;
     gfx::Rect local;
-    if (auto* field = WordFieldAt(block, page, BookmarkOffset({block, mark.first_run}))) {
+    if (auto* field = WordFieldAt(block, page, offset)) {
       target = field;
-      const size_t first_run = mark.block == document_->blocks[block].source_index ? mark.first_run : document_->blocks[block].original.size();
-      local = field->MoveToBookmark(first_run);
+      local = field->MoveToWordOffset(caret);
       active_ = block;
       active_page_ = page;
     } else {
@@ -18526,6 +20886,8 @@ class EditorView : public OfficeEditor,
       scroll_->ScrollToOffset(offset);
       visible = scroll_->GetVisibleRect();
     }
+    const size_t current = CurrentWordPage(visible);
+    const bool needs_format_target = !active_ && !live_pages_.contains(current);
     const size_t first = PageAt(visible.y());
     const size_t begin = first > 0 ? first - 1 : 0;
     const size_t end = std::min(pages_.size(), PageAt(visible.bottom()) + 2);
@@ -18549,18 +20911,28 @@ class EditorView : public OfficeEditor,
     for (size_t i = first; i <= last; ++i) EnsureWordPage(i);
     if (begin < first) EnsureWordPage(begin);
     if (last + 1 < end) EnsureWordPage(last + 1);
-    const size_t current = CurrentWordPage(visible);
     if (page_ != current) {
       page_ = current;
       UpdatePosition();
-    }
+      codex_panel_->RefreshObjectCandidates();
+      if (!active_) UpdateControls();
+    } else if (needs_format_target) UpdateControls();
   }
 
   void UpdateSheetScrollBar() {
     if (sheets_) sheets_->Sync(grid_ ? grid_->SheetRTL() : base::i18n::IsRTL());
   }
 
-  void DrawPage() {
+  void RestoreWordScrollOffset(gfx::PointF offset) {
+    scroll_->DeprecatedLayoutImmediately();
+    const auto viewport = scroll_->GetVisibleRect();
+    offset.SetToMin(gfx::PointF(std::max(0, scroll_->contents()->width() - viewport.width()),
+                                std::max(0, scroll_->contents()->height() - viewport.height())));
+    offset.SetToMax(gfx::PointF());
+    if (offset != scroll_->CurrentOffset()) scroll_->ScrollToOffset(offset);
+  }
+
+  void DrawPage(std::optional<gfx::PointF> word_offset = {}) {
     if (document_->format == "pptx" && page_ < pages_.size() && shown_slide_ != page_) {
       previous_slide_ = shown_slide_;
       shown_slide_ = page_;
@@ -18579,13 +20951,16 @@ class EditorView : public OfficeEditor,
       canvas->SetUseDefaultFillLayout(false);
       scroll_->SetContents(std::move(canvas));
       SetWordCanvasSize();
+      if (word_offset) RestoreWordScrollOffset(*word_offset);
       SyncWordViewport();
     } else {
       if (document_->format == "xlsx" && page_ < pages_.size()) {
         manual_scale_ = view_scale_ = document_->worksheet_styles[pages_[page_].section].zoom_percent / 100.;
       }
       auto sheet = std::make_unique<ScaledSheet>(
-          pages_.empty() ? std::make_unique<views::View>() : CreateSheet(pages_[page_]),
+          pages_.empty() || (document_->format == "pptx" && active_slide_view_ == "sldSorterView") ?
+              std::make_unique<views::View>() :
+              document_->format == "pptx" && active_slide_view_ == "notesView" ? CreateNotesPage(page_, false) : CreateSheet(pages_[page_]),
           document_->format == "pptx" && !document_->slide_view.fit ? document_->slide_view.origin : std::nullopt);
       scaled_sheet_ = nullptr;
       scaled_sheet_ = scroll_->SetContents(std::move(sheet));
@@ -18601,6 +20976,7 @@ class EditorView : public OfficeEditor,
     }
     UpdatePosition();
     UpdateControls();
+    codex_panel_->RefreshObjectCandidates();
   }
 
   size_t RequestedPage() const {
@@ -18956,7 +21332,7 @@ class EditorView : public OfficeEditor,
       if (!CanUseCheckbox(id)) return false;
       const auto& form = document_->checkboxes[id];
       std::string iso;
-      auto value = form.choices->FormatInput(text, form.choices->date_picker ? &iso : nullptr);
+      auto value = form.choices->FormatInput(text, form.choices->date_picker ? &iso : nullptr, nullptr, true);
       if (!value || !form.choices->AcceptsText(form.current.text, *value)) {
         FocusFormField(id);
         return false;
@@ -18982,13 +21358,9 @@ class EditorView : public OfficeEditor,
     return true;
   }
 
-  void QueueHistory(bool redo) {
-    if (codex_panel_->input()->HasFocus()) {
-      codex_panel_->EditInputHistory(redo);
-      return;
-    }
+  void QueueHistory(bool keep_word_viewport, bool redo) {
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE, base::BindOnce(&EditorView::History, weak_.GetWeakPtr(), redo));
+        FROM_HERE, base::BindOnce(&EditorView::History, weak_.GetWeakPtr(), keep_word_viewport, redo));
   }
 
   void DetachParagraphViews() {
@@ -19233,7 +21605,7 @@ class EditorView : public OfficeEditor,
       if (next) {
         next->opening_sheet = page;
         sheet->GetWidget()->Close();
-        ContentsUpdated(IDS_CROFFICE_SAVE_ERROR, {}, {}, false, std::move(next));
+        ContentsUpdated(IDS_CROFFICE_SAVE_ERROR, {}, {}, false, nullptr, std::move(next));
         return;
       } else {
         sheet->Message(IDS_CROFFICE_SAVE_ERROR);
@@ -19301,9 +21673,21 @@ class EditorView : public OfficeEditor,
     CancelCodex();
     ++script_epoch_;
     UpdateControls();
+    auto done = base::BindOnce(&EditorView::ContentsUpdated, weak_.GetWeakPtr(), failure, restore, chapter, reordered_slides, nullptr);
+    if (!action.slide_transform_edits.empty()) {
+      done = base::BindOnce([](base::WeakPtr<EditorView> editor, int shape, size_t page, decltype(done) finish,
+                               std::unique_ptr<OfficeDocument> next) {
+        if (!editor) return;
+        const bool reselect = next && next->snapshot && editor->page_ == page && editor->selected_shape_ == shape;
+        if (editor->slide_selection_outline_) editor->slide_selection_outline_->CancelTransform();
+        std::move(finish).Run(std::move(next));
+        if (editor && reselect && editor->page_ == page && editor->slide_frames_.contains(shape))
+          editor->SelectSlideShape(shape);
+      }, weak_.GetWeakPtr(), action.slide_transform_edits.front().shape, page_, std::move(done));
+    }
     base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
         base::BindOnce(&OfficeDocument::ApplyPackageAction, document_->snapshot, std::move(changes), std::move(action)),
-        base::BindOnce(&EditorView::ContentsUpdated, weak_.GetWeakPtr(), failure, restore, chapter, reordered_slides));
+        std::move(done));
   }
   void RememberDocumentPosition(OfficeDocument& next) {
     if (document_->format == "xlsx" && page_ < pages_.size()) {
@@ -19323,7 +21707,7 @@ class EditorView : public OfficeEditor,
         auto& dest = next.worksheet_styles[sheet];
         const bool same = current.worksheet_part.empty() ? document_->sections[section] == next.sections[sheet] :
             current.worksheet_part == dest.worksheet_part;
-        if (!same || (next.editor_sheet && *next.editor_sheet != sheet)) continue;
+        if (next.applied_custom_view || !same || (next.editor_sheet && *next.editor_sheet != sheet)) continue;
         next.editor_sheet = sheet;
         next.editor_sheet_origin = document_->editor_sheet_origin;
         if (current.frozen_columns != dest.frozen_columns || current.frozen_rows != dest.frozen_rows)
@@ -19358,27 +21742,23 @@ class EditorView : public OfficeEditor,
     shown_slide_ = remap(shown_slide_);
     previous_slide_ = remap(previous_slide_);
   }
-  void ContentsUpdated(int failure, std::optional<Cursor> restore,
+  void ContentsUpdated(std::optional<int> failure_notice, std::optional<Cursor> restore,
                        std::optional<std::pair<size_t, size_t>> chapter, bool reordered_slides,
-                       std::unique_ptr<OfficeDocument> next) {
+                       std::unique_ptr<PreparedWordViewport> prepared, std::unique_ptr<OfficeDocument> next) {
     // Let the dragged row land before converting its transform to list bounds.
     if (next && next->snapshot && reordered_slides && !close_pending_) {
       const auto remaining = slide_pane_->RemainingLandingTime();
       if (remaining.is_positive()) {
         base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
-            base::BindOnce(&EditorView::ContentsUpdated, weak_.GetWeakPtr(), failure, restore, chapter, reordered_slides,
-                           std::move(next)), remaining);
+            base::BindOnce(&EditorView::ContentsUpdated, weak_.GetWeakPtr(), failure_notice, restore, chapter, reordered_slides,
+                           std::move(prepared), std::move(next)), remaining);
         return;
       }
     }
     busy_ = false;
-    if (!next) {
-      Message(failure);
-      if (close_pending_) host_->ResumeClose();
-      return;
-    }
-    if (!next->snapshot) {
-      Message(0);
+    if (!next || !next->snapshot) {
+      if (failure_notice) Message(next ? 0 : *failure_notice);
+      else UpdateControls();
       if (close_pending_) host_->ResumeClose();
       return;
     }
@@ -19403,29 +21783,52 @@ class EditorView : public OfficeEditor,
       }
     }
     contents_undo_.push_back({std::move(document_), 0, 0, original_cursor, restore, reordered_slides});
-    InstallDocument(std::move(next), true, restore, reordered_slides);
+    InstallDocument(std::move(next), true, restore, reordered_slides, false, {}, std::move(prepared));
   }
 
-  void History(bool redo) {
+  void InstallHistoryDocument(bool redo, std::optional<Cursor> cursor, std::optional<Cursor> return_cursor,
+                              bool reordered_slides, bool reveal_cursor, std::unique_ptr<PreparedWordViewport> prepared,
+                              std::unique_ptr<OfficeDocument> next) {
+    RememberDocumentPosition(*next);
+    auto& to = redo ? contents_undo_ : contents_redo_;
+    to.push_back({std::move(document_), next->revision(), next->last_edit(), return_cursor, cursor, reordered_slides});
+    InstallDocument(std::move(next), true, cursor, reordered_slides, false, {}, std::move(prepared), reveal_cursor);
+  }
+
+  void History(bool keep_word_viewport, bool redo) {
     InterruptAiFeedback();
     ClearAiSummary();
     if (!document_ || (busy_ && !saving_) || close_pending_)
       return;
+    const auto offset = keep_word_viewport && IsWordDocument() && IsDrawn() && scroll_->contents() && !pages_.empty()
+        ? std::optional(scroll_->CurrentOffset()) : std::nullopt;
     if (!FinishComposition()) return;
     typing_.cursor.reset();
     if (!saving_ && ((redo && CanRedoContents()) || (!redo && !document_->can_undo() && !contents_undo_.empty()))) {
       auto& from = redo ? contents_redo_ : contents_undo_;
-      auto& to = redo ? contents_undo_ : contents_redo_;
       auto next = std::move(from.back().document);
       auto cursor = from.back().cursor;
       auto return_cursor = from.back().return_cursor;
       const bool reordered_slides = from.back().reordered_slides;
       from.pop_back();
-      RememberDocumentPosition(*next);
-      to.push_back({std::move(document_), next->revision(), next->last_edit(), return_cursor, cursor, reordered_slides});
-      InstallDocument(std::move(next), true, cursor, reordered_slides);
+      if (offset) {
+        busy_ = true;
+        UpdateControls();
+        StartPreparingWordViewport(std::move(next), base::BindOnce(&EditorView::InstallHistoryDocument,
+            weak_.GetWeakPtr(), redo, cursor, return_cursor, reordered_slides, false));
+      } else {
+        InstallHistoryDocument(redo, cursor, return_cursor, reordered_slides, true, nullptr, std::move(next));
+      }
       return;
     }
+    ApplyEditHistory(redo);
+    if (offset && scroll_->contents() && scroll_->CurrentOffset() != *offset) {
+      RestoreWordScrollOffset(*offset);
+      SyncWordViewport();
+    }
+  }
+
+  void ApplyEditHistory(bool redo) {
     if (auto id = document_->CheckboxHistory(redo)) {
       if (redo) document_->Redo();
       else document_->Undo();
@@ -19524,9 +21927,16 @@ class EditorView : public OfficeEditor,
 
   ParagraphField* FormattingTarget() {
     if (!document_ || (document_->format != "docx" && document_->format != "pptx") ||
-        (busy_ && !saving_) || close_pending_ || !FinishComposition()) return nullptr;
-    auto* field = ActiveField();
-    return field && !field->GetReadOnly() ? field : nullptr;
+        document_->original_preview || (busy_ && !saving_) || close_pending_ || !FinishComposition()) return nullptr;
+    auto* field = WriterFormatField();
+    if (!field || field->GetReadOnly()) return nullptr;
+    if (!active_) {
+      active_ = field->index;
+      active_page_ = page_;
+      fields_[{*active_, active_page_}] = field;
+      field->SelectDocumentRange(gfx::Range(field->fragment_start()));
+    }
+    return field;
   }
 
   void ChoosePageSetup() {
@@ -19648,7 +22058,7 @@ class EditorView : public OfficeEditor,
     if (block.permission_range) return;
     if (!range.is_empty() && document_->linked_character_styles.contains(id) &&
         (range.GetMin() || range.GetMax() != block.Text().size())) action.style_selection = range;
-    else if (block.style == id) return;
+    else if (block.style == id && !document_->auto_redefine_styles.contains(id)) return;
     action.paragraph_style.emplace(field->index, std::move(id));
     ApplyPackageAction(std::move(action), IDS_CROFFICE_STYLE_FAILED, Cursor{field->index, field->DocumentSelection()});
   }
@@ -19703,10 +22113,17 @@ class EditorView : public OfficeEditor,
     }
     typing_.cursor.reset();
     document_->ApplyFormat({field->index, range}, format);
-    FinishFormat(field);
+    FinishFormat(field, !range.GetMin() && range.GetMax() == document_->blocks[field->index].Text().size());
   }
 
-  void FinishFormat(ParagraphField* field) {
+  void FinishFormat(ParagraphField* field, bool whole_paragraph = true) {
+    const auto& block = document_->blocks[field->index];
+    if (whole_paragraph && !block.permission_range && document_->auto_redefine_styles.contains(block.style)) {
+      DocumentEdits action;
+      action.paragraph_style.emplace(field->index, block.style);
+      ApplyPackageAction(std::move(action), IDS_CROFFICE_STYLE_FAILED, Cursor{field->index, field->DocumentSelection()});
+      return;
+    }
     if (*active_ < metrics_.size()) metrics_[*active_].width = 0;
     RefreshFields(*active_);
     field->RequestFocus();
@@ -19747,12 +22164,6 @@ class EditorView : public OfficeEditor,
           return true;
         }
       }
-    }
-    if (key.type() == ui::EventType::kKeyPressed && key.key_code() == ui::VKEY_J &&
-        key.IsControlDown() && key.IsAltDown() && !key.IsShiftDown() &&
-        IsCommandIdEnabled(IDS_CROFFICE_RUN_SCRIPT)) {
-      ChooseScript();
-      return true;
     }
     if (document_ && document_->format == "xlsx" && key.type() == ui::EventType::kKeyPressed &&
         !sender->IsIMEComposing()) {
@@ -19892,7 +22303,7 @@ class EditorView : public OfficeEditor,
         const bool redo = key.key_code() == ui::VKEY_Y || key.IsShiftDown();
         if (fragment->editing_cell())
           fragment->RunEditingCommand(redo ? ui::TextEditCommand::REDO : ui::TextEditCommand::UNDO);
-        else QueueHistory(redo);
+        else QueueHistory(/*keep_word_viewport=*/false, redo);
         return true;
       }
       case ui::VKEY_S:
@@ -19919,13 +22330,14 @@ class EditorView : public OfficeEditor,
     Cursor cursor;
     std::optional<CharacterFormat> typing;
     std::shared_ptr<const WordScriptPage> ai_page;
-    bool codex = false;
     AiCommandTiming timing = {};
+    std::vector<CodexPanel::ObjectTarget> mentioned_objects = {};
   };
 
   ScriptTarget CaptureCommandTarget(size_t section) {
     auto* field = ActiveField();
     Cursor cursor = field ? Cursor{field->index, field->DocumentSelection()} : Cursor{SIZE_MAX, gfx::Range(0)};
+    if (codex_selection_) cursor = codex_selection_->cursor;
     const auto* style = typing_.At(cursor.block, cursor.selection);
     return {++script_epoch_, document_->revision(), document_->calculation_generation(),
             document_->sheet_cell_generation(), section, cursor, style ? std::optional(*style) : std::nullopt,
@@ -19936,46 +22348,32 @@ class EditorView : public OfficeEditor,
     auto* field = ActiveField();
     if (target.epoch != script_epoch_ || !GetVisible() || busy_ || close_pending_ ||
         !document_ || target.revision != document_->revision()) return false;
+    for (const auto& object : target.mentioned_objects)
+      if (!ObjectMentionCurrent(object)) return false;
     if (document_->format == "pptx")
       return !document_->opening_viewport && target.section < document_->sections.size() &&
-             (!field || !field->IsIMEComposing()) &&
-             (target.codex || (page_ < pages_.size() && pages_[page_].section == target.section));
-    if (target.codex) {
-      if (document_->format == "xlsx")
-        return target.calculation == document_->calculation_generation() &&
-               target.cell_generation == document_->sheet_cell_generation() && !draft_ &&
-               length_drafts_.empty() && (!field || !field->IsIMEComposing());
-      if (document_->format != "docx" || HasFormDraft() || (field && field->IsIMEComposing())) return false;
-      if (target.cursor.block == SIZE_MAX) return true;
-      return target.cursor.block < document_->blocks.size() && target.cursor.selection.IsValid() &&
-             target.cursor.selection.GetMax() <= document_->blocks[target.cursor.block].Text().size();
-    }
-    if (document_->format == "xlsx") {
-      if (target.calculation != document_->calculation_generation() ||
-          target.cell_generation != document_->sheet_cell_generation() ||
-          pages_.empty() || pages_[page_].section != target.section || draft_ || !length_drafts_.empty()) return false;
-      if (!field) return target.cursor.block == SIZE_MAX;
-    }
-    if (document_->format == "docx" && target.cursor.block == SIZE_MAX) return !field;
-    if (!field || field->IsIMEComposing() ||
-        field->index != target.cursor.block || field->DocumentSelection() != target.cursor.selection) return false;
-    const auto* style = typing_.At(field->index, field->DocumentSelection());
-    return style ? target.typing && *target.typing == *style : !target.typing;
+             (!field || !field->IsIMEComposing());
+    if (document_->format == "xlsx")
+      return target.calculation == document_->calculation_generation() &&
+             target.cell_generation == document_->sheet_cell_generation() && !draft_ &&
+             length_drafts_.empty() && (!field || !field->IsIMEComposing());
+    if (document_->format != "docx" || HasFormDraft() || (field && field->IsIMEComposing())) return false;
+    if (target.cursor.block == SIZE_MAX) return true;
+    return target.cursor.block < document_->blocks.size() && target.cursor.selection.IsValid() &&
+           target.cursor.selection.GetMax() <= document_->blocks[target.cursor.block].Text().size();
   }
 
-  struct ScriptRequest {
-    ScriptTarget target;
-    WordScriptPage page;
-  };
-
-  WordScriptPage CaptureScriptPage(bool codex = false) const {
-    const size_t index = CurrentWordPage(scroll_->GetVisibleRect());
+  WordScriptPage CaptureScriptPage(size_t index) const {
     const auto& layout = pages_[index];
     WordScriptPage page{index + 1, layout.section, {}, {}};
-    page.form_fields_only = document_->filling_forms && (codex || !ActiveField());
+    page.form_fields_only = document_->filling_forms;
     page.can_undo = !contents_undo_.empty();
     page.can_redo = CanRedoContents();
-    if (auto* field = ActiveField()) {
+    if (codex_selection_) {
+      const size_t block = codex_selection_->cursor.block;
+      page.line = codex_selection_->line;
+      if (!codex_selection_->read_only && document_->CanInsertTable(block, 1, 1)) page.table_anchor = block;
+    } else if (auto* field = ActiveField()) {
       page.line = field->CaretLineRange();
       if (!field->GetReadOnly() && document_->CanInsertTable(field->index, 1, 1)) page.table_anchor = field->index;
     } else if (document_->blocks.size() == 1 && document_->CanInsertTable(0, 1, 1)) {
@@ -20009,15 +22407,17 @@ class EditorView : public OfficeEditor,
     page.can_undo = !contents_undo_.empty();
     page.can_redo = CanRedoContents();
     if (document_->format == "pptx") {
-      page.selected_shape = selected_shape_;
-      page.shape_alignable = selected_shape_ && document_->shape_offsets.contains(*selected_shape_);
-      page.shape_resizable = selected_shape_ && document_->CanResizePicture(*selected_shape_);
-      page.shape_fillable = selected_shape_ && document_->shape_fills.contains(*selected_shape_);
+      page.selected_shape = page.mentioned_objects.empty() ? selected_shape_ : std::optional(page.mentioned_objects.front().index);
+      page.shape_alignable = page.selected_shape && document_->shape_offsets.contains(*page.selected_shape);
+      page.shape_rotatable = page.selected_shape && document_->CanRotateSlideShape(*page.selected_shape);
+      page.shape_resizable = page.selected_shape && document_->CanResizeSlideShape(*page.selected_shape);
+      page.shape_fillable = page.selected_shape && document_->shape_fills.contains(*page.selected_shape);
     }
     if (document_->format != "xlsx" || !grid_) return;
     page.selected_chart_id = document_->worksheet_styles[page.section].selected_chart_id;
-    page.sheet_view_origin = grid_->TrailingPaneOrigin();
     page.workbook_tabs = ChangedWorkbookTabs();
+    if (page.section != pages_[page_].section) return;
+    page.sheet_view_origin = grid_->TrailingPaneOrigin();
     if (const auto range = grid_->SelectedRange()) page.sheet_selection_areas.push_back(*range);
     else page.sheet_selection_areas = document_->worksheet_styles[page.section].selected_ranges;
     if (page.sheet_selection_areas.empty()) {
@@ -20026,8 +22426,9 @@ class EditorView : public OfficeEditor,
     if (page.sheet_selection_areas.size() == 1) page.sheet_selection = page.sheet_selection_areas.front();
   }
 
-  void SetCodexPanelVisible(bool visible) {
-    codex_panel_->SetVisible(visible);
+  void SetCodexPanelVisible(bool visible, bool animate = false) {
+    if (!visible) ClearCodexSelection();
+    codex_panel_->SetOpen(visible, animate);
     codex_button_->SetStyle(visible ? ui::ButtonStyle::kTonal : ui::ButtonStyle::kText);
     if (visible)
       codex_button_->GetViewAccessibility().SetIsExpanded();
@@ -20036,20 +22437,29 @@ class EditorView : public OfficeEditor,
   }
 
   void OpenCodex() {
-    const bool open = !codex_panel_->GetVisible();
+    const bool open = !codex_panel_->is_open();
     if (open && (!codex_button_->GetEnabled() || !FinishComposition())) return;
     auto* focus = GetFocusManager();
+    DiscardStaleCodexSelection();
+    if (open && focus) RememberCodexSelection(focus->GetFocusedView());
     if (!open && focus && codex_panel_->Contains(focus->GetFocusedView())) {
       auto* field = ActiveField();
+      if (codex_selection_ && !pages_.empty()) {
+        const auto& cursor = codex_selection_->cursor;
+        if (IsWordDocument()) {
+          const size_t offset = cursor.selection.GetMin();
+          field = WordFieldAt(cursor.block, PageForBlock(cursor.block, offset), offset);
+        }
+        if (field && field->index == cursor.block) field->SelectDocumentRange(cursor.selection);
+      }
       if (field && field->IsFocusable() && !field->GetVisibleBounds().IsEmpty()) field->RequestFocus();
       else if (grid_ && grid_->IsFocusable()) grid_->RequestFocus();
       else focus->SetFocusedView(nullptr);
     }
     codex_panel_->SetAvailableWidth(width());
-    SetCodexPanelVisible(open);
-    if (GetWidget()) GetWidget()->LayoutRootViewIfNecessary();
-    SyncWordViewport();
+    SetCodexPanelVisible(open, true);
     if (open) {
+      if (GetWidget()) GetWidget()->LayoutRootViewIfNecessary();
       const int hint = IsWordDocument() ? IDS_CROFFICE_AI_WORD_HINT :
           IsSlideDocument() ? IDS_CROFFICE_CODEX_SLIDE_HINT : IDS_CROFFICE_CODEX_SHEET_HINT;
       codex_panel_->input()->SetPlaceholderText(GetStringUTF16(hint));
@@ -20067,39 +22477,229 @@ class EditorView : public OfficeEditor,
     codex_panel_->input()->RequestFocus();
   }
 
+  std::optional<std::vector<CodexPanel::Candidate>> ObjectMentionCandidates() const {
+    if (!document_ || busy_ || document_->opening_viewport || page_ >= pages_.size()) return {};
+    using Kind = DocumentObjectMention::Kind;
+    const size_t index = IsWordDocument() ? CurrentWordPage(scroll_->GetVisibleRect()) : page_;
+    const auto& page = pages_[index];
+    std::vector<CodexPanel::Candidate> choices;
+    auto add = [&](DocumentObjectMention object, std::u16string label, std::u16string detail, const gfx::VectorIcon& icon) {
+      label = gfx::TruncateString(base::CollapseWhitespace(label, false), 80, gfx::CHARACTER_BREAK);
+      choices.push_back({CodexPanel::ObjectTarget{mention_id_, document_->snapshot, document_->revision(),
+          page.section, index, std::move(object), {}}, std::move(label), std::move(detail), ui::ImageModel::FromVectorIcon(icon, ui::kColorIcon, 16)});
+    };
+    if (IsWordDocument()) {
+      auto table_key = [](const Block& block) { return std::tuple(block.inserted_table, block.formula_table, block.table_id); };
+      std::map<decltype(table_key(std::declval<const Block&>())), size_t> tables;
+      std::set<std::pair<size_t, std::string>> charts;
+      auto chart = [&](size_t block, const InlinePicture& image) {
+        if (!image.chart || image.word_chart_id.empty() || document_->blocks[block].floating_text ||
+            document_->blocks[block].endnote_paragraph || !charts.emplace(block, image.word_chart_id).second) return;
+        const auto label = image.chart->title.empty() ? (image.description.empty() ?
+            GetStringUTF16(IDS_CROFFICE_OBJECT_CHART) + u" " + base::UTF8ToUTF16(image.word_chart_id) : image.description) : image.chart->title;
+        add({Kind::kChart, static_cast<int>(block), image.word_chart_id}, label, GetStringUTF16(IDS_CROFFICE_OBJECT_CHART), vector_icons::kTableChartIcon);
+      };
+      for (const auto& piece : page.pieces) {
+        if (piece.bounds.IsEmpty()) continue;
+        const auto& block = document_->blocks[piece.block];
+        if (!block.floating_text && !block.endnote_paragraph && (block.table_id >= 0 || block.inserted_table)) {
+          auto [it, first] = tables.emplace(table_key(block), choices.size());
+          if (first) add({Kind::kTable, static_cast<int>(piece.block), {}}, GetStringUTF16(IDS_AX_ROLE_TABLE),
+                         GetStringUTF16(IDS_AX_ROLE_TABLE), vector_icons::kTableChartIcon);
+        }
+        if (block.pictures.empty()) continue;
+        if (piece.text_end != SIZE_MAX) {
+          for (const auto& image : WordFragment(block, piece.text_start, piece.text_end).pictures) chart(piece.block, image);
+        } else {
+          for (size_t j = 0; j < block.pictures.size(); ++j) {
+            if (piece.block < metrics_.size() && j < metrics_[piece.block].picture_bounds.size()) {
+              const auto& rect = metrics_[piece.block].picture_bounds[j];
+              const int height = piece.vertical_section ? piece.bounds.width() : piece.bounds.height();
+              if (rect.bottom() <= piece.source_y || rect.y() >= piece.source_y + height) continue;
+            }
+            chart(piece.block, block.pictures[j]);
+          }
+        }
+      }
+      for (const auto& picture : page.pictures)
+        chart(picture.block, document_->blocks[picture.block].floating_pictures[picture.index].image);
+      // Resolve the original header even when the visible page starts in the middle of a table.
+      std::map<size_t, int> header_rows;
+      for (size_t i = 0; !tables.empty() && i < document_->blocks.size(); ++i) {
+        const auto& cell = document_->blocks[i];
+        if (cell.table_id < 0 && !cell.inserted_table) continue;
+        const auto it = tables.find(table_key(cell));
+        if (it == tables.end()) continue;
+        const size_t choice = it->second;
+        auto& candidate = choices[choice];
+        auto [row, first] = header_rows.emplace(choice, cell.row);
+        if (first) std::get<CodexPanel::ObjectTarget>(candidate.target).object.index = static_cast<int>(i);
+        if (cell.row != row->second || candidate.name.size() >= 72) { tables.erase(it); continue; }
+        if (cell.merge_anchor) continue;
+        const auto text = gfx::TruncateString(base::CollapseWhitespace(cell.Text(), false), 24, gfx::CHARACTER_BREAK);
+        if (!text.empty()) candidate.name += u" · " + text;
+      }
+      return choices;
+    }
+    if (document_->format == "xlsx") {
+      if (page.section >= document_->worksheet_styles.size() || document_->worksheet_styles[page.section].chart_sheet) return choices;
+      const auto& style = document_->worksheet_styles[page.section];
+      auto address = [](const CellRange& range) {
+        return range.first == range.last ? range.first.Name() : range.first.Name() + ":" + range.last.Name();
+      };
+      for (const auto& [id, table] : document_->sheet_tables) {
+        if (table.sheet == page.section)
+          add({Kind::kTable, -1, base::UTF16ToUTF8(table.display_name)}, table.display_name, base::UTF8ToUTF16(address(table.range)),
+              vector_icons::kTableChartIcon);
+      }
+      for (const auto& drawing : style.drawings) {
+        if (!drawing.picture.chart || drawing.chart_id.empty()) continue;
+        auto label = drawing.picture.chart->title;
+        if (label.empty()) label = GetStringUTF16(IDS_CROFFICE_OBJECT_CHART) + u" " + base::UTF8ToUTF16(drawing.chart_id);
+        add({Kind::kChart, -1, drawing.chart_id}, label, GetStringUTF16(IDS_CROFFICE_OBJECT_CHART), vector_icons::kTableChartIcon);
+      }
+      auto add_range = [&](const CellRange& range) {
+        const auto key = address(range);
+        add({Kind::kRange, -1, key}, base::UTF8ToUTF16(key), document_->sections[page.section], vector_icons::kCropFreeIcon);
+      };
+      if (grid_) {
+        if (auto selected = grid_->SelectedRange()) add_range(*selected);
+        else if (!style.selected_ranges.empty()) {
+          for (const auto& range : style.selected_ranges) add_range(range);
+        } else if (auto cell = grid_->selected_address()) add_range({*cell, *cell});
+      }
+      return choices;
+    }
+    if (document_->format != "pptx") return {};
+    std::map<int, std::u16string> labels;
+    auto set_label = [&](int id, std::u16string text) {
+      auto first = std::u16string_view(text).substr(0, text.find_first_of(u"\r\n"));
+      first = base::TrimWhitespace(first, base::TRIM_ALL);
+      if (!first.empty()) labels[id] = gfx::TruncateString(std::u16string(first), 64, gfx::CHARACTER_BREAK);
+    };
+    if (auto it = document_->slide_geometry.find(page.section); it != document_->slide_geometry.end()) {
+      for (const auto& item : it->second) if (item.chart) set_label(item.shape, ChartTitle(*item.chart));
+    }
+    for (size_t i = page.first; i < page.end; ++i) {
+      const auto& block = document_->blocks[i];
+      if (block.shape >= 0 && !labels.contains(block.shape)) set_label(block.shape, block.Text());
+    }
+    for (const auto& [id, info] : document_->slide_shapes) {
+      if (info.section != page.section) continue;
+      const auto name = base::UTF8ToUTF16(info.name);
+      auto label = labels.contains(id) ? labels.at(id) : gfx::TruncateString(base::CollapseWhitespace(name, false), 64, gfx::CHARACTER_BREAK);
+      if (label.empty()) label = GetStringUTF16(IDS_CROFFICE_SHAPE) + u" " + base::NumberToString16(id);
+      const auto& icon = info.type == "chart" || info.type == "table" ? vector_icons::kTableChartIcon :
+          info.type == "picture" ? vector_icons::kPhotoIcon : info.type == "textBox" || info.title ?
+          vector_icons::kDescriptionIcon : vector_icons::kCropFreeIcon;
+      add({Kind::kSlideShape, id, {}}, std::move(label), name, icon);
+    }
+    return choices;
+  }
+
+  bool ObjectMentionCurrent(const CodexPanel::ObjectTarget& target) const {
+    if (!document_ || target.document != mention_id_ || target.snapshot.lock() != document_->snapshot ||
+        target.revision != document_->revision() || target.section >= document_->sections.size()) return false;
+    const auto& ref = target.object;
+    if (IsWordDocument())
+      return target.page < pages_.size() && pages_[target.page].section == target.section &&
+             static_cast<size_t>(ref.index) < document_->blocks.size();
+    if (document_->format == "xlsx") {
+      if (target.section >= document_->worksheet_styles.size()) return false;
+      if (ref.kind == DocumentObjectMention::Kind::kRange) return CellRange::Parse(ref.key).has_value();
+      if (ref.kind == DocumentObjectMention::Kind::kTable) {
+        const auto it = document_->sheet_tables.find(base::i18n::FoldCase(base::UTF8ToUTF16(ref.key)));
+        return it != document_->sheet_tables.end() && it->second.sheet == target.section;
+      }
+      return std::ranges::count(document_->worksheet_styles[target.section].drawings, ref.key, &SheetDrawing::chart_id) == 1;
+    }
+    if (document_->format != "pptx" || ref.kind != DocumentObjectMention::Kind::kSlideShape) return false;
+    const auto it = document_->slide_shapes.find(ref.index);
+    return it != document_->slide_shapes.end() && it->second.section == target.section;
+  }
+
+  void PreviewSlideMention(std::optional<CodexPanel::ObjectTarget> target) {
+    if (!slide_mention_outline_) return;
+    if (!target || target->object.kind != DocumentObjectMention::Kind::kSlideShape || !ObjectMentionCurrent(*target) || page_ >= pages_.size() || pages_[page_].section != target->section) {
+      slide_mention_outline_->SetVisible(false);
+      return;
+    }
+    const auto& info = document_->slide_shapes.at(target->object.index);
+    if (target->object.index >= 0 && size_t(target->object.index) < document_->slide_transforms.size() && !info.local_size.IsEmpty()) {
+      auto fit = document_->fitted_slide_sizes.find(target->object.index);
+      const auto size = fit == document_->fitted_slide_sizes.end() ? info.local_size : gfx::SizeF(fit->second);
+      slide_mention_outline_->ShowPreview(gfx::RectF(size), document_->slide_transforms[target->object.index]);
+    } else slide_mention_outline_->ShowPreview(info.bounds, gfx::Transform());
+  }
+
   void SendCodexCommand() {
-    if (!codex_panel_->GetVisible() || !codex_panel_->CanSend() ||
+    if (!codex_panel_->is_open() || !codex_panel_->CanSend() ||
         codex_panel_->input()->IsIMEComposing() || !FinishComposition() || pages_.empty()) return;
     const std::u16string input(base::TrimWhitespace(codex_panel_->input()->GetText(), base::TRIM_ALL));
     if (input.empty()) return;
     if (input.size() > 2048) {
-      Message(IDS_CROFFICE_AI_TOO_LONG);
+      codex_panel_->ShowInputError(GetStringUTF16(IDS_CROFFICE_AI_TOO_LONG), CodexReplyState::kNeedsDetail);
+      UpdateControls();
       return;
     }
-    // ActiveField retains the document selection while the composer has focus.
-    // Bind each turn to the live tab and viewport at submission.
+    // The source paragraph view may have been recycled while the user typed.
+    DiscardStaleCodexSelection();
     auto* field = ActiveField();
     const bool worksheet = document_->format == "xlsx";
-    auto target = CaptureCommandTarget(pages_[page_].section);
-    if (document_->format == "docx") {
-      target.ai_page = std::make_shared<WordScriptPage>(CaptureScriptPage(/*codex=*/true));
-    } else {
-      WordScriptPage page;
-      page.section = target.section;
-      page.number = page_ + 1;
-      CaptureSheetSelection(page);
-      target.ai_page = std::make_shared<WordScriptPage>(std::move(page));
+    std::shared_ptr<const DocumentReference> reference;
+    if (auto id = codex_panel_->MentionId()) {
+      reference = host_->CaptureMention(this, *id);
+      if (!reference) {
+        codex_panel_->ShowInputError(GetStringUTF16(IDS_CROFFICE_MENTION_UNAVAILABLE), CodexReplyState::kNeedsDetail);
+        return;
+      }
     }
-    target.codex = true;
-    if (field && field->GetReadOnly()) target.cursor.block = SIZE_MAX;
+    const auto objects = codex_panel_->MentionedObjects();
+    if (std::ranges::any_of(objects, [&](const auto& object) {
+          return object.section != objects.front().section || (IsWordDocument() && object.page != objects.front().page) || !ObjectMentionCurrent(object);
+        })) {
+      codex_panel_->ShowInputError(GetStringUTF16(IDS_CROFFICE_OBJECT_MENTION_STALE), CodexReplyState::kNeedsDetail);
+      return;
+    }
+    auto target = CaptureCommandTarget(objects.empty() ? pages_[page_].section : objects.front().section);
+    target.mentioned_objects = objects;
+    WordScriptPage page;
+    if (document_->format == "docx") {
+      page = CaptureScriptPage(objects.empty() ? CurrentWordPage(scroll_->GetVisibleRect()) : objects.front().page);
+    } else {
+      page.section = target.section;
+      page.number = (objects.empty() ? page_ : objects.front().page) + 1;
+    }
+    for (const auto& object : objects) page.mentioned_objects.push_back(object.object);
+    if (!objects.empty()) {
+      target.cursor = {SIZE_MAX, gfx::Range(0)};
+      target.typing.reset();
+      page.table_anchor.reset();
+    }
+    if (!IsWordDocument()) CaptureSheetSelection(page);
+    page.reference = reference;
+    target.ai_page = std::make_shared<WordScriptPage>(std::move(page));
+    if (codex_selection_ ? codex_selection_->read_only : field && field->GetReadOnly()) target.cursor.block = SIZE_MAX;
     if (!ScriptTargetCurrent(target)) {
-      Message(IDS_CROFFICE_AI_STALE);
+      codex_panel_->ShowInputError(GetStringUTF16(IDS_CROFFICE_AI_STALE), CodexReplyState::kError);
+      UpdateControls();
       return;
     }
     script_running_ = true;
     codex_timing_ = target.timing = AiCommandTiming::Start();
     target.timing.Mark("submitted");
     auto context = base::DictValue().Set("format", document_->format);
+    if (!objects.empty()) {
+      base::ListValue targets;
+      for (const auto& object : objects) {
+        const auto& ref = object.object;
+        const auto type = IsSlideDocument() ? document_->slide_shapes.at(ref.index).type :
+            ref.kind == DocumentObjectMention::Kind::kTable ? "table" : ref.kind == DocumentObjectMention::Kind::kChart ? "chart" : "range";
+        targets.Append(base::DictValue().Set("type", type).Set("name", object.label)
+            .Set("id", ref.key.empty() ? base::Value(ref.index) : base::Value(ref.key)));
+      }
+      context.Set("mentionedObjects", std::move(targets));
+    }
     if (worksheet) {
       context.Set("worksheet", document_->sections.at(target.section));
       if (!target.ai_page->selected_chart_id.empty()) context.Set("selectedChartId", target.ai_page->selected_chart_id);
@@ -20118,16 +22718,20 @@ class EditorView : public OfficeEditor,
       context.Set("canUpdateToc", document_->can_update_contents);
     } else if (document_->format == "pptx") {
       base::DictValue counts;
+      base::DictValue object_counts;
       for (const auto& [id, shape] : document_->slide_shapes) {
-        if (shape.section != target.section || shape.type != "shape" || shape.title ||
-            !document_->shape_fills.contains(id)) continue;
+        if (shape.section != target.section) continue;
+        object_counts.Set(shape.type, object_counts.FindInt(shape.type).value_or(0) + 1);
+        if (shape.type != "shape" || shape.title || !document_->shape_fills.contains(id)) continue;
         const std::string_view geometry = shape.geometry.empty() ? "custom" : std::string_view(shape.geometry);
         counts.Set(geometry, counts.FindInt(geometry).value_or(0) + 1);
       }
       context.Set("fillableShapeCounts", std::move(counts));
+      context.Set("slideObjectCounts", std::move(object_counts));
       if (target.ai_page->selected_shape) context.Set("selectedShape", *target.ai_page->selected_shape);
       context.Set("canFillSelectedShape", target.ai_page->shape_fillable);
       context.Set("canAlignSelectedShape", target.ai_page->shape_alignable);
+      context.Set("canRotateSelectedShape", target.ai_page->shape_rotatable);
       context.Set("canResizeSelectedShape", target.ai_page->shape_resizable);
     }
     if (!worksheet && target.cursor.block < document_->blocks.size() &&
@@ -20147,12 +22751,15 @@ class EditorView : public OfficeEditor,
     submitted_offset_ = scroll_->CurrentOffset();
     codex_panel_->Begin(target.timing.id, input);
     codex_request_ = codex_client_.StartTurn(target.timing, codex_thread_, base::UTF16ToUTF8(input),
-        std::move(context), base::BindOnce(&EditorView::CodexThreadStarted, weak_.GetWeakPtr(), target.epoch),
+        std::move(context), std::move(reference), base::BindOnce(&EditorView::CodexThreadStarted, weak_.GetWeakPtr(), target.epoch),
+        base::BindRepeating(&CodexPanel::ShowToolActivity, codex_panel_->GetWeakPtr(), target.timing.id),
         base::BindOnce(&EditorView::CodexFinished, weak_.GetWeakPtr(), target));
-    Message(0);
+    UpdateControls();
   }
 
   void CancelCodex() {
+    icon_choice_.reset();
+    icon_images_.clear();
     if (codex_request_) {
       codex_panel_->SetResult(codex_timing_.id, GetStringUTF16(IDS_CROFFICE_CODEX_CANCELLED), CodexReplyState::kNeutral);
       codex_timing_.Mark("cancelled");
@@ -20163,8 +22770,9 @@ class EditorView : public OfficeEditor,
     }
   }
 
-  void CodexThreadStarted(uint64_t epoch, std::string thread) {
+  void CodexThreadStarted(uint64_t epoch, std::string thread, OfficeCodexOptions options) {
     if (!codex_request_ || script_epoch_ != epoch) return;
+    codex_panel_->SetModelOptions(options);
     codex_thread_ = std::move(thread);
     SetOfficeCodexThread(path_, codex_thread_);
   }
@@ -20186,33 +22794,15 @@ class EditorView : public OfficeEditor,
     script_running_ = false;
     const int message = reply.error ? reply.error : IDS_CROFFICE_AI_STALE;
     const bool needs_detail = message == IDS_CROFFICE_AI_UNSUPPORTED || message == IDS_CROFFICE_AI_TOO_LONG;
-    codex_panel_->SetResult(target.timing.id, GetStringUTF16(message),
+    const auto text = reply.reason.empty() ? GetStringUTF16(message) : base::UTF8ToUTF16(reply.reason);
+    codex_panel_->SetResult(target.timing.id, text,
                             needs_detail ? CodexReplyState::kNeedsDetail : CodexReplyState::kError);
-    Message(message);
+    UpdateControls();
     target.timing.Mark("finished", {}, reply.error == IDS_CROFFICE_AI_UNSUPPORTED ? "unsupported" :
                        reply.error ? "request_failed" : "stale");
   }
 
-  void ChooseScript() {
-    if (pages_.empty() || script_running_ || picker_ || busy_ || close_pending_ || !FinishComposition()) return;
-    picker_ = ui::SelectFileDialog::Create(this, nullptr);
-    if (!picker_) { Message(IDS_CROFFICE_SCRIPT_FAILED); return; }
-    WordScriptPage page;
-    if (document_->format == "docx") page = CaptureScriptPage();
-    else {
-      page.section = pages_[page_].section;
-      page.number = page_ + 1;
-      CaptureSheetSelection(page);
-    }
-    script_picker_ = ScriptRequest{CaptureCommandTarget(page.section), std::move(page)};
-    types_ = {};
-    types_.extensions = {{"js"}};
-    UpdateControls();
-    picker_->SelectFile(ui::SelectFileDialog::SELECT_OPEN_FILE, GetStringUTF16(IDS_CROFFICE_RUN_SCRIPT),
-                        base::FilePath(), &types_, 1, "js", GetWidget()->GetNativeWindow());
-  }
-
-  void RefreshScriptDocument(Cursor cursor) {
+  void RefreshScriptDocument(Cursor cursor, const WordEditRanges* changed_paragraphs = nullptr) {
     const auto* active_field = ActiveField();
     const bool visible_caret = active_field && !codex_panel_->input()->HasFocus() &&
         scroll_->GetVisibleRect().Intersects(active_field->CaretInCanvas(scroll_->contents()));
@@ -20220,7 +22810,7 @@ class EditorView : public OfficeEditor,
     RefreshFields(cursor.block);
     if (auto* field = ActiveField(); field && field->index == cursor.block)
       field->SelectDocumentRange(cursor.selection);
-    ReflowWithPages({}, true);
+    ReflowWithPages({}, true, changed_paragraphs);
     if (!pages_.empty()) {
       active_page_ = PageForBlock(cursor.block, cursor.selection.end());
       active_ = cursor.block;
@@ -20233,20 +22823,98 @@ class EditorView : public OfficeEditor,
     UpdateControls();
   }
 
-  void ScriptFinished(ScriptTarget target, DocumentScriptResult result) {
-    if (target.codex) {
-      if (!codex_request_ || target.epoch != script_epoch_) return;
-      if (!GetVisible()) {
-        target.timing.Mark("update_waiting_for_tab");
-        pending_codex_ = base::BindOnce(&EditorView::ScriptFinished, weak_.GetWeakPtr(), target, std::move(result));
-        return;
-      }
-      codex_request_.reset();
-    }
+  void ShowScriptError(const ScriptTarget& target, std::u16string_view text) {
+    codex_panel_->SetResult(target.timing.id, text, CodexReplyState::kError);
+    UpdateControls();
+  }
+
+  bool CheckIconTarget(const ScriptTarget& target) {
+    if (!icon_choice_ || !codex_request_ || target.timing.id != codex_timing_.id) return false;
+    if (ScriptTargetCurrent(target)) return true;
+    icon_choice_.reset();
+    icon_images_.clear();
+    codex_request_.reset();
     script_running_ = false;
-    if (target.epoch != script_epoch_) return;
+    ShowScriptError(target, GetStringUTF16(IDS_CROFFICE_AI_STALE));
+    target.timing.Mark("finished", {}, "stale");
+    return false;
+  }
+
+  void ShowIconChoices(ScriptTarget target, bool invalid = false) {
+    const size_t ready = icon_choice_->matched + icon_images_.size();
+    auto text = l10n_util::GetStringFUTF16(IDS_CROFFICE_ICON_MISSING, base::FormatNumber(ready),
+        icon_choice_->missing.at(icon_images_.size()));
+    if (invalid) text += u"\n" + GetStringUTF16(IDS_CROFFICE_ICON_INVALID);
+    codex_panel_->ShowChoices(target.timing.id, std::move(text), ready != 0,
+        base::BindRepeating(&EditorView::ApplyIconChoices, weak_.GetWeakPtr(), target),
+        base::BindRepeating(&EditorView::ChooseChartIcon, weak_.GetWeakPtr(), target),
+        base::BindRepeating([](EditorView* editor) { editor->CancelCodex(); editor->UpdateControls(); },
+                            base::Unretained(this)));
+  }
+
+  void ApplyIconChoices(ScriptTarget target) {
+    if (!CheckIconTarget(target)) return;
+    auto choice = std::move(icon_choice_);
+    script_running_ = true;
+    codex_panel_->SetResult(target.timing.id, GetStringUTF16(IDS_CROFFICE_CODEX_APPLYING), CodexReplyState::kApplying);
+    target.timing.Mark("chart_icons_resumed");
+    std::move(choice->resume).Run(std::exchange(icon_images_, {}), base::BindPostTaskToCurrentDefault(
+        base::BindOnce(&EditorView::ScriptFinished, weak_.GetWeakPtr(), target)));
+    UpdateControls();
+  }
+
+  void ChooseChartIcon(ScriptTarget target) {
+    if (picker_ || !CheckIconTarget(target)) return;
+    picker_ = ui::SelectFileDialog::Create(this, nullptr);
+    if (!picker_) { ShowIconChoices(target, true); return; }
+    icon_picker_target_ = target;
+    types_ = {};
+    types_.extensions = {{"png", "jpg", "jpeg"}};
+    types_.include_all_files = false;
+    picker_->SelectFile(ui::SelectFileDialog::SELECT_OPEN_FILE, GetStringUTF16(IDS_CROFFICE_ICON_CHOOSE),
+                        {}, &types_, 1, {}, GetWidget()->GetNativeWindow());
+  }
+
+  void ChartIconLoaded(ScriptTarget target, std::string bytes) {
+    if (!icon_choice_ || target.timing.id != codex_timing_.id) return;
+    if (!GetVisible()) {
+      pending_codex_ = base::BindOnce(&EditorView::ChartIconLoaded, weak_.GetWeakPtr(), target, std::move(bytes));
+      return;
+    }
+    if (!CheckIconTarget(target)) return;
+    script_running_ = false;
+    size_t total = bytes.size();
+    for (const auto& image : icon_images_) total += image.size();
+    if (bytes.empty() || total > (32u << 20)) {
+      ShowIconChoices(target, true);
+    } else {
+      icon_images_.push_back(std::move(bytes));
+      if (icon_images_.size() == icon_choice_->missing.size()) ApplyIconChoices(target);
+      else ShowIconChoices(target);
+    }
+    UpdateControls();
+  }
+
+  void ScriptFinished(ScriptTarget target, DocumentScriptResult result) {
+    if (!codex_request_ || target.epoch != script_epoch_) return;
+    if (!GetVisible()) {
+      target.timing.Mark("update_waiting_for_tab");
+      pending_codex_ = base::BindOnce(&EditorView::ScriptFinished, weak_.GetWeakPtr(), target, std::move(result));
+      return;
+    }
+    if (result.icon_choice && ScriptTargetCurrent(target)) {
+      icon_choice_ = std::move(result.icon_choice);
+      icon_images_.clear();
+      script_running_ = false;
+      target.timing.Mark("waiting_for_chart_icons");
+      ShowIconChoices(target);
+      UpdateControls();
+      return;
+    }
+    codex_request_.reset();
+    script_running_ = false;
     if (!ScriptTargetCurrent(target)) {
-      if (target.codex && result.draft && result.error.empty() && !close_pending_) {
+      if (result.draft && result.error.empty() && !close_pending_) {
         ui::DialogModel::Builder dialog;
         dialog.SetTitle(GetStringUTF16(IDS_CROFFICE_CODEX_RECOVER));
         dialog.AddOkButton(base::BindOnce([](base::WeakPtr<EditorView> editor, WordDraft draft) {
@@ -20255,23 +22923,20 @@ class EditorView : public OfficeEditor,
         dialog.AddCancelButton(base::DoNothing());
         ShowDocumentDialog(GetWidget(), dialog.Build());
       }
-      codex_panel_->SetResult(target.timing.id, GetStringUTF16(IDS_CROFFICE_SCRIPT_STALE), CodexReplyState::kError);
-      Message(IDS_CROFFICE_SCRIPT_STALE);
+      ShowScriptError(target, GetStringUTF16(IDS_CROFFICE_AI_STALE));
       target.timing.Mark("finished", {}, "stale");
       return;
     }
     if (!result.error.empty()) {
       LOG(ERROR) << "crOffice document script: " << result.error;
       const int message = result.error_message ? result.error_message : IDS_CROFFICE_SCRIPT_FAILED;
-      status_->SetText(GetStringUTF16(message) + u"\n" + base::UTF8ToUTF16(result.error));
-      codex_panel_->SetResult(target.timing.id, status_->GetText(), CodexReplyState::kError);
-      UpdateControls();
+      ShowScriptError(target, GetStringUTF16(message) + u"\n" + base::UTF8ToUTF16(result.error));
       target.timing.Mark("finished", {}, "script_failed");
       return;
     }
     if (result.replaces_rich_story || result.word_edits.stories.enable_even_headers) {
       ui::DialogModel::Builder dialog;
-      dialog.SetTitle(GetStringUTF16(target.codex ? IDS_CROFFICE_CODEX_EDIT : IDS_CROFFICE_RUN_SCRIPT));
+      dialog.SetTitle(GetStringUTF16(IDS_CROFFICE_CODEX_EDIT));
       if (result.word_edits.stories.enable_even_headers)
         dialog.AddParagraph(ui::DialogModelLabel(GetStringUTF16(IDS_CROFFICE_AI_ENABLE_EVEN)));
       if (result.replaces_rich_story)
@@ -20279,7 +22944,7 @@ class EditorView : public OfficeEditor,
       dialog.AddOkButton(base::BindOnce(&EditorView::CommitDocumentScript, weak_.GetWeakPtr(), target, std::move(result)));
       target.timing.Mark("waiting_for_confirmation");
       const auto cancelled = base::BindRepeating([](base::WeakPtr<EditorView> editor, AiCommandTiming timing) {
-        if (editor && timing.id) {
+        if (editor) {
           editor->codex_panel_->SetResult(timing.id, GetStringUTF16(IDS_CROFFICE_CODEX_CANCELLED), CodexReplyState::kNeutral);
           editor->UpdateControls();
         }
@@ -20333,29 +22998,17 @@ class EditorView : public OfficeEditor,
   }
 
   void ClearAiSummary() {
-    if (last_ai_edit_) {
-      last_ai_edit_.reset();
-      codex_panel_->ClearEditReview();
-      ai_feedback_->Stop();
-    }
+    if (!ai_edit_revision_) return;
     ai_edit_revision_.reset();
-    if (ai_undo_->GetVisible()) {
-      ai_undo_->SetVisible(false);
-      UpdateSelectionStatus();
-    }
+    last_ai_edit_.reset();
+    codex_panel_->ClearEditReview();
+    ai_feedback_->Stop();
   }
 
   void OnBoundsChanged(const gfx::Rect& previous) override {
     OfficeEditor::OnBoundsChanged(previous);
     if (codex_panel_ && width() != previous.width()) codex_panel_->SetAvailableWidth(width());
     if (ai_feedback_ && previous.size() != size()) StopFollowingAiEdits();
-  }
-
-  void UndoAiEdit() {
-    if (document_ && ai_edit_revision_ == document_->revision() && ai_undo_->GetEnabled()) {
-      ClearAiSummary();
-      History(false);
-    }
   }
 
   void PositionAiOverlay(const gfx::Rect& visible) {
@@ -20429,7 +23082,6 @@ class EditorView : public OfficeEditor,
     const auto& [last_block, ranges] = *edits.rbegin();
     last_ai_edit_ = Cursor{last_block, ranges.back()};
     ai_edit_revision_ = document_->revision();
-    ai_undo_->SetVisible(true);
     using Key = std::pair<size_t, gfx::Range>;
     std::map<Key, WordAiFeedback::Target> spots;
     size_t total = 0;
@@ -20456,8 +23108,6 @@ class EditorView : public OfficeEditor,
     }
     const auto summary = l10n_util::GetStringFUTF16(IDS_CROFFICE_AI_CHANGE_COUNT,
         base::FormatNumber(total), base::FormatNumber(spots.size()));
-    selection_status_->SetText(summary);
-    selection_status_->SetTooltipText(summary);
     codex_panel_->SetEditReview(summary, base::BindRepeating(&EditorView::ShowLastAiEdit, weak_.GetWeakPtr()));
     base::OnceClosure finish;
     const bool last_visible = spots.contains({last_block, ranges.back()});
@@ -20537,18 +23187,15 @@ class EditorView : public OfficeEditor,
     }
     if (targets.empty()) return;
     ai_edit_revision_ = document_->revision();
-    ai_undo_->SetVisible(true);
     const auto summary = l10n_util::GetStringFUTF16(IDS_CROFFICE_AI_VISIBLE_EDITS,
         base::FormatNumber(counts[0]), base::FormatNumber(counts[1]), base::FormatNumber(counts[2]));
-    selection_status_->SetText(summary);
-    selection_status_->SetTooltipText(summary);
+    codex_panel_->SetEditReview(summary, {});
     ai_feedback_->Play(std::move(targets));
   }
 
   void CommitDocumentScript(ScriptTarget target, DocumentScriptResult result) {
     if (!ScriptTargetCurrent(target)) {
-      codex_panel_->SetResult(target.timing.id, GetStringUTF16(IDS_CROFFICE_SCRIPT_STALE), CodexReplyState::kError);
-      Message(IDS_CROFFICE_SCRIPT_STALE);
+      ShowScriptError(target, GetStringUTF16(IDS_CROFFICE_AI_STALE));
       target.timing.Mark("finished", {}, "stale");
       return;
     }
@@ -20556,16 +23203,10 @@ class EditorView : public OfficeEditor,
     const auto js_finished = result.js_finished;
     const auto start = timing.Mark("update_started");
     if (result.report_only) {
-      if (target.codex) {
-        Message(0);
-        ScriptUpdateTiming(timing, js_finished, start, "summary", result.report);
-      } else {
-        status_->SetText(result.report);
-        UpdateControls();
-      }
+      FinishCodexUpdate(timing, js_finished, start, "summary", result.report);
       return;
     }
-    if (target.codex && document_->format == "docx" && !result.history_redo && !result.new_document &&
+    if (document_->format == "docx" && !result.history_redo && !result.new_document &&
         !pages_.empty() && IsDrawn() && scroll_->contents()) {
       const auto visible = scroll_->GetVisibleRect();
       const size_t last = PageAt(visible.bottom());
@@ -20575,26 +23216,26 @@ class EditorView : public OfficeEditor,
           timing.id, std::move(rows), scroll_->CurrentOffset(), last,
           target.cursor.block < document_->blocks.size() ? std::optional(target.cursor) : std::nullopt});
     }
-    if (!result.revision_decisions.empty() || !result.word_table_resizes.empty() || !result.form_values.empty() || !result.comment_resolutions.empty() || !result.chapter_moves.empty() || result.refresh_toc || !result.paragraph_styles.empty() || !result.story_styles.empty()) {
+    if (result.refresh_character_styles || !result.added_bookmarks.empty() || !result.word_body_edits.empty() || !result.revision_decisions.empty() || !result.word_table_resizes.empty() || !result.form_values.empty() || !result.comment_resolutions.empty() || !result.chapter_moves.empty() || result.refresh_toc || !result.paragraph_styles.empty() || !result.story_styles.empty()) {
       CommitWordPackageScript(target, std::move(result), start);
       return;
     }
     if (result.workbook) {
       ++script_epoch_;
       TabScriptFinished(timing, js_finished, start, std::move(result.sheet_summary), std::move(result.report), false,
-                        IDS_CROFFICE_TAB_FAILED, std::move(result.workbook));
+                        IDS_CROFFICE_TAB_FAILED, {}, std::move(result.workbook));
       return;
     }
     const size_t shape_edits = result.shape_offsets.size() + result.shape_fills.size() + result.picture_sizes.size();
-    const bool linear_fill = !result.shape_fills.empty() && std::holds_alternative<SlideLinearFill>(result.shape_fills.begin()->second);
-    if (linear_fill || !result.shape_outlines.empty() || !result.chart_workbooks.empty() || !result.tab_actions.empty() || shape_edits > 1 || (shape_edits && !result.paragraphs.empty())) {
+    const bool package_fill = !result.shape_fills.empty() && !std::holds_alternative<uint32_t>(result.shape_fills.begin()->second);
+    if (package_fill || !result.slide_objects.empty() || !result.shape_transforms.empty() || !result.speaker_note_edits.empty() || !result.shape_outlines.empty() || !result.chart_workbooks.empty() || !result.tab_actions.empty() || shape_edits > 1 || (shape_edits && !result.paragraphs.empty())) {
       CommitTabScript(target, std::move(result), start);
       return;
     }
     auto report = std::move(result.report);
-    const auto outcome = ApplyDocumentScript(target, std::move(result));
-    if (target.codex) ScriptUpdateTiming(timing, js_finished, start, outcome, report);
-    else if (!report.empty() && outcome != "failed" && outcome != "stale") status_->SetText(report);
+    auto [outcome, message] = ApplyDocumentScript(target, std::move(result));
+    if (!report.empty() && outcome != "failed" && outcome != "stale") message = std::move(report);
+    FinishCodexUpdate(timing, js_finished, start, outcome, message);
   }
 
   void CommitWordPackageScript(const ScriptTarget& target, DocumentScriptResult result, base::TimeTicks start) {
@@ -20603,6 +23244,8 @@ class EditorView : public OfficeEditor,
     styles.chapter_moves = std::move(result.chapter_moves);
     styles.revision_decisions = std::move(result.revision_decisions);
     styles.word_table_resizes = std::move(result.word_table_resizes);
+    styles.word_body_edits = std::move(result.word_body_edits);
+    styles.added_bookmarks = std::move(result.added_bookmarks);
     styles.comment_resolutions = std::move(result.comment_resolutions);
     const bool other_edits = !result.paragraphs.empty() || !result.word_edits.pages.empty() ||
         !result.word_edits.inserted.empty() || !result.word_edits.stories.parts.empty() ||
@@ -20610,8 +23253,7 @@ class EditorView : public OfficeEditor,
     auto changes = other_edits ? document_->WordScriptChanges(target.cursor, std::move(result.paragraphs),
         std::move(result.word_edits)) : std::optional(document_->Changes());
     if (!changes) {
-      Message(IDS_CROFFICE_SCRIPT_FAILED);
-      if (target.codex) ScriptUpdateTiming(target.timing, result.js_finished, start, "failed");
+      FinishCodexUpdate(target.timing, result.js_finished, start, "failed");
       return;
     }
     changes->story_styles = std::move(result.story_styles);
@@ -20663,7 +23305,7 @@ class EditorView : public OfficeEditor,
   void WordScriptToc(AiCommandTiming timing, base::TimeTicks js_finished, base::TimeTicks start,
                      std::u16string report, std::optional<bool> mode, std::unique_ptr<OfficeDocument> next) {
     if (!next || !mode) {
-      TabScriptFinished(timing, js_finished, start, {}, std::move(report), false, IDS_CROFFICE_SCRIPT_FAILED, std::move(next));
+      TabScriptFinished(timing, js_finished, start, {}, std::move(report), false, IDS_CROFFICE_SCRIPT_FAILED, {}, std::move(next));
       return;
     }
     DocumentEdits changes, action;
@@ -20693,12 +23335,20 @@ class EditorView : public OfficeEditor,
     DocumentEdits action;
     if (!result.paragraphs.empty() || !result.shape_offsets.empty() || !result.picture_sizes.empty()) action = std::exchange(changes, {});
     for (const auto& [shape, offset] : result.shape_offsets) action.shape_offsets[shape] = offset;
+    const auto retain_shape = result.tab_actions.empty() && result.slide_objects.text_boxes.empty() &&
+        result.slide_objects.charts.empty() && result.slide_objects.slides.empty() &&
+        (!result.slide_objects.empty() || !result.shape_transforms.empty() || !result.shape_offsets.empty() || !result.picture_sizes.empty())
+        ? selected_shape_ : std::nullopt;
+    for (auto& [id, transform] : result.shape_transforms)
+      action.slide_transform_edits.push_back(std::move(transform));
+    action.speaker_note_edits = std::move(result.speaker_note_edits);
+    action.slide_objects = std::move(result.slide_objects);
     action.shape_outlines = std::move(result.shape_outlines);
     for (const auto& [shape, fill] : result.shape_fills) action.shape_fills[shape] = fill;
     for (const auto& [shape, size] : result.picture_sizes) action.picture_sizes[shape] = size;
     action.chart_workbooks = std::move(result.chart_workbooks);
     action.tab_actions = std::move(result.tab_actions);
-    const bool moved = action.chart_workbooks.empty() && result.shape_offsets.empty() && result.picture_sizes.empty() && action.shape_fills.empty() && action.shape_outlines.empty() && result.paragraphs.empty() && std::ranges::all_of(action.tab_actions, [](const auto& item) {
+    const bool moved = action.slide_objects.empty() && action.slide_transform_edits.empty() && action.chart_workbooks.empty() && result.shape_offsets.empty() && result.picture_sizes.empty() && action.shape_fills.empty() && action.shape_outlines.empty() && action.speaker_note_edits.empty() && result.paragraphs.empty() && std::ranges::all_of(action.tab_actions, [](const auto& item) {
       const auto* slide = std::get_if<DocumentEdits::SlideAction>(&item);
       return slide && slide->kind == DocumentEdits::SlideAction::Kind::kMove;
     });
@@ -20708,20 +23358,78 @@ class EditorView : public OfficeEditor,
     base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
         base::BindOnce(&OfficeDocument::ApplyPackageAction, document_->snapshot, std::move(changes), std::move(action)),
         base::BindOnce(&EditorView::TabScriptFinished, weak_.GetWeakPtr(), target.timing, result.js_finished, start,
-                       std::move(result.sheet_summary), std::move(result.report), moved, IDS_CROFFICE_SLIDE_EDIT_FAILED));
+                       std::move(result.sheet_summary), std::move(result.report), moved, IDS_CROFFICE_SLIDE_EDIT_FAILED, retain_shape));
   }
 
   void TabScriptFinished(AiCommandTiming timing, base::TimeTicks js_finished, base::TimeTicks start,
-                         std::u16string summary, std::u16string report, bool moved, int failure, std::unique_ptr<OfficeDocument> next) {
-    if (timing.id && moved && next && next->snapshot && !close_pending_) {
+                         std::u16string summary, std::u16string report, bool moved, int failure, std::optional<int> retain_shape,
+                         std::unique_ptr<OfficeDocument> next) {
+    if (moved && next && next->snapshot && !close_pending_) {
       const auto delay = slide_pane_->RemainingLandingTime();
       if (delay.is_positive()) {
         base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
             base::BindOnce(&EditorView::TabScriptFinished, weak_.GetWeakPtr(), timing, js_finished, start,
-                           std::move(summary), std::move(report), moved, failure, std::move(next)), delay);
+                           std::move(summary), std::move(report), moved, failure, retain_shape, std::move(next)), delay);
         return;
       }
     }
+    auto publish = base::BindOnce(&EditorView::PublishTabScript, weak_.GetWeakPtr(), timing, js_finished, start,
+                                  std::move(summary), std::move(report), moved, failure, retain_shape);
+    if (next && next->snapshot && next->format == "docx" && IsDrawn() && !pages_.empty() && scroll_->contents()) {
+      next->path = document_->path;
+      next->updated_contents |= document_->updated_contents;
+      StartPreparingWordViewport(std::move(next), std::move(publish));
+      return;
+    }
+    std::move(publish).Run(nullptr, std::move(next));
+  }
+
+  using PublishWordEdit = base::OnceCallback<void(std::unique_ptr<PreparedWordViewport>, std::unique_ptr<OfficeDocument>)>;
+  void StartPreparingWordViewport(std::unique_ptr<OfficeDocument> next, PublishWordEdit publish) {
+    next->update_fields_on_open = false;
+    if (next->has_file_name_field && next->has_property_fields) next->UpdateWordFields(false, true);
+    auto prepared = std::make_unique<PreparedWordViewport>();
+    prepared->layout = std::make_unique<WordPagination>(next->blocks.size(),
+        base::BindRepeating(&EditorView::MeasurePageStory, base::Unretained(this)));
+    PrepareWordViewport(std::move(prepared), std::move(next), std::move(publish));
+  }
+
+  void PrepareWordViewport(std::unique_ptr<PreparedWordViewport> prepared, std::unique_ptr<OfficeDocument> next,
+                           PublishWordEdit publish) {
+    // Only measurement borrows the candidate. Between slices, the old canvas
+    // and all its input fields still refer to the displayed document.
+    {
+      base::AutoReset pages(&pages_, std::vector<BlockPage>{});
+      base::AutoReset counts(&section_page_counts_, std::vector<size_t>{});
+      static_story_heights_.swap(prepared->story_heights);
+      base::AutoReset references(&references_, decltype(references_){});
+      document_.swap(next);
+      prepared->complete = prepared->layout->Advance(*document_, prepared->metrics,
+          base::TimeTicks::Now() + base::Milliseconds(6), SIZE_MAX);
+      document_.swap(next);
+      static_story_heights_.swap(prepared->story_heights);
+    }
+    // Keep the last visible target if the user switches tabs between slices.
+    if (IsDrawn()) {
+      prepared->offset = scroll_->CurrentOffset();
+      prepared->visible_bottom = scroll_->GetVisibleRect().bottom();
+    }
+    const size_t count = prepared->layout->complete_pages();
+    if (!prepared->complete && (!count ||
+        DisplayLength(base::ClampAdd(prepared->layout->pages[count - 1].top,
+                                     prepared->layout->pages[count - 1].display_height)) < prepared->visible_bottom)) {
+      base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(FROM_HERE,
+          base::BindOnce(&EditorView::PrepareWordViewport, weak_.GetWeakPtr(), std::move(prepared),
+                         std::move(next), std::move(publish)), base::Milliseconds(1));
+      return;
+    }
+    std::move(publish).Run(std::move(prepared), std::move(next));
+  }
+
+  void PublishTabScript(AiCommandTiming timing, base::TimeTicks js_finished, base::TimeTicks start,
+                        std::u16string summary, std::u16string report, bool moved, int failure,
+                        std::optional<int> retain_shape, std::unique_ptr<PreparedWordViewport> prepared,
+                        std::unique_ptr<OfficeDocument> next) {
     const bool ok = !!next;
     const bool changed = next && next->snapshot;
     auto weak = weak_.GetWeakPtr();
@@ -20729,30 +23437,42 @@ class EditorView : public OfficeEditor,
       pending_feedback_->replaced_model = true;
       pending_feedback_->inserted_rows = std::move(next->inserted_word_rows);
     }
-    ContentsUpdated(failure, {}, {}, moved, std::move(next));
+    const size_t previous_page = page_;
+    if (!changed || !retain_shape || selected_shape_ != retain_shape) retain_shape.reset();
+    if (retain_shape) {
+      const auto old = document_->slide_shapes.find(*retain_shape);
+      if (old != document_->slide_shapes.end() && !old->second.drawing_id.empty()) {
+        retain_shape.reset();
+        for (const auto& [id, shape] : next->slide_shapes) {
+          if (shape.section != old->second.section || shape.drawing_id != old->second.drawing_id) continue;
+          if (retain_shape) { retain_shape.reset(); break; }
+          retain_shape = id;
+        }
+      }
+    }
+    ContentsUpdated(std::nullopt, {}, {}, moved, std::move(prepared), std::move(next));
     if (!weak) return;
-    if (ok && !timing.id && !report.empty()) status_->SetText(report);
-    else if (ok && !summary.empty()) status_->SetText(summary);
-    else if (ok && timing.id) Message(changed ? IDS_CROFFICE_AI_APPLIED : IDS_CROFFICE_AI_UNCHANGED);
-    if (timing.id) ScriptUpdateTiming(timing, js_finished, start, !ok ? "failed" : changed ? "changed" : "unchanged", report);
+    if (retain_shape && page_ == previous_page && slide_frames_.contains(*retain_shape)) SelectSlideShape(*retain_shape);
+    if (!ok) report = GetStringUTF16(failure);
+    else if (report.empty()) report = std::move(summary);
+    FinishCodexUpdate(timing, js_finished, start, !ok ? "failed" : changed ? "changed" : "unchanged", report);
   }
 
-  void ScriptUpdateTiming(AiCommandTiming timing, base::TimeTicks js_finished,
-                          base::TimeTicks start, std::string_view outcome, std::u16string_view report = {}) {
+  void FinishCodexUpdate(AiCommandTiming timing, base::TimeTicks js_finished,
+                         base::TimeTicks start, std::string_view outcome, std::u16string_view message = {}) {
     if (pending_feedback_ && pending_feedback_->command == timing.id) {
       if (outcome == "changed") {
         pending_feedback_->committed = true;
         PresentWordFeedback();
       } else pending_feedback_.reset();
     }
-    std::u16string result(status_->GetText());
-    if (!report.empty() && outcome != "failed" && outcome != "stale") result = report;
-    else if (outcome == "draft") result = GetStringUTF16(IDS_CROFFICE_CODEX_DRAFT_CREATED);
-    else if (result.empty() || outcome == "stale") {
-      const int message = outcome == "failed" ? IDS_CROFFICE_SCRIPT_FAILED :
-          outcome == "stale" ? IDS_CROFFICE_SCRIPT_STALE :
+    std::u16string result(message);
+    if (result.empty()) {
+      const int id = outcome == "draft" ? IDS_CROFFICE_CODEX_DRAFT_CREATED :
+          outcome == "failed" ? IDS_CROFFICE_SCRIPT_FAILED :
+          outcome == "stale" ? IDS_CROFFICE_AI_STALE :
           outcome == "unchanged" ? IDS_CROFFICE_AI_UNCHANGED : IDS_CROFFICE_AI_APPLIED;
-      result = GetStringUTF16(message);
+      result = GetStringUTF16(id);
     }
     auto state = CodexReplyState::kSuccess;
     if (outcome == "unchanged") state = CodexReplyState::kNeutral;
@@ -20771,15 +23491,20 @@ class EditorView : public OfficeEditor,
     }
   }
 
-  std::string_view ApplyDocumentScript(ScriptTarget& target, DocumentScriptResult result) {
+  struct ScriptUpdateResult {
+    std::string_view outcome;
+    std::u16string message = {};
+  };
+
+  ScriptUpdateResult ApplyDocumentScript(ScriptTarget& target, DocumentScriptResult result) {
     auto outcome = [&]() -> std::string_view {
       return document_->revision() == target.revision ? "unchanged" : "changed";
     };
     if (result.history_redo) {
       const auto previous = document_->snapshot;
-      History(*result.history_redo);
+      History(/*keep_word_viewport=*/false, *result.history_redo);
       UpdateControls();
-      return previous != document_->snapshot ? "changed" : outcome();
+      return {previous != document_->snapshot ? "changed" : outcome()};
     }
     if (document_->format == "xlsx") {
       if (!result.added_sheets.empty()) {
@@ -20789,22 +23514,19 @@ class EditorView : public OfficeEditor,
         if (committed) SyncSheetTabs();
         const size_t sheet = committed ? document_->visible_sheets.back() : target.section;
         RedrawSheet(sheet, document_->blocks.size());
-        if (!committed) { Message(IDS_CROFFICE_SCRIPT_STALE); return "stale"; }
+        if (!committed) return {"stale", GetStringUTF16(IDS_CROFFICE_AI_STALE)};
         QueueSheetAddress(sheet, CellAddress{1, 0}, true);
       } else if (!result.cells.empty() || !result.track_sizes.empty()) {
         bool committed = false;
         ApplySheetStructure([&] {
           committed = document_->CommitScriptCells(std::move(result.cells), result.cell_styles, result.number_formats, {}, result.track_sizes);
         });
-        if (!committed) { Message(IDS_CROFFICE_SCRIPT_STALE); return "stale"; }
+        if (!committed) return {"stale", GetStringUTF16(IDS_CROFFICE_AI_STALE)};
       }
       if (!result.sheet_summary.empty()) {
-        status_->SetText(result.sheet_summary);
-        UpdateControls();
-        return document_->revision() == target.revision ? "summary" : outcome();
+        return {document_->revision() == target.revision ? "summary" : outcome(), std::move(result.sheet_summary)};
       }
-      Message(target.codex ? (document_->revision() == target.revision ? IDS_CROFFICE_AI_UNCHANGED : IDS_CROFFICE_AI_APPLIED) : 0);
-      return outcome();
+      return {outcome()};
     }
     if (document_->format == "pptx") {
       if (!result.shape_offsets.empty() || !result.shape_fills.empty() || !result.picture_sizes.empty()) {
@@ -20820,21 +23542,19 @@ class EditorView : public OfficeEditor,
         }
         RefreshSlideFills();
         UpdateControls();
-        Message(target.codex ? (document_->revision() == target.revision ? IDS_CROFFICE_AI_UNCHANGED : IDS_CROFFICE_AI_APPLIED) : 0);
-        return outcome();
+        return {outcome()};
       }
-      if (!document_->CommitSlideText(result.paragraphs)) { Message(IDS_CROFFICE_SCRIPT_FAILED); return "failed"; }
+      if (!document_->CommitSlideText(result.paragraphs)) return {"failed", GetStringUTF16(IDS_CROFFICE_SCRIPT_FAILED)};
       const bool changed = document_->revision() != target.revision;
       if (changed && pages_[page_].section == target.section) DrawPage();
-      const int unchanged = result.submitted_edits ? IDS_CROFFICE_AI_UNCHANGED : IDS_CROFFICE_SLIDE_NO_EDITS;
-      Message(target.codex ? (changed ? IDS_CROFFICE_AI_APPLIED : unchanged) : 0);
-      return outcome();
+      if (!changed && !result.submitted_edits)
+        return {"unchanged", GetStringUTF16(IDS_CROFFICE_SLIDE_NO_EDITS)};
+      return {outcome()};
     }
     if (result.draft) {
       if (result.new_document) {
-        Message(0);
         host_->OpenDraftTab(std::move(*result.draft));
-        return "draft";
+        return {"draft"};
       }
       DetachParagraphViews();
       const auto* typing = target.cursor.block == result.cursor.block &&
@@ -20848,19 +23568,19 @@ class EditorView : public OfficeEditor,
         }
       }
       ShowParagraphChange(end);
-      Message(document_->revision() == target.revision ? IDS_CROFFICE_AI_UNCHANGED : IDS_CROFFICE_AI_APPLIED);
-      return outcome();
+      return {outcome(), GetStringUTF16(document_->revision() == target.revision ?
+          IDS_CROFFICE_AI_UNCHANGED : IDS_CROFFICE_AI_APPLIED)};
     }
     const bool had_cursor = target.cursor.block != SIZE_MAX;
     if (!had_cursor) {
-      if (document_->blocks.empty()) { Message(IDS_CROFFICE_AI_STALE); return "stale"; }
+      if (document_->blocks.empty()) return {"stale", GetStringUTF16(IDS_CROFFICE_AI_STALE)};
       target.cursor = result.cursor = {target.ai_page && !target.ai_page->ranges.empty() ?
           target.ai_page->ranges.begin()->first : 0, gfx::Range(0)};
     }
     const bool structural = !result.word_edits.inserted.empty();
     Cursor after = result.cursor;
     bool restore_live_cursor = false;
-    if (target.codex && !follow_ai_edits_) {
+    if (!follow_ai_edits_) {
       if (const auto* field = ActiveField(); field && (field->index != target.cursor.block ||
           field->DocumentSelection() != target.cursor.selection)) {
         after = {field->index, field->DocumentSelection()};
@@ -20877,12 +23597,20 @@ class EditorView : public OfficeEditor,
     const uint64_t before = document_->revision();
     auto* tracked = pending_feedback_ && pending_feedback_->command == target.timing.id ?
         &pending_feedback_->ranges : nullptr;
+    WordEditRanges changed_ranges;
+    const auto& stories = result.word_edits.stories;
+    const bool body_only = !structural && result.word_edits.pages.empty() && stories.parts.empty() &&
+        stories.bindings.empty() && !stories.enable_even_headers && !result.paragraphs.empty() &&
+        std::ranges::all_of(result.paragraphs, [&](const auto& entry) {
+          return entry.first < document_->blocks.size() && document_->blocks[entry.first].body_paragraph &&
+                 !document_->blocks[entry.first].floating_text;
+        });
+    if (body_only && !tracked) tracked = &changed_ranges;
     if (tracked) *tracked = std::move(result.word_feedback_ranges);
     if (!document_->CommitScriptEdits(target.cursor, result.cursor, std::move(result.paragraphs),
                                       std::move(result.word_edits), tracked)) {
       if (structural) ShowParagraphChange(target.cursor);
-      Message(IDS_CROFFICE_SCRIPT_FAILED);
-      return "failed";
+      return {"failed", GetStringUTF16(IDS_CROFFICE_SCRIPT_FAILED)};
     }
     typing_.cursor.reset();
     if (restore_live_cursor) {
@@ -20896,19 +23624,18 @@ class EditorView : public OfficeEditor,
     }
     if (structural) ShowParagraphChange(after);
     else if (document_->revision() != before) {
-      if (had_cursor || restore_live_cursor) RefreshScriptDocument(after);
-      else ReflowWithPages({}, true);
+      const auto* changed = body_only ? tracked : nullptr;
+      if (had_cursor || restore_live_cursor) RefreshScriptDocument(after, changed);
+      else ReflowWithPages({}, true, changed);
     }
-    if (target.codex && result.page_replacements) {
+    if (result.page_replacements) {
       const size_t count = document_->revision() == before ? 0 : *result.page_replacements;
-      status_->SetText(l10n_util::GetStringFUTF16(IDS_CROFFICE_PAGE_REPLACEMENTS,
-          base::FormatNumber(target.ai_page->number), base::FormatNumber(count)));
-      UpdateControls();
-      return outcome();
+      return {outcome(), l10n_util::GetStringFUTF16(IDS_CROFFICE_PAGE_REPLACEMENTS,
+          base::FormatNumber(target.ai_page->number), base::FormatNumber(count))};
     }
-    const int unchanged = result.word_search_matched == false ? IDS_CROFFICE_WORD_NO_MATCH : IDS_CROFFICE_AI_UNCHANGED;
-    Message(target.codex ? (document_->revision() == before ? unchanged : IDS_CROFFICE_AI_APPLIED) : 0);
-    return outcome();
+    if (document_->revision() == before && result.word_search_matched == false)
+      return {"unchanged", GetStringUTF16(IDS_CROFFICE_WORD_NO_MATCH)};
+    return {outcome()};
   }
 
   void ChooseOpen() { Choose(false); }
@@ -20931,20 +23658,24 @@ class EditorView : public OfficeEditor,
     picker_->SelectFile(save ? ui::SelectFileDialog::SELECT_SAVEAS_FILE
                              : ui::SelectFileDialog::SELECT_OPEN_MULTI_FILE,
                         GetStringUTF16(save ? IDS_CROFFICE_SAVE_AS : IDS_CROFFICE_OPEN),
-                        save ? document_->path : base::FilePath(), &types_, 1,
+                        save ? (read_only_source_ ? document_->path.DirName() : document_->path) : base::FilePath(), &types_, 1,
                         save ? document_->format : "", GetWidget()->GetNativeWindow());
   }
 
   void FileSelected(const ui::SelectedFileInfo& file, int) override {
-    if (script_picker_) {
-      auto [target, page] = std::move(*script_picker_);
-      script_picker_.reset();
+    if (icon_picker_target_) {
+      auto target = *std::exchange(icon_picker_target_, {});
       picker_.reset();
-      if (close_pending_) { host_->ResumeClose(); return; }
-      if (!ScriptTargetCurrent(target)) { Message(IDS_CROFFICE_SCRIPT_STALE); return; }
+      if (!icon_choice_ || target.timing.id != codex_timing_.id || (GetVisible() && !CheckIconTarget(target)) ||
+          close_pending_) {
+        if (close_pending_) host_->ResumeClose();
+        return;
+      }
       script_running_ = true;
-      RunDocumentScript(file.path(), *document_, std::move(page), target.cursor, target.typing,
-          base::BindOnce(&EditorView::ScriptFinished, weak_.GetWeakPtr(), target));
+      codex_panel_->SetResult(target.timing.id, GetStringUTF16(IDS_CROFFICE_CODEX_APPLYING), CodexReplyState::kApplying);
+      base::ThreadPool::PostTaskAndReplyWithResult(FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
+          base::BindOnce(&ReadChartIconFile, file.path()),
+          base::BindOnce(&EditorView::ChartIconLoaded, weak_.GetWeakPtr(), target));
       UpdateControls();
       return;
     }
@@ -20964,7 +23695,7 @@ class EditorView : public OfficeEditor,
   }
 
   void FileSelectionCanceled() override {
-    script_picker_.reset();
+    icon_picker_target_.reset();
     picker_.reset();
     if (close_pending_) CancelPending();
     else UpdateControls();
@@ -20990,7 +23721,7 @@ class EditorView : public OfficeEditor,
   void Save() {
     if (!document_ || busy_)
       return;
-    if (document_->path.empty())
+    if (document_->path.empty() || read_only_source_)
       ChooseSave();
     else
       Write(document_->path);
@@ -21000,6 +23731,10 @@ class EditorView : public OfficeEditor,
     if (busy_ || !document_)
       return;
     if (!FinishComposition()) return;
+    if (read_only_source_ && destination == document_->path) {
+      Message(IDS_CROFFICE_READ_ONLY_DESTINATION);
+      return;
+    }
     if (host_->PathInUse(this, destination)) {
       Message(IDS_CROFFICE_PATH_IN_USE);
       return;
@@ -21019,7 +23754,12 @@ class EditorView : public OfficeEditor,
     const uint64_t generation = document_->calculation_generation();
     if (grid_) grid_->RememberSplitOrigins();
     auto changes = document_->Changes();
+    if (document_->format == "docx" && (document_->dirty() || !changes.empty()) && !document_->opening_viewport &&
+        !document_->track_revisions && !document_->original_preview)
+      changes.word_statistics = document_->CountWordStatistics();
+    changes.require_new_destination = read_only_source_;
     changes.workbook_tabs = ChangedWorkbookTabs();
+    changes.slide_last_view = selected_slide_view_;
     if (document_->format == "pptx" && !changes.blocks.empty()) {
       for (size_t i = 0; i < document_->blocks.size();) {
         const auto& block = document_->blocks[i];
@@ -21078,10 +23818,10 @@ class EditorView : public OfficeEditor,
                        document_->digest, std::move(changes), std::move(fields),
                        document_->has_file_name_field && document_->has_property_fields && !document_->filling_forms &&
                        destination != document_->path),
-        base::BindOnce(&EditorView::Saved, weak_.GetWeakPtr(), destination, revision, generation, tabs, std::move(selections)));
+        base::BindOnce(&EditorView::Saved, weak_.GetWeakPtr(), destination, revision, generation, selected_slide_view_, tabs, std::move(selections)));
   }
 
-  void Saved(base::FilePath destination, uint64_t revision, uint64_t generation,
+  void Saved(base::FilePath destination, uint64_t revision, uint64_t generation, std::optional<std::string> thumbnails,
              std::optional<DocumentEdits::WorkbookTabs> tabs, std::map<size_t, DocumentEdits::SheetSelection> selections, SaveResult result) {
     saving_ = busy_ = false;
     save_destination_.clear();
@@ -21102,11 +23842,16 @@ class EditorView : public OfficeEditor,
       }
     }
     path_ = destination;
+    read_only_source_ = false;
     saved_workbook_tabs_ = tabs;
+    saved_slide_view_ = thumbnails;
     for (auto* states : {&contents_undo_, &contents_redo_})
-      for (auto& state : *states) state.document->MarkSaved(destination, result.digest, UINT64_MAX, 0);
+      for (auto& state : *states) {
+        state.document->MarkSaved(destination, result.digest, UINT64_MAX, 0);
+        state.document->AcceptWordSaveTime(result.word_save_time, result.word_revision);
+      }
     document_->MarkSaved(std::move(destination), std::move(result.digest), revision, generation);
-    const bool saved_date_changed = document_->AcceptWordSaveTime(result.word_save_time);
+    const bool saved_date_changed = document_->AcceptWordSaveTime(result.word_save_time, result.word_revision);
     if (saved_date_changed && !close_pending_) Reflow();
     for (const auto& [sheet, selection] : selections) {
       if (sheet >= document_->worksheet_styles.size()) continue;
@@ -21119,7 +23864,7 @@ class EditorView : public OfficeEditor,
         styles.saved_panes = selection.panes;
       }
     }
-    if (save_again && (document_->dirty() || document_->HasUnsavedSheetSelection() || ChangedWorkbookTabs() != saved_workbook_tabs_) && !close_pending_) {
+    if (save_again && (document_->dirty() || document_->HasUnsavedSheetSelection() || ChangedWorkbookTabs() != saved_workbook_tabs_ || selected_slide_view_ != saved_slide_view_) && !close_pending_) {
       Write(document_->path);
       return;
     }
@@ -21162,6 +23907,13 @@ class EditorView : public OfficeEditor,
   raw_ptr<views::MdTextButton> keep_value_, revert_value_;
   bool resume_focus_ = false;
   bool resume_codex_focus_ = false;
+  struct CodexSelection {
+    Cursor cursor;
+    gfx::Range line;
+    uint64_t revision;
+    bool read_only;
+  };
+  std::optional<CodexSelection> codex_selection_;
   gfx::SelectionModel selection_;
   gfx::PointF saved_offset_;
   double manual_scale_ = 1.0;
@@ -21170,6 +23922,7 @@ class EditorView : public OfficeEditor,
   base::OneShotTimer reflow_timer_;
   base::OneShotTimer pagination_timer_;
   std::optional<Cursor> pending_style_cursor_;
+  bool reveal_style_cursor_ = true;
   std::unique_ptr<WordPagination> opening_layout_;
   bool reflow_pending_ = false;
   std::vector<ContentsHistory> contents_undo_, contents_redo_;
@@ -21185,7 +23938,7 @@ class EditorView : public OfficeEditor,
   uint64_t opening_generation_ = 0;
   std::optional<OpeningViewport> wanted_viewport_;
   std::vector<WordMetrics> metrics_;
-  std::map<std::tuple<size_t, std::string, bool, bool>, std::pair<int, std::vector<gfx::Rect>>> static_story_heights_;
+  WordStoryHeights static_story_heights_;
   std::vector<size_t> field_blocks_;
   std::vector<std::vector<std::pair<size_t, size_t>>> locations_;
   bool note_labels_changed_ = false;
@@ -21209,6 +23962,8 @@ class EditorView : public OfficeEditor,
   std::optional<size_t> playback_previous_;
   int playback_step_ = 0;
   views::ViewTracker slide_background_picture_;
+  views::ViewTracker guide_overlay_;
+  base::WeakPtr<SlideObjectOutline> slide_hover_outline_, slide_selection_outline_, slide_mention_outline_;
   std::map<int, SlideFrame> slide_frames_;
   std::optional<int> selected_shape_;
   base::WeakPtr<OfficePictureView> selected_word_chart_view_;
@@ -21230,7 +23985,6 @@ class EditorView : public OfficeEditor,
   bool updating_ = false;
   std::optional<WordDraft> opening_draft_;
   raw_ptr<WordAiFeedback> ai_feedback_ = nullptr;
-  raw_ptr<views::MdTextButton> ai_undo_;
   std::optional<uint64_t> ai_edit_revision_;
   std::optional<PendingWordFeedback> pending_feedback_;
   gfx::Rect feedback_viewport_;
@@ -21238,6 +23992,7 @@ class EditorView : public OfficeEditor,
   bool follow_ai_edits_ = false;
   gfx::PointF submitted_offset_;
   raw_ptr<CodexPanel> codex_panel_ = nullptr;
+  base::UnguessableToken mention_id_ = base::UnguessableToken::Create();
   CodexClient codex_client_;
   std::string codex_thread_;
   std::shared_ptr<std::atomic_bool> codex_request_;
@@ -21245,11 +24000,19 @@ class EditorView : public OfficeEditor,
   base::OnceClosure pending_codex_;
   uint64_t script_epoch_ = 0;
   bool script_running_ = false;
-  std::optional<ScriptRequest> script_picker_;
+  std::unique_ptr<ChartIconChoice> icon_choice_;
+  std::vector<std::string> icon_images_;
+  std::optional<ScriptTarget> icon_picker_target_;
   bool choosing_save_ = false;
   scoped_refptr<ui::SelectFileDialog> picker_;
   ui::SelectFileDialog::FileTypeInfo types_;
+  SlideNotesPrinter notes_printer_;
+  bool printing_notes_ = false;
   bool tools_visible_ = true;
+  bool show_word_grid_ = false;
+  bool read_only_source_ = false;
+  std::string active_slide_view_;
+  std::optional<std::string> selected_slide_view_, saved_slide_view_;
   bool show_pane_ = false;
   bool use_opening_zoom_ = true, align_opening_text_ = false;
   bool fit_width_ = true;
@@ -21265,6 +24028,7 @@ class EditorView : public OfficeEditor,
   raw_ptr<AddWorksheetButton> add_sheet_;
   raw_ptr<NavigationPane> pane_;
   raw_ptr<SlideNavigationPane> slide_pane_;
+  raw_ptr<PresentationOutlinePane> presentation_outline_;
   raw_ptr<SlidePaneDivider> slide_divider_;
   raw_ptr<views::View> context_, workspace_, start_, footer_, notice_;
   raw_ptr<WorksheetTabRow> sheets_ = nullptr;
@@ -21282,7 +24046,7 @@ class EditorView : public OfficeEditor,
   raw_ptr<views::ImageButton> previous_, next_, navigator_;
   raw_ptr<views::MdTextButton> discard_, cancel_;
   raw_ptr<views::BoxLayout> center_layout_;
-  raw_ptr<views::ScrollView> notes_pane_;
+  raw_ptr<NotesTextScrollView> notes_pane_;
   std::shared_ptr<const std::vector<Block>> displayed_notes_;
   std::optional<NoteKey> displayed_note_key_;
   double slide_height_fraction_ = 1;

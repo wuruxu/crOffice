@@ -25,7 +25,7 @@ namespace croffice {
 namespace {
 
 size_t FormatSignature(const Block& b) {
-  size_t signature = absl::HashOf(b.style, b.alignment, b.edited_cell_fill.value_or(b.ParagraphPaper()),
+  size_t signature = absl::HashOf(b.style, b.alignment, b.EffectiveCellAlignment(), b.edited_cell_fill.value_or(b.ParagraphPaper()),
                                   b.space_before, b.space_after, b.line);
   size_t end = 0;
   std::optional<size_t> previous;

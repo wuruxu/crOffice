@@ -26,6 +26,7 @@ class PictureLoader {
   using Reply = base::OnceCallback<void(Result)>;
   void Request(const std::string& part, gfx::Size size, bool svg, Reply reply = {});
   void ClearPrefetch();
+  void WhenReady(base::OnceClosure resume);
   base::SequenceBound<GifPlayback> OpenGif(const std::string& part) const;
 
  private:
@@ -45,6 +46,7 @@ class PictureLoader {
   std::map<Key, Entry> entries_;
   std::deque<Key> visible_, prefetch_;
   std::optional<Key> in_flight_;
+  std::vector<base::OnceClosure> ready_;
   bool start_posted_ = false;
   uint64_t clock_ = 0;
   int64_t pixels_ = 0, svg_bytes_ = 0;
