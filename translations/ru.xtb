@@ -349,4 +349,24 @@
   <translation id="194185497243734397">Знаки с пробелами</translation>
   <translation id="2105002083830824660">Диаграмма</translation>
   <translation id="4244585830675386459">Перетащите, чтобы изменить высоту поля ввода. Дважды щёлкните, чтобы восстановить высоту по умолчанию.</translation>
+  <translation id="1203320568413057433">Чтобы добавить примечание, выделите текст в одном редактируемом абзаце основного текста или в ячейке таблицы.</translation>
+  <translation id="6597985552263413410">Перед добавлением примечания отключите запись исправлений.</translation>
+  <translation id="2034125404654984480">Ответить (Ctrl+Enter для отправки)</translation>
+  <translation id="7008505217486921990">Не удалось отправить ответ.</translation>
+  <translation id="293796669683825859">Комментарии</translation>
+  <translation id="2902312830803030883">Другие действия</translation>
+  <translation id="8023138010740281123">Развернуть текст</translation>
+  <translation id="5383444837068353997">Свернуть текст</translation>
+  <translation id="3609286994317005842">Изменить комментарий</translation>
+  <translation id="6637870182077520722">Изменить текст…</translation>
+  <translation id="6429282051199368520">Изменить автора…</translation>
+  <translation id="5157653025449042213">Цвет текста…</translation>
+  <translation id="2846203966112692001">Копировать текст комментария</translation>
+  <translation id="302779757958798611">Копировать обсуждение</translation>
+  <translation id="1732766937249033965">Копировать ответ</translation>
+  <translation id="6088724652189512881">Удалить комментарий</translation>
+  <translation id="3739363631271559799">Удалить комментарий и ответы</translation>
+  <translation id="5586264215164903239">Удалить этот ответ</translation>
+  <translation id="7569983096843329377">Чёрный</translation>
+  <translation id="8110464376189468640">Не удалось обновить комментарий.</translation>
 </translationbundle>

@@ -68,6 +68,10 @@ std::string_view Builtin(int id) {
     case 38: return "#,##0 ;[Red](#,##0)";
     case 39: return "#,##0.00;(#,##0.00)";
     case 40: return "#,##0.00;[Red](#,##0.00)";
+    case 41: return R"fmt(_(* #,##0_);_(* (#,##0);_(* "-"_);_(@_))fmt";
+    case 42: return R"fmt(_("$"* #,##0_);_("$"* (#,##0);_("$"* "-"_);_(@_))fmt";
+    case 43: return R"fmt(_(* #,##0.00_);_(* (#,##0.00);_(* "-"??_);_(@_))fmt";
+    case 44: return R"fmt(_("$"* #,##0.00_);_("$"* (#,##0.00);_("$"* "-"??_);_(@_))fmt";
     case 45: return "mm:ss";
     case 46: return "[h]:mm:ss";
     case 47: return "mm:ss.0";
@@ -235,6 +239,7 @@ std::optional<std::u16string> TextSection(std::string_view code, std::u16string_
     char16_t ch = pattern[i];
     if (ch == u'"') quoted = !quoted;
     else if (quoted || ch == u' ') out += ch;
+    else if ((ch == u'_' || ch == u'*') && i + 1 < pattern.size()) ++i;
     else if (ch == u'@') {
       if (out.size() + value.size() > std::max<size_t>(32767, value.size() + 256)) return {};
       out += value;
@@ -508,8 +513,51 @@ std::optional<std::u16string> Fraction(double number, std::string_view code, dou
   return *prefix + out + suffix;
 }
 
+std::optional<std::u16string> FormatCell(double number, std::string_view code, bool date1904, double* rounded, const char* locale);
+
+// Split a space-filled accounting section at its elastic gap. Keep the widths
+// reserved by underscores and optional digits separate from the visible text.
+std::optional<OfficeDocument::AccountingNumber> AccountingSection(double number, std::string_view code, bool date1904,
+                                                                  double* rounded, const char* locale) {
+  if (!code.starts_with("_") || !code.contains("* ")) return {};
+  OfficeDocument::AccountingNumber layout;
+  auto pattern = base::UTF8ToUTF16(code);
+  if (pattern.size() < 4 || pattern[1] == u'"') return {};
+  layout.left_space = pattern.substr(1, 1);
+  size_t gap = 2;
+  bool quoted = false;
+  for (; gap + 1 < pattern.size(); ++gap) {
+    if (!quoted && pattern[gap] == u'\\') ++gap;
+    else if (pattern[gap] == u'"') quoted = !quoted;
+    else if (!quoted && pattern[gap] == u'*') break;
+  }
+  if (gap + 1 >= pattern.size() || pattern[gap + 1] != u' ') return {};
+  const std::u16string_view tokens(pattern);
+  auto prefix = TextSection(base::UTF16ToUTF8(tokens.substr(2, gap - 2)), {});
+  if (!prefix) return {};
+  layout.prefix = std::move(*prefix);
+  auto value = tokens.substr(gap + 2);
+  if (value.size() >= 2 && value[value.size() - 2] == u'_') {
+    layout.right_space = value.back();
+    value.remove_suffix(2);
+  }
+  if (value.starts_with(u"\"-\"")) {
+    while (value.ends_with(u'?')) {
+      layout.right_space.insert(layout.right_space.begin(), u'0');
+      value.remove_suffix(1);
+    }
+  }
+  if (value.empty() || value.find(u'*') != value.npos) return {};
+  auto text = FormatCell(number, base::UTF16ToUTF8(value), date1904, rounded, locale);
+  if (!text) return {};
+  layout.value = std::move(*text);
+  return layout;
+}
+
 std::optional<std::u16string> FormatCell(double number, std::string_view code, bool date1904, double* rounded, const char* locale) {
   if (code.empty()) return std::u16string();
+  if (auto accounting = AccountingSection(number, code, date1904, rounded, locale))
+    return accounting->prefix + accounting->value;
   if (base::EqualsCaseInsensitiveASCII(code, "General")) return base::NumberToString16(number);
   if (code.starts_with('[') && !code.starts_with("[$")) {
     if (!date1904 && number < 0 && Elapsed(0, code, nullptr, locale)) return u"#####";
@@ -804,7 +852,18 @@ std::optional<double> OfficeDocument::ParseCellNumber(size_t style, std::string_
 
 std::string_view OfficeDocument::CellFormatCode(size_t style) const {
   if (style >= cell_styles.size()) return {};
-  const int id = cell_styles[style].number_format;
+  return NumberFormatCode(cell_styles[style].number_format);
+}
+
+std::optional<OfficeDocument::AccountingNumber> OfficeDocument::AccountingDisplay(double number, std::string_view code, bool date1904) {
+  if (code.size() > 256 || !code.contains("* ")) return {};
+  auto sections = Sections(code);
+  if (sections.empty()) return {};
+  auto active = NumericSection(sections, number);
+  return active ? AccountingSection(number, active->pattern, date1904, nullptr, active->Locale()) : std::nullopt;
+}
+
+std::string_view OfficeDocument::NumberFormatCode(int id) const {
   auto it = number_formats.find(id);
   if (!id && it == number_formats.end()) return "General";
   return it == number_formats.end() ? Builtin(id) : std::string_view(it->second);

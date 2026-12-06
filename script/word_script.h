@@ -32,6 +32,7 @@ struct DocumentScriptResult {
   std::map<size_t, std::vector<gfx::Range>> word_feedback_ranges;
   std::map<size_t, Block> paragraphs;
   ScriptWordEdits word_edits;
+  std::vector<WordCommentEdit> added_comments;
   std::map<std::string, WordBookmarkEdit> added_bookmarks;
   std::vector<WordBodyEdit> word_body_edits;
   std::vector<WordRevisionDecision> revision_decisions;
@@ -40,6 +41,9 @@ struct DocumentScriptResult {
   std::map<std::string, std::map<size_t, std::string>> story_styles;
   std::optional<bool> refresh_toc;
   std::map<std::string, bool> comment_resolutions;
+  std::map<std::string, std::u16string> comment_authors;
+  std::map<NoteKey, std::u16string> word_note_edits;
+  std::map<std::string, WordThreadEdit> comment_edits;
   std::map<size_t, WordCheckboxValue> form_values;
   SlideObjectEdits slide_objects;
   std::map<int, SlideFillEdit> shape_fills;
@@ -110,6 +114,9 @@ struct WordScriptPage {
     int first_slice_angle = 0;
   };
   std::vector<BodyChart> body_charts;
+  struct NoteParagraph { std::u16string text; bool can_edit; };
+  std::map<NoteKey, NoteParagraph> word_note_paragraphs;
+  std::vector<std::u16string> statistics_notes;
   std::shared_ptr<const DocumentReference> reference;
 };
 

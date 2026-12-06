@@ -5808,6 +5808,74 @@ bool Model::WriteConditional(const DocumentEdits::ConditionalEdit& edit) {
   return true;
 }
 
+bool Model::WriteSheetHyperlink(const DocumentEdits::SheetHyperlinkEdit& edit) {
+  if (edit.sheet >= worksheets.size() || doc->sheet_locked[edit.sheet] ||
+      doc->worksheet_styles[edit.sheet].protected_contents) return false;
+  const auto& part = worksheets[edit.sheet];
+  auto* sheet = package->Part(part);
+  if (!sheet || !sheet->Is(S, "worksheet")) return false;
+  const CellRange cell{edit.cell, edit.cell};
+  auto* list = sheet->First(S, "hyperlinks");
+  std::set<std::string> removed_ids;
+  if (list) {
+    for (auto* link : list->All(S, "hyperlink")) {
+      const auto ref = ReferenceRange(link->Attr("ref"), edit.sheet);
+      const auto area = ref ? ref->Resolve({}, {}) : std::nullopt;
+      std::vector<CellRange> kept;
+      if (!area || !SubtractValidationArea(*area, cell, kept)) continue;
+      for (const auto& strip : kept) {
+        auto copy = link->Clone();
+        copy->SetAttr("ref", ValidationAddress(strip));
+        list->Insert(std::move(copy), link);
+      }
+      auto rid = link->Attr("id", Ns::kOfficeRel);
+      if (!rid.empty()) removed_ids.insert(rid);
+      list->Take(link);
+      modified.insert(part);
+    }
+  }
+  if (!removed_ids.empty()) {
+    // A range split or another worksheet node can still use the relationship.
+    auto retain = [&](auto&& self, const Node& node) -> void {
+      for (const auto& attr : node.attrs)
+        if (Namespace(attr.uri) == Ns::kOfficeRel) removed_ids.erase(attr.value);
+      if (!removed_ids.empty()) for (const auto& child : node.children) self(self, *child);
+    };
+    retain(retain, *sheet);
+    const auto path = package->RelationshipPart(part);
+    if (!path.empty()) {
+      auto* rels = package->Part(path);
+      if (!rels) return false;
+      for (auto* rel : rels->All(Ns::kPackageRel, "Relationship"))
+        if (removed_ids.contains(rel->Attr("Id")) && rel->Attr("Type").ends_with("/hyperlink")) {
+          rels->Take(rel);
+          modified.insert(path);
+        }
+    }
+  }
+  if (edit.location.empty() && edit.url.empty()) {
+    if (list && list->All(S, "hyperlink").empty()) sheet->Take(list);
+    return true;
+  }
+  if (!list) {
+    auto* before = chart_xml::Before(sheet, " printOptions pageMargins pageSetup headerFooter rowBreaks colBreaks customProperties cellWatches ignoredErrors smartTags drawing legacyDrawing legacyDrawingHF drawingHF picture oleObjects controls webPublishItems tableParts extLst ");
+    list = sheet->Add("hyperlinks", before);
+  }
+  auto* link = list->Add("hyperlink");
+  link->SetAttr("ref", edit.cell.Name());
+  if (!edit.location.empty()) {
+    WorksheetStyles::Hyperlink target{cell};
+    if (!ResolveCellLink(edit.location, *doc, edit.sheet, target)) return false;
+    link->SetAttr("location", edit.location);
+  } else {
+    const std::string ns = sheet->uri.starts_with("http://purl.") ? "http://purl.oclc.org/ooxml/officeDocument/relationships" :
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    if (ExternalOfficeLink(edit.url).empty() || !chart_xml::LinkPart(*this, part, link, ns, "hyperlink", edit.url, "id", true)) return false;
+  }
+  modified.insert(part);
+  return true;
+}
+
 bool Model::WriteValidation(const DocumentEdits::ValidationEdit& edit) {
   if (edit.sheet >= worksheets.size() || doc->sheet_locked[edit.sheet] ||
       doc->worksheet_styles[edit.sheet].protected_contents || !edit.range.IsValid()) return false;
@@ -6327,6 +6395,223 @@ bool Model::WriteWorkbookTabs(Node* root, DocumentEdits::WorkbookTabs tabs) {
   if (original_slot >= doc->visible_sheets.size() || tabs.first != doc->visible_sheets[original_slot])
     view->SetAttr("firstSheet", base::NumberToString(first));
   modified.insert(package->main);
+  return true;
+}
+
+namespace {
+constexpr char kNoteVml[] = "urn:schemas-microsoft-com:vml";
+constexpr char kNoteClient[] = "urn:schemas-microsoft-com:office:excel";
+
+struct NoteDrawing {
+  std::string path;
+  raw_ptr<Node> root = nullptr;
+  std::map<CellAddress, Node*> shapes;
+  std::set<std::string> ids;
+  std::string type;
+  unsigned next_id = 1025;
+
+  bool Open(Model& model, const std::string& owner, Node* worksheet, const std::string& rel_ns, bool create) {
+    auto* drawing = worksheet->First(S, "legacyDrawing");
+    if (drawing) {
+      path = chart_xml::LinkedPart(*model.package, owner, drawing, "vmlDrawing");
+      if (path.empty()) return false;
+    } else if (create) {
+      path = chart_xml::NewPart(*model.package, model.package->main, "drawings/vmlDrawing", ".vml");
+      if (!model.package->AddPart(path, "<xml/>", "application/vnd.openxmlformats-officedocument.vmlDrawing")) return false;
+      drawing = worksheet->Add("legacyDrawing", chart_xml::Before(worksheet,
+          " legacyDrawingHF drawingHF picture oleObjects controls webPublishItems tableParts extLst "));
+      if (!chart_xml::LinkPart(model, owner, drawing, rel_ns, "vmlDrawing", path)) return false;
+      model.modified.insert(owner);
+      model.modified.insert("[Content_Types].xml");
+    } else return true;
+    root = model.package->Part(path);
+    if (!root) return false;
+    auto index = [&](auto& visit, Node* node) -> bool {
+      const auto id = node->Attr("id");
+      if (!id.empty()) ids.insert(id);
+      if (node->uri == kNoteVml && node->Local() == "shapetype" &&
+          std::ranges::any_of(node->attrs, [](const auto& attribute) {
+            return attribute.uri == "urn:schemas-microsoft-com:office:office" && attribute.name.ends_with(":spt") && attribute.value == "202";
+          })) type = id;
+      if (node->uri == kNoteClient && node->Local() == "ClientData" && node->Attr("ObjectType") == "Note" &&
+          node->parent && node->parent->uri == kNoteVml && node->parent->Local() == "shape") {
+        int row = -1, column = -1;
+        for (const auto& child : node->children) {
+          if (child->uri != kNoteClient) continue;
+          if (child->Local() == "Row") base::StringToInt(child->Value(), &row);
+          if (child->Local() == "Column") base::StringToInt(child->Value(), &column);
+        }
+        if (row >= 0 && row < 1048576 && column >= 0 && column < 16384 &&
+            !shapes.emplace(CellAddress{row + 1, column}, node->parent.get()).second) return false;
+      }
+      for (const auto& child : node->children) if (!visit(visit, child.get())) return false;
+      return true;
+    };
+    return index(index, root);
+  }
+
+  void Add(CellAddress cell) {
+    if (type.empty()) {
+      type = "_x0000_t202";
+      while (!ids.insert(type).second) type += "_";
+      auto* definition = chart_xml::Foreign(root, "v:shapetype", kNoteVml);
+      definition->SetAttr("id", type);
+      definition->SetAttr("coordsize", "21600,21600");
+      definition->SetAttr("xmlns:o", "urn:schemas-microsoft-com:office:office", "http://www.w3.org/2000/xmlns/");
+      definition->SetAttr("o:spt", "202", "urn:schemas-microsoft-com:office:office");
+      definition->SetAttr("path", "m,l,21600r21600,l21600,xe");
+    }
+    auto* shape = chart_xml::Foreign(root, "v:shape", kNoteVml);
+    std::string id;
+    do { id = "_x0000_s" + base::NumberToString(next_id++); } while (!ids.insert(id).second);
+    shape->SetAttr("id", id);
+    shape->SetAttr("type", "#" + type);
+    shape->SetAttr("style", "position:absolute;width:108pt;height:54pt;visibility:hidden");
+    shape->SetAttr("fillcolor", "#ffffe1");
+    chart_xml::Foreign(shape, "v:textbox", kNoteVml);
+    auto* data = chart_xml::Foreign(shape, "x:ClientData", kNoteClient);
+    data->SetAttr("ObjectType", "Note");
+    data->Add("MoveWithCells");
+    data->Add("SizeWithCells");
+    const int left = std::min(cell.column + 1, 16381), top = std::clamp(cell.row - 2, 0, 1048571);
+    data->Add("Anchor")->SetText(base::StringPrintf("%d, 8, %d, 2, %d, 8, %d, 2", left, top, left + 2, top + 4));
+    data->Add("Row")->SetText(base::NumberToString(cell.row - 1));
+    data->Add("Column")->SetText(base::NumberToString(cell.column));
+  }
+};
+}  // namespace
+
+bool Model::WriteSheetNotes(const DocumentEdits::SheetNoteTexts& edits) {
+  std::map<std::string, size_t> owners;
+  for (const auto& worksheet : worksheets) {
+    Relationships relations;
+    if (!package->ReadLinks(worksheet, relations)) return false;
+    for (const auto& [rid, rel] : relations)
+      if (rel.Is("comments") || rel.Is("vmlDrawing")) ++owners[rel.target];
+  }
+  for (const auto& [sheet, values] : edits) {
+    if (sheet >= worksheets.size() || doc->sheet_locked[sheet] || doc->worksheet_styles[sheet].protected_contents) return false;
+    const auto& notes = doc->worksheet_styles[sheet].notes;
+    if (std::ranges::none_of(values, [&](const auto& item) {
+          auto found = notes.find(item.first);
+          return item.second.author || (found == notes.end() ? item.second.text.has_value() :
+              found->second.thread || !item.second.text || found->second.comment.text != *item.second.text);
+        })) continue;
+    const auto& owner = worksheets[sheet];
+    auto* worksheet = package->Part(owner);
+    Relationships sheet_links;
+    if (!worksheet || !package->ReadLinks(owner, sheet_links)) return false;
+    const std::string rel_ns = worksheet->uri.starts_with("http://purl.") ? "http://purl.oclc.org/ooxml/officeDocument/relationships" :
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const bool adding = std::ranges::any_of(values, [](const auto& item) { return item.second.author.has_value(); });
+    const bool removing = std::ranges::any_of(values, [](const auto& item) { return !item.second.text.has_value(); });
+    const auto* legacy = worksheet->First(S, "legacyDrawing");
+    const auto drawing_id = legacy ? legacy->Attr("id", Ns::kOfficeRel) : std::string();
+    for (auto& [rid, relationship] : sheet_links) {
+      const bool drawing = (adding || removing) && rid == drawing_id && relationship.Is("vmlDrawing");
+      if ((!drawing && !relationship.Is("comments")) || owners[relationship.target] <= 1) continue;
+      const auto copy = chart_xml::CopyPeer(*this, relationship.target, drawing ? "vmlDrawing" : "comments");
+      const auto rels_path = package->RelationshipPart(owner);
+      auto* relations = package->Part(rels_path);
+      if (copy.empty() || !relations) return false;
+      for (auto* item : relations->All(Ns::kPackageRel, "Relationship"))
+        if (item->Attr("Id") == rid) item->SetAttr("Target", "/" + copy);
+      --owners[relationship.target];
+      relationship.target = copy;
+      modified.insert(rels_path);
+    }
+    const auto* rel = Related(sheet_links, "comments");
+    std::string path;
+    if (rel) path = rel->target;
+    else if (adding) {
+      path = chart_xml::NewPart(*package, package->main, "comments");
+      if (!package->AddPart(path, "<comments xmlns=\"" + worksheet->uri + "\"><authors/><commentList/></comments>",
+                            "application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml") ||
+          !chart_xml::LinkPart(*this, owner, nullptr, rel_ns, "comments", path)) return false;
+      modified.insert("[Content_Types].xml");
+    } else {
+      if (std::ranges::any_of(values, [](const auto& item) { return item.second.text.has_value(); })) return false;
+      continue;
+    }
+    auto* comments = package->Part(path);
+    auto* list = First(comments, S, "commentList");
+    auto* authors = First(comments, S, "authors");
+    if (!list || !authors) return false;
+    std::map<std::u16string, size_t> author_ids;
+    size_t next_author = 0;
+    for (auto* name : authors->All(S, "author")) author_ids.try_emplace(DecodeSheetString(name->Value()), next_author++);
+    std::map<CellAddress, Node*> records;
+    for (auto* item : list->All(S, "comment")) {
+      auto cell = CellAddress::Parse(item->Attr("ref"));
+      if (cell && values.contains(*cell) && !records.emplace(*cell, item).second) return false;
+    }
+    NoteDrawing drawing;
+    if ((adding || removing) && !drawing.Open(*this, owner, worksheet, rel_ns, adding)) return false;
+    for (const auto& [cell, edit] : values) {
+      auto old = notes.find(cell);
+      if (old != notes.end() && old->second.thread) return false;
+      auto it = records.find(cell);
+      Node* record = it == records.end() ? nullptr : it->second;
+      if (!edit.text) {
+        if (record) {
+          list->Take(record);
+          modified.insert(path);
+        }
+        if (auto shape = drawing.shapes.find(cell); shape != drawing.shapes.end()) {
+          shape->second->parent->Take(shape->second);
+          modified.insert(drawing.path);
+        }
+        continue;
+      }
+      if (edit.text->size() > 32767 || (!record && !edit.author)) return false;
+      if (edit.author) {
+        if (edit.author->empty() || edit.author->size() > 32767) return false;
+        if (!record) {
+          record = list->Add("comment");
+          record->SetAttr("ref", cell.Name());
+          record->Add("text");
+        }
+        auto [author, inserted] = author_ids.try_emplace(*edit.author, next_author);
+        if (inserted) {
+          authors->Add("author")->SetText(EncodeSheetString(*edit.author), true);
+          ++next_author;
+        }
+        record->SetAttr("authorId", base::NumberToString(author->second));
+        if (!drawing.shapes.contains(cell)) {
+          drawing.Add(cell);
+          modified.insert(drawing.path);
+        }
+      } else if (old != notes.end() && old->second.comment.text == *edit.text) continue;
+      auto* rich = record->First(S, "text");
+      if (!rich) return false;
+      rich->children.clear();
+      rich->Add("t")->SetText(EncodeSheetString(*edit.text), true);
+      modified.insert(path);
+    }
+    if (removing && !list->First(S, "comment") && rel) {
+      const auto rels_path = package->RelationshipPart(owner);
+      auto* relations = package->Part(rels_path);
+      auto* types = package->Part("[Content_Types].xml");
+      if (!relations || !types) return false;
+      for (auto* entry : relations->All(Ns::kPackageRel, "Relationship")) {
+        const auto it = sheet_links.find(entry->Attr("Id"));
+        if (it != sheet_links.end() && &it->second == rel) relations->Take(entry);
+      }
+      const auto comment_rels = package->RelationshipPart(path);
+      for (auto* entry : types->All(Ns::kTypes, "Override")) {
+        const auto part = entry->Attr("PartName");
+        if (base::EqualsCaseInsensitiveASCII(part, "/" + path) ||
+            (!comment_rels.empty() && base::EqualsCaseInsensitiveASCII(part, "/" + comment_rels))) types->Take(entry);
+      }
+      modified.insert({rels_path, "[Content_Types].xml"});
+      modified.erase(path);
+      package->removed_parts.insert(path);
+      if (!comment_rels.empty()) {
+        modified.erase(comment_rels);
+        package->removed_parts.insert(comment_rels);
+      }
+    }
+  }
   return true;
 }
 

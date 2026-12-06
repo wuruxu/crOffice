@@ -1000,6 +1000,7 @@ std::u16string PageFieldText(const Run& run, const WordPageNumber& page, size_t 
     switch (kind) {
       case WordFieldNumber::kDefault: return {};
       case WordFieldNumber::kArabic: return "decimal";
+      case WordFieldNumber::kOrdinal: return "ordinal";
       case WordFieldNumber::kUpperRoman: return "upperRoman";
       case WordFieldNumber::kUpperLetter: return "upperLetter";
       case WordFieldNumber::kLowerLetter: return "lowerLetter";
@@ -1008,8 +1009,8 @@ std::u16string PageFieldText(const Run& run, const WordPageNumber& page, size_t 
     return {};
   };
   const auto format = number_format(run.field_number);
-  auto page_text = [](const WordPageNumber& number, std::string_view picture) {
-    return picture.empty() ? number.label : number.chapter_prefix + WordNumber(number.value, picture);
+  auto page_text = [&run](const WordPageNumber& number, std::string_view picture) {
+    return picture.empty() ? number.label : number.chapter_prefix + WordNumber(number.value, picture, run.language);
   };
   if (run.property_result && run.property_result->condition && run.property_result->condition->UsesPage()) {
     const auto& condition = *run.property_result->condition;
@@ -1017,12 +1018,12 @@ std::u16string PageFieldText(const Run& run, const WordPageNumber& page, size_t 
       using Page = WordPropertyField::Condition::Operand::Page;
       if (operand.date) return operand.date->FormatClock(base::Time::Now());
       if (operand.page == Page::kNumber) return page_text(page, number_format(operand.format));
-      if (operand.page == Page::kSection) return WordNumber(page.section_number, number_format(operand.format));
+      if (operand.page == Page::kSection) return WordNumber(page.section_number, number_format(operand.format), run.language);
       if (operand.page == Page::kSectionPages) {
         if (!page.section_pages) return {};
-        return WordNumber(page.section_pages, number_format(operand.format));
+        return WordNumber(page.section_pages, number_format(operand.format), run.language);
       }
-      if (operand.page == Page::kCount) return WordNumber(count, number_format(operand.format));
+      if (operand.page == Page::kCount) return WordNumber(count, number_format(operand.format), run.language);
       if (!operand.quoted) {
         if (run.assigned_condition) {
           const auto& value = (*run.assigned_condition)[&operand == &condition.left ? 0 : 1];
@@ -1041,12 +1042,12 @@ std::u16string PageFieldText(const Run& run, const WordPageNumber& page, size_t 
     }
   }
   if (run.sequence_result) return *run.sequence_result;
-  if (run.field_code == "SECTION") return WordNumber(page.section_number, format);
+  if (run.field_code == "SECTION") return WordNumber(page.section_number, format, run.language);
   if (run.field_code == "SECTIONPAGES") {
     if (!page.section_pages) return run.text;
     if (!run.page_number_picture.empty())
       return OfficeDocument::FormatNumberCode(page.section_pages, run.page_number_picture, false).value_or(run.text);
-    return WordNumber(page.section_pages, format);
+    return WordNumber(page.section_pages, format, run.language);
   }
   if (run.field_code == "PAGE" || run.field_code == "NUMPAGES") {
     const bool current = run.field_code == "PAGE";
@@ -1055,7 +1056,7 @@ std::u16string PageFieldText(const Run& run, const WordPageNumber& page, size_t 
       if (!formatted) return run.text;
       return current ? page.chapter_prefix + *formatted : *formatted;
     }
-    return current ? page_text(page, format) : WordNumber(count, format);
+    return current ? page_text(page, format) : WordNumber(count, format, run.language);
   }
   if (run.text_reference) {
     const auto& cached = run.word_field_cache ? *run.word_field_cache : run.text;

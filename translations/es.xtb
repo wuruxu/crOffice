@@ -349,4 +349,24 @@
   <translation id="194185497243734397">Caracteres con espacios</translation>
   <translation id="2105002083830824660">Gráfico</translation>
   <translation id="4244585830675386459">Arrastra para ajustar la altura del cuadro de entrada. Haz doble clic para restablecer la altura predeterminada.</translation>
+  <translation id="1203320568413057433">Para añadir un comentario, selecciona texto en un solo párrafo editable del documento o en una celda de tabla.</translation>
+  <translation id="6597985552263413410">Desactiva el control de cambios antes de añadir un comentario.</translation>
+  <translation id="2034125404654984480">Responder (Ctrl+Enter para publicar)</translation>
+  <translation id="7008505217486921990">No se pudo publicar la respuesta.</translation>
+  <translation id="293796669683825859">Comentarios</translation>
+  <translation id="2902312830803030883">Más acciones</translation>
+  <translation id="8023138010740281123">Mostrar el texto completo</translation>
+  <translation id="5383444837068353997">Contraer el texto</translation>
+  <translation id="3609286994317005842">Editar comentario</translation>
+  <translation id="6637870182077520722">Editar texto…</translation>
+  <translation id="6429282051199368520">Cambiar autor…</translation>
+  <translation id="5157653025449042213">Color del texto…</translation>
+  <translation id="2846203966112692001">Copiar el texto del comentario</translation>
+  <translation id="302779757958798611">Copiar la conversación</translation>
+  <translation id="1732766937249033965">Copiar respuesta</translation>
+  <translation id="6088724652189512881">Eliminar comentario</translation>
+  <translation id="3739363631271559799">Eliminar comentario y respuestas</translation>
+  <translation id="5586264215164903239">Eliminar esta respuesta</translation>
+  <translation id="7569983096843329377">Negro</translation>
+  <translation id="8110464376189468640">No se ha podido actualizar el comentario.</translation>
 </translationbundle>

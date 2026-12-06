@@ -9,9 +9,9 @@ Node* Child(Node* parent, std::string_view tag);
 Node* Before(Node* parent, std::string_view tags);
 Node* Element(Node* parent, std::string_view tag, std::string_view following = {});
 Node* Foreign(Node* parent, std::string tag, const std::string& uri, Node* before = nullptr);
-std::string NewPart(Package& pkg, const std::string& directory_of, std::string_view stem);
+std::string NewPart(Package& pkg, const std::string& directory_of, std::string_view stem, std::string_view extension = ".xml");
 bool LinkPart(Model& model, const std::string& owner, Node* reference, const std::string& rel_ns,
-              const std::string& role, const std::string& target, std::string_view attribute = "id");
+              const std::string& role, const std::string& target, std::string_view attribute = "id", bool external = false);
 std::string LinkedPart(Package& pkg, const std::string& owner, Node* ref, const char* role);
 std::string CopyPeer(Model& model, const std::string& source, const std::string& stem);
 // Create an editable column or pie chart with caches and its own embedded workbook.

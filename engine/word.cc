@@ -1067,6 +1067,15 @@ void ReadPicture(Model& model, Node* drawing, size_t before_run, Block& block, i
                       before_run, PictureSource(fill)};
   ReadPictureEffects(image, blip, [&](Node* node) { return WordDrawingColor(node, theme); });
   image.svg_part = std::move(svg);
+  if (pic) {
+    auto* xfrm = First(DrawingChild(pic, "spPr", pic->uri), A, "xfrm");
+    int angle = 0;
+    if (base::StringToInt(Attr(xfrm, "rot"), &angle))
+      image.word_picture_rotation = (angle % 21600000) / 60000.f;
+    const auto horizontal = Attr(xfrm, "flipH"), vertical = Attr(xfrm, "flipV");
+    image.word_flip_x = horizontal == "1" || horizontal == "true";
+    image.word_flip_y = vertical == "1" || vertical == "true";
+  }
   if (chart) {
     image.word_chart_id = Attr(DrawingChild(shape, "docPr", shape->uri), "id");
     image.word_chart_type = "other";
@@ -1158,11 +1167,11 @@ void ReadPicture(Model& model, Node* drawing, size_t before_run, Block& block, i
   base::StringToUint(shape->Attr("relativeHeight"), &object.order);
 }
 
-void ReadCommentBody(Node* node, WordComment& comment, std::string& paragraph, bool& first) {
+void ReadCommentBody(Node* node, WordComment& comment, Node*& paragraph, bool& first, const WordTheme& theme) {
   if (node->Is(W, "p")) {
     if (!first) comment.text += u'\n';
     first = false;
-    paragraph = ExtensionAttribute(node, "http://schemas.microsoft.com/office/word/2010/wordml", "paraId");
+    paragraph = node;
   } else if (node->Is(W, "t")) {
     comment.text += base::UTF8ToUTF16(node->Value());
     return;
@@ -1170,14 +1179,26 @@ void ReadCommentBody(Node* node, WordComment& comment, std::string& paragraph, b
   else if (node->Is(W, "br") || node->Is(W, "cr")) comment.text += u'\n';
   else if (node->Is(W, "del") || node->Is(W, "moveFrom")) return;
   if (IsAlternate(*node)) {
-    if (auto* branch = SelectBranch(*node)) ReadCommentBody(branch, comment, paragraph, first);
+    if (auto* branch = SelectBranch(*node)) ReadCommentBody(branch, comment, paragraph, first, theme);
     return;
   }
-  for (const auto& child : node->children) ReadCommentBody(child.get(), comment, paragraph, first);
+  const size_t start = comment.text.size();
+  for (const auto& child : node->children) ReadCommentBody(child.get(), comment, paragraph, first, theme);
+  if (node->Is(W, "r") && start < comment.text.size()) {
+    auto* properties = node->First(W, "rPr");
+    auto* weight = First(properties, W, "b");
+    if (!weight) weight = First(properties, W, "bCs");
+    auto* color = First(properties, W, "color");
+    const bool bold = weight && On(Val(weight));
+    const auto rgb = WordColor(color, Val(color), theme);
+    if (bold || rgb) comment.styles.push_back({gfx::Range(start, comment.text.size()), bold, rgb});
+  }
 }
 
-void ReadCommentThreads(Model& model, Node* comments, Node* extension, bool writable) {
-  if (!comments || !comments->Is(W, "comments")) return;
+Node* ReadCommentThreads(Model& model, Node* comments, Node* extension, bool writable, const WordTheme& theme,
+                         const std::optional<DocumentEdits::CommentReply>& reply) {
+  if (!comments || !comments->Is(W, "comments")) return nullptr;
+  Node* reply_parent = nullptr;
   struct Entry {
     std::string id;
     WordComment content;
@@ -1191,10 +1212,15 @@ void ReadCommentThreads(Model& model, Node* comments, Node* extension, bool writ
     if (id.empty()) continue;
     auto& entry = entries.emplace_back();
     entry.id = std::move(id);
+    entry.content.comment_id = entry.id;
     entry.content.author = base::UTF8ToUTF16(Val(item, "author"));
-    std::string paragraph;
+    Node* last = nullptr;
     bool first = true;
-    ReadCommentBody(item, entry.content, paragraph, first);
+    ReadCommentBody(item, entry.content, last, first, theme);
+    const auto paragraph = last ? ExtensionAttribute(last, kWord14, "paraId") : std::string();
+    entry.content.can_reply = writable && last;
+    entry.content.can_set_author = writable;
+    if (reply && entry.id == reply->parent_id) reply_parent = last;
     entry.content.paragraph_id = base::ToUpperASCII(paragraph);
     entry.content.can_resolve = writable && extension && !paragraph.empty();
     if (!paragraph.empty()) paragraphs.emplace(base::ToUpperASCII(paragraph), entries.size() - 1);
@@ -1226,9 +1252,10 @@ void ReadCommentThreads(Model& model, Node* comments, Node* extension, bool writ
       item.content.depth = depth;
       model.comment_threads.emplace(item.id, thread);
       thread->push_back(std::move(item.content));
-      for (auto reply : base::Reversed(item.replies)) pending.emplace_back(reply, depth + 1);
+      for (auto child_index : base::Reversed(item.replies)) pending.emplace_back(child_index, depth + 1);
     }
   }
+  return reply_parent;
 }
 
 void ReadRangeBoundary(Model& model, Node* node, Bookmark position) {
@@ -1372,6 +1399,7 @@ bool FieldNumberSwitch(std::string_view token, WordFieldNumber& format) {
   else if (token == "alphabetic") format = WordFieldNumber::kLowerLetter;
   else if (token == "ROMAN") format = WordFieldNumber::kUpperRoman;
   else if (token == "roman") format = WordFieldNumber::kLowerRoman;
+  else if (base::EqualsCaseInsensitiveASCII(token, "Ordinal")) format = WordFieldNumber::kOrdinal;
   else if (base::EqualsCaseInsensitiveASCII(token, "ARABIC")) format = WordFieldNumber::kArabic;
   else return base::EqualsCaseInsensitiveASCII(token, "MERGEFORMAT");
   return true;
@@ -1587,6 +1615,15 @@ void FinishFieldButton(Model& model, WordField& field, Block& block, Binding& bi
       it->second.first_run = first_run + block.runs.size();
   }
   emit(label.size());
+}
+
+const std::string* ExternalHyperlinkTarget(const Relationships& links, const std::string& id) {
+  const auto rel = links.find(id);
+  if (rel == links.end() || !rel->second.external) return nullptr;
+  const std::string_view type = rel->second.type;
+  const auto slash = type.rfind('/');
+  return slash != type.npos && type.substr(slash + 1) == "hyperlink" && Namespace(type.substr(0, slash)) == Ns::kOfficeRel ?
+      &rel->second.target : nullptr;
 }
 
 void SetExternalLink(Block& block, Run& run, const std::string& address, const std::string& anchor, std::string_view tip = {}) {
@@ -3353,15 +3390,9 @@ void ReadInline(Model& model, Node* node, const Styles& styles, const Run& inher
     }
     if (node->Is(W, "r") && tag == "commentReference") {
       block.editable = false;
-      if (auto it = model.comment_threads.find(Val(child.get(), "id")); it != model.comment_threads.end()) {
-        auto& marker = block.pictures.emplace_back();
-        marker.before_run = block.runs.size();
-        marker.size = gfx::Size(16, 16);
-        marker.comment_id = it->first;
-        marker.comment = it->second;
-        const auto& root = marker.comment->front();
-        marker.description = root.author.empty() ? root.text : root.author;
-      }
+      const auto id = Val(child.get(), "id");
+      if (!model.page_story && model.doc->word_comments.contains(id))
+        model.comment_references.try_emplace(id, Bookmark{objects.start.block, objects.start.first_run + block.runs.size()});
       continue;
     }
     // A field inside the macro's display text can supply a cached argument
@@ -3477,13 +3508,11 @@ void ReadInline(Model& model, Node* node, const Styles& styles, const Run& inher
       const auto id = Attr(child.get(), "id", Ns::kOfficeRel);
       const auto anchor = Val(child.get(), "anchor");
       const auto tip = Val(child.get(), "tooltip");
-      if (id.empty()) SetWordLink(block, linked, anchor, tip);
-      else if (auto rel = model.links.find(id); rel != model.links.end() && rel->second.external) {
-        const auto type = std::string_view(rel->second.type);
-        auto slash = type.rfind('/');
-        if (slash != type.npos && type.substr(slash + 1) == "hyperlink" && Namespace(type.substr(0, slash)) == Ns::kOfficeRel)
-          SetExternalLink(block, linked, rel->second.target, anchor, tip);
-      }
+      if (auto imported = model.imported_hyperlinks.find(child.get()); imported != model.imported_hyperlinks.end())
+        SetExternalLink(block, linked, imported->second, anchor, tip);
+      else if (id.empty()) SetWordLink(block, linked, anchor, tip);
+      else if (const auto* target = ExternalHyperlinkTarget(model.links, id))
+        SetExternalLink(block, linked, *target, anchor, tip);
       ReadInline(model, child.get(), styles, linked, block, binding, fields, objects);
     } else if (tag == "smartTag" || tag == "customXml" ||
                tag == "ins" || tag == "moveTo" || tag == "sdt" || tag == "sdtContent" || tag == "fldSimple") {
@@ -4801,6 +4830,7 @@ std::unique_ptr<Node> ReadWordChunk(Model& model, Node& anchor, Styles& styles) 
     };
     struct Drawing { raw_ptr<Node> source, target; Model::ImportedImageParts parts; };
     std::vector<Drawing> drawings;
+    std::map<Node*, std::string> hyperlinks;
     auto count_children = [&](auto& self, const Node& node) -> bool {
       if (node.children.size() > kMaxDocumentBlocks * 4 - model.imported_word_nodes) return false;
       model.imported_word_nodes += node.children.size();
@@ -4829,7 +4859,15 @@ std::unique_ptr<Node> ReadWordChunk(Model& model, Node& anchor, Styles& styles) 
           if (parts.bitmap.empty() && parts.svg.empty()) continue;
           if (!count_children(count_children, *child)) return false;
           drawings.push_back({child.get(), out.Add("drawing"), std::move(parts)});
-        } else if (name == "hyperlink" || name == "sdt" || name == "sdtContent" || name == "ins") {
+        } else if (name == "hyperlink") {
+          Node* parent = &out;
+          if (const auto* target = ExternalHyperlinkTarget(links, Attr(child.get(), "id", Ns::kOfficeRel))) {
+            parent = out.Add("hyperlink");
+            parent->attrs = child->attrs;
+            hyperlinks.emplace(parent, *target);
+          }
+          if (!self(self, *child, *parent)) return false;
+        } else if (name == "sdt" || name == "sdtContent" || name == "ins") {
           if (!self(self, *child, out)) return false;
         } else if (elements.contains(" " + std::string(name) + " ")) {
           auto* node = out.Add(name);
@@ -4841,6 +4879,7 @@ std::unique_ptr<Node> ReadWordChunk(Model& model, Node& anchor, Styles& styles) 
       return true;
     };
     if (!copy(copy, *imported, *body)) return {};
+    model.imported_hyperlinks.merge(hyperlinks);
     for (auto& [source, target, parts] : drawings) {
       target->children = std::move(source->children);
       for (auto& child : target->children) child->parent = target;
@@ -6210,11 +6249,12 @@ std::string CreateStoryPart(Model& model, bool header, const std::string& source
   return path;
 }
 
-std::string EnsureWordRelationship(Model& model, Node* owner, const std::string& role, const std::string& part, const std::string* external_source = nullptr) {
+std::string EnsureWordRelationship(Model& model, Node* owner, const std::string& role, const std::string& part, const std::string* external_source = nullptr, std::string custom_type = {}) {
   std::string id;
   const std::string ns = owner->uri == "http://purl.oclc.org/ooxml/wordprocessingml/main" ?
       "http://purl.oclc.org/ooxml/officeDocument/relationships" :
       "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+  const auto type = custom_type.empty() ? ns + "/" + role : std::move(custom_type);
   auto* links = &model.links;
   if (external_source && *external_source != model.package->main) {
     auto [entry, first] = model.word_story_relationships.try_emplace(*external_source);
@@ -6222,7 +6262,8 @@ std::string EnsureWordRelationship(Model& model, Node* owner, const std::string&
     links = &entry->second;
   }
   for (const auto& [key, rel] : *links) {
-    if (rel.target == part && (external_source ? rel.external && rel.type == ns + "/" + role : rel.Is(role))) return key;
+    if (rel.target == part && rel.external == (external_source != nullptr) &&
+        (rel.type == type || (!external_source && rel.Is(role)))) return key;
   }
   auto path = StoryRelsPath(external_source ? *external_source : model.package->main);
   auto actual = model.package->FindPart(path);
@@ -6239,10 +6280,10 @@ std::string EnsureWordRelationship(Model& model, Node* owner, const std::string&
   do { id = "rIdCrOffice" + base::NumberToString(++number); } while (links->contains(id));
   auto* rel = root->Add("Relationship");
   rel->SetAttr("Id", id);
-  rel->SetAttr("Type", ns + "/" + role);
+  rel->SetAttr("Type", type);
   rel->SetAttr("Target", external_source ? part : "/" + part);
   if (external_source) rel->SetAttr("TargetMode", "External");
-  links->emplace(id, Relationship{ns + "/" + role, part, external_source != nullptr});
+  links->emplace(id, Relationship{type, part, external_source != nullptr});
   model.modified.insert(path);
   return id;
 }
@@ -6868,8 +6909,347 @@ std::optional<BookmarkBoundary> BookmarkCut(Node* leaf, size_t within, size_t le
   return BookmarkBoundary{parent, parent->Insert(std::move(right), run->Next())};
 }
 
-bool AddWordBookmarks(Model& model, Node* root, const std::map<std::string, WordBookmarkEdit>& additions) {
-  struct Mark { int id; std::string name; };  // End markers carry only the ID.
+// Keep the optional Office 2016/2018 identifiers in step with an existing modern thread.
+bool AddReplyIdentity(Model& model, const std::string& paragraph, const std::string& date) {
+  Node* identities = nullptr;
+  Node* extensible = nullptr;
+  for (const auto& [id, link] : model.links) {
+    if (link.external) continue;
+    if (link.type == "http://schemas.microsoft.com/office/2016/09/relationships/commentsIds") {
+      identities = model.package->Part(link.target);
+      if (!identities || identities->Local() != "commentsIds" ||
+          identities->uri != "http://schemas.microsoft.com/office/word/2016/wordml/cid") return false;
+    } else if (link.type == "http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible") {
+      extensible = model.package->Part(link.target);
+      if (!extensible || extensible->Local() != "commentsExtensible" ||
+          extensible->uri != "http://schemas.microsoft.com/office/word/2018/wordml/cex") return false;
+    } else continue;
+    model.modified.insert(link.target);
+  }
+  if (!identities) return !extensible;
+  std::set<std::string> used;
+  for (Node* part : {identities, extensible}) {
+    if (!part) continue;
+    for (const auto& record : part->children)
+      used.insert(base::ToUpperASCII(ExtensionAttribute(record.get(), part->uri, "durableId")));
+  }
+  unsigned sequence = 0;
+  std::string durable;
+  do { durable = base::StringPrintf("%08X", ++sequence); } while (used.contains(durable));
+  auto append = [&](Node* part, const char* local, const char* attr, const std::string& value) {
+    auto* record = part->Add(local);
+    record->SetAttr("xmlns:crId", part->uri, "http://www.w3.org/2000/xmlns/");
+    record->SetAttr("crId:durableId", durable, part->uri);
+    record->SetAttr(std::string("crId:") + attr, value, part->uri);
+  };
+  append(identities, "commentId", "paraId", paragraph);
+  if (extensible) append(extensible, "commentExtensible", "dateUtc", date);
+  return true;
+}
+
+bool AddWordCommentReply(Model& model, Node* document, Node* parent_paragraph, std::string& extension_path,
+                         const DocumentEdits::CommentReply& reply) {
+  if (!parent_paragraph || base::TrimWhitespace(reply.text, base::TRIM_ALL).empty()) return false;
+  const auto* link = Related(model.links, "comments");
+  if (!link) return false;
+  auto* comments = model.package->Part(link->target);
+  if (!comments) return false;
+  const std::string w15 = "http://schemas.microsoft.com/office/word/2012/wordml";
+  const std::string xmlns = "http://www.w3.org/2000/xmlns/";
+  if (extension_path.empty()) {
+    const auto dir = model.package->main.substr(0, model.package->main.rfind('/') + 1);
+    extension_path = dir + "commentsExtended.xml";
+    for (int n = 1; !model.package->FindPart(extension_path).empty(); ++n)
+      extension_path = dir + "commentsExtended" + base::NumberToString(n) + ".xml";
+    if (!model.package->AddPart(extension_path, "<w15:commentsEx xmlns:w15=\"" + w15 + "\"/>",
+                                "application/vnd.openxmlformats-officedocument.wordprocessingml.commentsExtended+xml") ||
+        EnsureWordRelationship(model, document, "commentsExtended", extension_path, nullptr,
+                               "http://schemas.microsoft.com/office/2011/relationships/commentsExtended").empty()) return false;
+    model.modified.insert("[Content_Types].xml");
+  }
+  Node* extension = model.package->Part(extension_path);
+  if (!extension || extension->uri != w15 || extension->Local() != "commentsEx") return false;
+
+  // Word anchors the reply at the same text as its parent. Also handle a point
+  // comment whose only marker in the main story is a reference.
+  Node* start = nullptr;
+  Node* end = nullptr;
+  Node* reference = nullptr;
+  std::set<int> ids;
+  CollectIds(comments, ids);
+  auto markers = [&](auto& visit, Node* node) -> void {
+    if (node->Is(W, "commentRangeStart") || node->Is(W, "commentRangeEnd") || node->Is(W, "commentReference")) {
+      auto id = Val(node, "id");
+      int n;
+      if (base::StringToInt(id, &n)) ids.insert(n);
+      if (id == reply.parent_id) {
+        if (node->Is(W, "commentRangeStart")) start = node;
+        else if (node->Is(W, "commentRangeEnd")) end = node;
+        else reference = node;
+      }
+    }
+    if (IsAlternate(*node)) {
+      if (auto* branch = SelectBranch(*node)) visit(visit, branch);
+    } else for (const auto& child : node->children) visit(visit, child.get());
+  };
+  markers(markers, document);
+  std::string anchor_part = model.package->main;
+  if (!reference && !start && !end) {
+    for (const auto& [key, story_link] : model.links) {
+      if (!story_link.Is("header") && !story_link.Is("footer") && !story_link.Is("footnotes") && !story_link.Is("endnotes")) continue;
+      auto* story = model.package->Part(story_link.target);
+      if (!story) return false;
+      markers(markers, story);
+      if (reference || start || end) {
+        anchor_part = story_link.target;
+        break;
+      }
+    }
+    if (!reference && !start && !end) return false;
+  }
+  int id = 0;
+  while (ids.contains(id)) ++id;
+  const auto new_id = base::NumberToString(id);
+  if (start) SetWordAttribute(start->parent->Add("commentRangeStart", start->Next()), "id", new_id);
+  if (end) SetWordAttribute(end->parent->Add("commentRangeEnd", end), "id", new_id);
+  Node* at = end ? end : start;
+  Node* ref;
+  if (reference) {
+    auto* run = reference->parent.get();
+    // A reference-only run can be copied verbatim, including its character style.
+    if (run->Is(W, "r") && run->parent && std::ranges::all_of(run->children, [&](const auto& child) {
+          return child.get() == reference || child->Is(W, "rPr");
+        })) {
+      auto* copy = run->parent->Insert(run->Clone(), run);
+      ref = copy->First(W, "commentReference");
+    } else ref = run->Add("commentReference", reference);
+  } else ref = at->parent->Add("r", at->Next())->Add("commentReference");
+  SetWordAttribute(ref, "id", new_id);
+
+  std::set<std::string> para_ids;
+  auto collect = [&](auto& visit, Node* node) -> void {
+    if (node->Is(W, "p")) para_ids.insert(base::ToUpperASCII(ExtensionAttribute(node, kWord14, "paraId")));
+    for (const auto& child : node->children) visit(visit, child.get());
+  };
+  collect(collect, comments);
+  for (const auto& record : extension->children)
+    para_ids.insert(base::ToUpperASCII(ExtensionAttribute(record.get(), w15, "paraId")));
+  unsigned next_para = 1;
+  auto paragraph_id = [&](Node* paragraph) {
+    auto value = ExtensionAttribute(paragraph, kWord14, "paraId");
+    if (!value.empty()) return base::ToUpperASCII(value);
+    do { value = base::StringPrintf("%08X", next_para++); } while (!para_ids.insert(value).second);
+    const std::string mc = "http://schemas.openxmlformats.org/markup-compatibility/2006";
+    auto ignored = ExtensionAttribute(paragraph, mc, "Ignorable");
+    if (!ignored.empty()) ignored += ' ';
+    paragraph->SetAttr("xmlns:crMc", mc, xmlns);
+    paragraph->SetAttr("xmlns:crWord14", std::string(kWord14), xmlns);
+    paragraph->SetAttr("crMc:Ignorable", ignored + "crWord14", mc);
+    paragraph->SetAttr("crWord14:paraId", value, std::string(kWord14));
+    return value;
+  };
+  const auto parent_id = paragraph_id(parent_paragraph);
+  auto* item = comments->Add("comment");
+  SetWordAttribute(item, "id", new_id);
+  SetWordAttribute(item, "author", base::UTF16ToUTF8(reply.author));
+  const auto date = base::TimeFormatAsIso8601(base::Time::Now());
+  SetWordAttribute(item, "date", date);
+  Node* last = nullptr;
+  for (auto line : base::SplitStringPiece(reply.text, u"\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
+    last = item->Add("p");
+    last->Add("r")->Add("t")->SetText(base::UTF16ToUTF8(line), true);
+  }
+  const auto child_id = paragraph_id(last);
+  auto* record = extension->Add("commentEx");
+  record->SetAttr("xmlns:crw15", w15, xmlns);
+  record->SetAttr("crw15:paraId", child_id, w15);
+  record->SetAttr("crw15:paraIdParent", parent_id, w15);
+  model.modified.insert(anchor_part);
+  model.modified.insert(link->target);
+  model.modified.insert(extension_path);
+  return AddReplyIdentity(model, child_id, date);
+}
+
+// Keep the last paragraph identity: modern replies and resolution records refer to it.
+void ReplaceCommentBody(Node* comment, Node* last, std::u16string_view text) {
+  auto tail = last ? last->Clone(false) : nullptr;
+  if (tail) {
+    for (auto* parent = last->parent.get(); parent && parent != comment; parent = parent->parent) InheritWordNamespaces(*tail, *parent);
+    if (auto* properties = last->First(W, "pPr")) tail->Insert(properties->Clone());
+  }
+  std::unique_ptr<Node> reference;
+  for (auto* paragraph : comment->All(W, "p")) {
+    for (auto* run : paragraph->All(W, "r")) {
+      if (auto* mark = run->First(W, "annotationRef")) {
+        reference = run->Clone(false);
+        for (auto* parent = run->parent.get(); parent && parent != comment; parent = parent->parent) InheritWordNamespaces(*reference, *parent);
+        if (auto* properties = run->First(W, "rPr")) reference->Insert(properties->Clone());
+        reference->Insert(mark->Clone());
+        break;
+      }
+    }
+    if (reference) break;
+  }
+  comment->children.clear();
+  auto lines = base::SplitStringPiece(text, u"\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
+  for (size_t i = 0; i < lines.size(); ++i) {
+    auto* paragraph = i + 1 == lines.size() && tail ? comment->Insert(std::move(tail)) : comment->Add("p");
+    if (reference) paragraph->Insert(std::move(reference));
+    paragraph->Add("r")->Add("t")->SetText(base::UTF16ToUTF8(lines[i]), true);
+  }
+}
+
+void FormatCommentBody(Node* node, const WordThreadEdit& edit) {
+  if (node->Is(W, "del") || node->Is(W, "moveFrom")) return;
+  if (!node->Is(W, "r")) {
+    for (const auto& child : node->children) FormatCommentBody(child.get(), edit);
+    return;
+  }
+  auto* props = node->First(W, "rPr");
+  if (!props) props = node->Add("rPr", node->children.empty() ? nullptr : node->children.front().get());
+  if (edit.bold) {
+    SetFlag(props, "b", *edit.bold);
+    SetFlag(props, "bCs", *edit.bold);
+  }
+  if (edit.rgb) {
+    auto* color = Property(props, "color", " spacing w kern position sz szCs highlight u effect bdr shd fitText vertAlign rtl cs em lang eastAsianLayout specVanish oMath rPrChange ");
+    RemoveAttributes(color, {"themeColor", "themeTint", "themeShade"});
+    SetWordValue(color, base::StringPrintf("%06X", *edit.rgb));
+    if (auto* fill = Word14Child(props, "textFill")) props->Take(fill);
+  }
+}
+
+bool RemoveCommentMarkers(Node* parent, const std::set<std::string>& ids) {
+  bool changed = false;
+  std::erase_if(parent->children, [&](const auto& child) {
+    const bool marker = child->Is(W, "commentRangeStart") || child->Is(W, "commentRangeEnd") || child->Is(W, "commentReference");
+    if (marker && ids.contains(Val(child.get(), "id"))) {
+      changed = true;
+      return true;
+    }
+    if (!RemoveCommentMarkers(child.get(), ids)) return false;
+    changed = true;
+    return child->Is(W, "r") && std::ranges::all_of(child->children, [](const auto& entry) {
+      return entry->Is(W, "rPr") || (entry->name.empty() && base::TrimWhitespaceASCII(entry->text, base::TRIM_ALL).empty());
+    });
+  });
+  return changed;
+}
+
+bool RemoveCommentRecords(Model& model, Node* document, Node* comments, const std::set<std::string>& ids,
+                          const std::set<std::string>& paragraphs) {
+  if (RemoveCommentMarkers(document, ids)) model.modified.insert(model.package->main);
+  std::set<std::string> durable_ids;
+  Node* extensible = nullptr;
+  std::string extensible_path;
+  for (const auto& [key, link] : model.links) {
+    if (link.external) continue;
+    if (link.Is("header") || link.Is("footer") || link.Is("footnotes") || link.Is("endnotes")) {
+      auto* story = model.package->Part(link.target);
+      if (!story) return false;
+      if (RemoveCommentMarkers(story, ids)) model.modified.insert(link.target);
+      continue;
+    }
+    const bool identity = link.type == "http://schemas.microsoft.com/office/2016/09/relationships/commentsIds";
+    const bool extended = link.type == "http://schemas.microsoft.com/office/2011/relationships/commentsExtended";
+    if (link.type == "http://schemas.microsoft.com/office/2018/08/relationships/commentsExtensible") {
+      extensible = model.package->Part(link.target);
+      if (!extensible || extensible->Local() != "commentsExtensible") return false;
+      extensible_path = link.target;
+    }
+    if (!extended && !identity) continue;
+    auto* part = model.package->Part(link.target);
+    if (!part || part->Local() != (identity ? "commentsIds" : "commentsEx")) return false;
+    if (std::erase_if(part->children, [&](const auto& record) {
+          if (record->uri != part->uri || record->Local() != (identity ? "commentId" : "commentEx") ||
+              !paragraphs.contains(base::ToUpperASCII(ExtensionAttribute(record.get(), part->uri, "paraId")))) return false;
+          if (identity) durable_ids.insert(base::ToUpperASCII(ExtensionAttribute(record.get(), part->uri, "durableId")));
+          return true;
+        })) model.modified.insert(link.target);
+  }
+  durable_ids.erase("");
+  if (extensible && std::erase_if(extensible->children, [&](const auto& record) {
+        return record->uri == extensible->uri && record->Local() == "commentExtensible" &&
+            durable_ids.contains(base::ToUpperASCII(ExtensionAttribute(record.get(), extensible->uri, "durableId")));
+      })) model.modified.insert(extensible_path);
+  size_t removed = 0;
+  auto erase_comments = [&](auto& visit, Node* parent) -> void {
+    removed += std::erase_if(parent->children, [&](const auto& item) {
+      if (item->process_content) visit(visit, item.get());
+      return item->Is(W, "comment") && ids.contains(Val(item.get(), "id"));
+    });
+  };
+  erase_comments(erase_comments, comments);
+  return removed == ids.size();
+}
+
+bool ApplyWordThreadEdits(Model& model, Node* document, std::string& extension_path,
+                          const std::map<std::string, WordThreadEdit>& edits, const WordTheme& theme) {
+  const auto* link = Related(model.links, "comments");
+  auto* comments = link ? model.package->Part(link->target) : nullptr;
+  if (!comments || !comments->Is(W, "comments")) return false;
+  std::map<std::string, Node*> nodes;
+  for (auto* node : comments->All(W, "comment"))
+    if (!nodes.emplace(Val(node, "id"), node).second) return false;
+  std::set<std::string> deleted, paragraphs;
+  for (const auto& [id, edit] : edits) {
+    auto found = model.doc->word_comments.find(id);
+    if (found == model.doc->word_comments.end() || !nodes.contains(id)) return false;
+    const auto& thread = *found->second;
+    if (!edit.remove && !edit.deleted_replies.empty()) {
+      // A reply may disappear only with all of its descendants.
+      size_t deleting_depth = SIZE_MAX;
+      size_t matched = 0;
+      for (const auto& item : thread) {
+        if (item.depth <= deleting_depth) deleting_depth = SIZE_MAX;
+        if (item.depth && edit.deleted_replies.contains(item.comment_id)) {
+          deleting_depth = std::min(deleting_depth, item.depth);
+          ++matched;
+        } else if (item.depth > deleting_depth) return false;
+      }
+      if (matched != edit.deleted_replies.size()) return false;
+    }
+    for (const auto& item : thread) {
+      if (!edit.remove && !edit.deleted_replies.contains(item.comment_id)) continue;
+      deleted.insert(item.comment_id);
+      if (!item.paragraph_id.empty()) paragraphs.insert(item.paragraph_id);
+    }
+    if (edit.remove) continue;
+    if (!edit.replies.empty() && !thread.front().can_reply) return false;
+    size_t rewritten = 0;
+    for (const auto& reply : thread) {
+      auto text = edit.reply_texts.find(reply.comment_id);
+      if (text == edit.reply_texts.end()) continue;
+      if (!reply.depth || deleted.contains(reply.comment_id) || !nodes.contains(reply.comment_id)) return false;
+      auto* target = nodes.at(reply.comment_id);
+      Node* tail = nullptr;
+      WordComment original;
+      bool first = true;
+      ReadCommentBody(target, original, tail, first, theme);
+      if (original.text != text->second) ReplaceCommentBody(target, tail, text->second);
+      ++rewritten;
+    }
+    if (rewritten != edit.reply_texts.size()) return false;
+    auto* node = nodes.at(id);
+    Node* last = nullptr;
+    if (edit.text || !edit.replies.empty()) {
+      WordComment original;
+      bool first = true;
+      ReadCommentBody(node, original, last, first, theme);
+      for (const auto& [serial, reply] : edit.replies) {
+        if (!last || !AddWordCommentReply(model, document, last, extension_path, {id, reply.text, reply.author}))
+          return false;
+      }
+      if (edit.text) ReplaceCommentBody(node, last, *edit.text);
+    }
+    if (edit.bold || edit.rgb) FormatCommentBody(node, edit);
+  }
+  model.modified.insert(link->target);
+  return deleted.empty() || RemoveCommentRecords(model, document, comments, deleted, paragraphs);
+}
+
+bool AddWordRangeMarkers(Model& model, Node* root, const DocumentEdits& edits, std::string& extension_path) {
+  struct Mark { int id; std::string name; bool comment = false; bool end = false; };
   using Cuts = std::map<size_t, std::vector<Mark>, std::greater<>>;
   std::map<size_t, Cuts> paragraphs;
   std::set<int> ids;
@@ -6877,8 +7257,66 @@ bool AddWordBookmarks(Model& model, Node* root, const std::map<std::string, Word
   std::set<std::u16string> names;
   for (const auto& entry : model.doc->bookmarks) names.insert(StyleKey(entry.first));
   int id = 0;
-  for (const auto& [name, edit] : additions) {
-    if (name.empty() || !names.insert(StyleKey(name)).second || edit.paragraph >= model.bindings.size()) return false;
+  Node* comments = nullptr;
+  if (!edits.added_comments.empty()) {
+    std::string path;
+    if (auto* relation = Related(model.links, "comments")) {
+      path = relation->target;
+    } else {
+      const auto dir = model.package->main.substr(0, model.package->main.rfind('/') + 1);
+      path = dir + "comments.xml";
+      for (int n = 1; !model.package->FindPart(path).empty(); ++n)
+        path = dir + "comments" + base::NumberToString(n) + ".xml";
+      if (!model.package->AddPart(path, "<w:comments xmlns:w=\"" + root->uri + "\"/>",
+                                  "application/vnd.openxmlformats-officedocument.wordprocessingml.comments+xml") ||
+          EnsureWordRelationship(model, root, "comments", path).empty()) return false;
+      model.modified.insert("[Content_Types].xml");
+    }
+    comments = model.package->Part(path);
+    if (!comments || !comments->Is(W, "comments")) return false;
+    CollectIds(comments, ids);
+    model.modified.insert(path);
+  }
+  struct PendingReplies {
+    raw_ptr<const WordCommentEdit> item;
+    std::string id;
+    raw_ptr<Node> paragraph;
+  };
+  std::vector<PendingReplies> replies;
+  for (const auto& item : edits.added_comments) {
+    const auto& edit = item.anchor;
+    if (edit.paragraph >= model.bindings.size() || item.text.empty() ||
+        !model.doc->blocks[edit.paragraph].IsWordCommentParagraph() || model.bindings[edit.paragraph].part != model.package->main)
+      return false;
+    while (ids.contains(id)) {
+      if (id == INT_MAX) return false;
+      ++id;
+    }
+    ids.insert(id);
+    auto* comment = comments->Add("comment");
+    SetWordAttribute(comment, "id", base::NumberToString(id));
+    SetWordAttribute(comment, "author", base::UTF16ToUTF8(item.author));
+    Node* last = nullptr;
+    for (auto line : base::SplitStringPiece(item.text, u"\n", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL)) {
+      last = comment->Add("p");
+      auto* span = last->Add("r");
+      if (item.bold || item.rgb) {
+        auto* props = span->Add("rPr");
+        if (item.bold) {
+          for (const char* tag : {"b", "bCs"}) SetWordAttribute(props->Add(tag), "val", *item.bold ? "1" : "0");
+        }
+        if (item.rgb) SetWordAttribute(props->Add("color"), "val", base::StringPrintf("%06X", *item.rgb));
+      }
+      span->Add("t")->SetText(base::UTF16ToUTF8(line), true);
+    }
+    if (!item.replies.empty()) replies.push_back({&item, base::NumberToString(id), last});
+    auto& cuts = paragraphs[edit.paragraph];
+    cuts[edit.range.start()].push_back({id, {}, true});
+    cuts[edit.range.end()].push_back({id, {}, true, true});
+  }
+  for (const auto& [name, edit] : edits.added_bookmarks) {
+    if (name.empty() || !names.insert(StyleKey(name)).second || edit.paragraph >= model.bindings.size() ||
+        !model.doc->blocks[edit.paragraph].body_paragraph) return false;
     while (ids.contains(id)) {
       if (id == INT_MAX) return false;
       ++id;
@@ -6886,13 +7324,13 @@ bool AddWordBookmarks(Model& model, Node* root, const std::map<std::string, Word
     ids.insert(id);
     auto& cuts = paragraphs[edit.paragraph];
     cuts[edit.range.start()].push_back({id, name});
-    cuts[edit.range.end()].push_back({id, {}});
+    cuts[edit.range.end()].push_back({id, {}, false, true});
   }
   for (const auto& [index, cuts] : paragraphs) {
     const auto& block = model.doc->blocks[index];
     const auto& binding = model.bindings[index];
     Node* paragraph = binding.container;
-    if (!block.body_paragraph || !block.editable || block.permission_range || !binding.joined_paragraphs.empty() ||
+    if (!block.editable || block.permission_range || !binding.joined_paragraphs.empty() ||
         !paragraph || !paragraph->Is(W, "p") || model.doc->track_revisions) return false;
     std::vector<size_t> ends;
     size_t length = 0;
@@ -6914,13 +7352,23 @@ bool AddWordBookmarks(Model& model, Node* root, const std::map<std::string, Word
         boundary = *cut;
       }
       for (const auto& mark : marks) {
-        auto* node = boundary.first->Add(mark.name.empty() ? "bookmarkEnd" : "bookmarkStart", boundary.second);
+        const char* tag = mark.comment ? (mark.end ? "commentRangeEnd" : "commentRangeStart") :
+                                         (mark.end ? "bookmarkEnd" : "bookmarkStart");
+        auto* node = boundary.first->Add(tag, boundary.second);
+        if (mark.comment && mark.end) {
+          auto* reference = boundary.first->Add("r", boundary.second)->Add("commentReference");
+          SetWordAttribute(reference, "id", base::NumberToString(mark.id));
+        }
         SetWordAttribute(node, "id", base::NumberToString(mark.id));
         if (!mark.name.empty()) SetWordAttribute(node, "name", mark.name);
       }
     }
     model.modified.insert(binding.part);
   }
+  // A reply needs both the saved root ID and the markers inserted above.
+  for (const auto& pending : replies)
+    for (const auto& reply : pending.item->replies)
+      if (!AddWordCommentReply(model, root, pending.paragraph, extension_path, {pending.id, reply.text, reply.author})) return false;
   return true;
 }
 
@@ -9332,11 +9780,13 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
     return link ? package->Part(link->target) : nullptr;
   };
   Node* extended_comments = nullptr;
-  const bool comments_writable = !package->signed_package && !doc->opening_viewport &&
-      (!protection || Val(protection, "enforcement").empty() || !On(Val(protection, "enforcement")) ||
-       Val(protection, "edit") == "comments");
+  std::string extended_comments_path;
+  const auto enforcement = Val(protection, "enforcement");
+  doc->word_comments_protected = !enforcement.empty() && On(enforcement) && Val(protection, "edit") != "comments";
+  const bool comments_writable = !package->signed_package && !doc->opening_viewport && !doc->word_comments_protected;
   for (const auto& [id, link] : links) {
     if (!link.external && link.type == "http://schemas.microsoft.com/office/2011/relationships/commentsExtended") {
+      extended_comments_path = link.target;
       extended_comments = package->Part(link.target);
       const std::string ns = "http://schemas.microsoft.com/office/word/2012/wordml";
       std::map<std::string, Node*> records;
@@ -9369,7 +9819,33 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
     }
   }
   if (!edits.comment_resolutions.empty() && !extended_comments) return false;
-  if (!doc->original_preview.value_or(false)) ReadCommentThreads(*this, related_part("comments"), extended_comments, comments_writable);
+  auto word_theme = ReadTheme(theme, First(settings, W, "clrSchemeMapping"), language("eastAsia"), language("bidi"));
+  if (!doc->original_preview.value_or(false)) {
+    auto* parent = ReadCommentThreads(*this, related_part("comments"), extended_comments, comments_writable, word_theme,
+                                     edits.comment_reply);
+    if (edits.comment_reply && (!parent || !doc->word_comments.contains(edits.comment_reply->parent_id) ||
+        !doc->word_comments.at(edits.comment_reply->parent_id)->front().can_reply ||
+        doc->word_comments.at(edits.comment_reply->parent_id)->front().resolved || !AddWordCommentReply(*this, root, parent, extended_comments_path,
+                                                                *edits.comment_reply))) return false;
+  } else if (edits.comment_reply) return false;
+  if (!edits.comment_edits.empty() && (!comments_writable || doc->original_preview.has_value() ||
+      !ApplyWordThreadEdits(*this, root, extended_comments_path, edits.comment_edits, word_theme))) return false;
+  if (!edits.comment_authors.empty()) {
+    if (!comments_writable || doc->original_preview.has_value()) return false;
+    const auto* link = Related(links, "comments");
+    auto* comments = link ? package->Part(link->target) : nullptr;
+    if (!comments || !comments->Is(W, "comments")) return false;
+    std::set<std::string> updated;
+    for (auto* comment : comments->All(W, "comment")) {
+      const auto id = Val(comment, "id");
+      const auto author = edits.comment_authors.find(id);
+      if (author == edits.comment_authors.end()) continue;
+      if (!doc->word_comments.contains(id) || !updated.insert(id).second) return false;
+      SetWordAttribute(comment, "author", base::UTF16ToUTF8(author->second));
+    }
+    if (updated.size() != edits.comment_authors.size()) return false;
+    modified.insert(link->target);
+  }
   if (!edits.comment_resolutions.empty()) {
     std::set<std::string> resolvable;
     for (const auto& [id, thread] : doc->word_comments)
@@ -9385,7 +9861,6 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
     if (base::StringToDouble(percent, &value) && std::isfinite(value) && value > 0)
       doc->word_zoom_percent = base::ClampRound(std::clamp(value, 10., 500.));
   }
-  auto word_theme = ReadTheme(theme, First(settings, W, "clrSchemeMapping"), language("eastAsia"), language("bidi"));
   if (auto* setting = First(settings, W, "noPunctuationKerning")) word_theme.no_punctuation_kerning = On(Val(setting));
   if (auto* show = First(settings, W, "displayBackgroundShape"); show && On(Val(show))) {
     auto* background = root->First(W, "background");
@@ -9940,6 +10415,9 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
   permission_text_only = !Val(protection, "formatting").empty() && On(Val(protection, "formatting"));
   if (!Body(*this, body, formatting, row, -1, -1, editable || doc->filling_forms || !permission_text.empty(), fields, std::nullopt, nullptr, nullptr, &finish_section) ||
       !emit_endnotes()) return false;
+  // A reference without either range boundary anchors the thread at a point.
+  for (const auto& [id, point] : comment_references)
+    doc->comment_ranges.try_emplace(id, OfficeDocument::CommentRange{point, point});
   auto append_default_divider = [](OfficeDocument& story, bool continuation) {
     auto& paragraph = story.blocks.emplace_back();
     paragraph.starts_footnote = true;
@@ -10126,7 +10604,8 @@ bool Model::Word(Node* root, DocumentEdits& edits) {
   };
   std::ranges::sort(doc->quick_styles, style_less);
   std::ranges::sort(doc->other_styles, style_less);
-  if (!edits.added_bookmarks.empty() && !AddWordBookmarks(*this, root, edits.added_bookmarks)) return false;
+  if ((!edits.added_comments.empty() && !comments_writable) ||
+      ((!edits.added_comments.empty() || !edits.added_bookmarks.empty()) && !AddWordRangeMarkers(*this, root, edits, extended_comments_path))) return false;
   for (const auto& [index, id] : edits.paragraph_style_edits) {
     if (index >= bindings.size() || !doc->blocks[index].editable || doc->blocks[index].permission_range ||
         !doc->paragraph_style_names.contains(id)) return false;

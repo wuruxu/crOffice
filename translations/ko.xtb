@@ -349,4 +349,24 @@
   <translation id="194185497243734397">문자 수(공백 포함)</translation>
   <translation id="2105002083830824660">차트</translation>
   <translation id="4244585830675386459">드래그하여 입력란의 높이를 조절하세요. 두 번 클릭하면 기본 높이로 돌아갑니다.</translation>
+  <translation id="1203320568413057433">메모를 추가하려면 편집 가능한 본문 단락이나 표 셀 하나에서 텍스트를 선택하세요.</translation>
+  <translation id="6597985552263413410">메모를 추가하기 전에 변경 내용 추적을 끄세요.</translation>
+  <translation id="2034125404654984480">답글 (Ctrl+Enter로 게시)</translation>
+  <translation id="7008505217486921990">답글을 게시할 수 없습니다.</translation>
+  <translation id="293796669683825859">메모</translation>
+  <translation id="2902312830803030883">추가 작업</translation>
+  <translation id="8023138010740281123">전체 텍스트 펼치기</translation>
+  <translation id="5383444837068353997">텍스트 접기</translation>
+  <translation id="3609286994317005842">메모 편집</translation>
+  <translation id="6637870182077520722">본문 편집…</translation>
+  <translation id="6429282051199368520">작성자 변경…</translation>
+  <translation id="5157653025449042213">글자색…</translation>
+  <translation id="2846203966112692001">메모 텍스트 복사</translation>
+  <translation id="302779757958798611">전체 대화 복사</translation>
+  <translation id="1732766937249033965">답글 복사</translation>
+  <translation id="6088724652189512881">메모 삭제</translation>
+  <translation id="3739363631271559799">메모 및 답글 삭제</translation>
+  <translation id="5586264215164903239">이 답글 삭제</translation>
+  <translation id="7569983096843329377">검정</translation>
+  <translation id="8110464376189468640">메모를 업데이트할 수 없습니다.</translation>
 </translationbundle>

@@ -289,6 +289,28 @@ class RangeOperation {
     }
     if (op == "excelConditionalFormats") return ConditionalFormats(range);
     if (op == "excelHyperlinks") return Hyperlinks(range);
+    if (op == "excelCommentThreads") {
+      base::ListValue threads;
+      const auto resolved = req_.FindBool("resolved");
+      const auto& source = model_.worksheet_styles[sheet_].notes;
+      size_t units = 0, count = 0;
+      for (auto it = source.lower_bound(range.first); it != source.end() && it->first <= range.last; ++it) {
+        const auto& thread = it->second.thread;
+        if (!range.Contains(it->first) || !thread || thread->empty()) continue;
+        const auto& root = thread->front();
+        if (resolved && *resolved != root.resolved) continue;
+        base::ListValue replies;
+        for (const auto& item : *thread) {
+          units += item.author.size() + item.text.size();
+          if (++count > kMaxCells || units > kPayloadLimit / 2) return Fail("Read comment threads in a smaller range.");
+          if (item.depth) replies.Append(base::DictValue().Set("depth", static_cast<int>(item.depth))
+              .Set("author", item.author).Set("text", item.text).Set("resolved", item.resolved));
+        }
+        threads.Append(base::DictValue().Set("address", it->first.Name()).Set("author", root.author)
+            .Set("text", root.text).Set("resolved", root.resolved).Set("replies", std::move(replies)));
+      }
+      return base::Value(std::move(threads));
+    }
     if (op == "excelNotes") {
       base::ListValue notes;
       size_t units = 0;
@@ -299,7 +321,7 @@ class RangeOperation {
         units += comment.author.size() + comment.text.size();
         if (notes.size() >= kMaxCells || units > kPayloadLimit / 2) return Fail("Read notes in a smaller range.");
         notes.Append(base::DictValue().Set("address", it->first.Name()).Set("author", comment.author)
-            .Set("text", comment.text));
+            .Set("text", comment.text).Set("canEdit", model_.CanEditSheetNote(sheet_, it->first)));
       }
       return base::Value(std::move(notes));
     }

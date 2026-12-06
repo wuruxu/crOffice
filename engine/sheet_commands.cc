@@ -685,6 +685,8 @@ std::string SheetCommand::Formula() const {
     case Aggregate::kCeilingMath:
     case Aggregate::kMRound:
     case Aggregate::kPower:
+    case Aggregate::kIsOdd:
+    case Aggregate::kIsEven:
     case Aggregate::kSqrt:
     case Aggregate::kFloorMath:
     case Aggregate::kDays360:
@@ -1023,7 +1025,7 @@ std::optional<Aggregate> FunctionName(std::string_view name) {
                           {"VALUE", Aggregate::kTextValue}, {"EXACT", Aggregate::kExact}, {"DSUM", Aggregate::kDatabaseSum}, {"DAVERAGE", Aggregate::kDatabaseAverage}, {"DCOUNTA", Aggregate::kDatabaseCountA}, {"DCOUNT", Aggregate::kDatabaseCount}, {"SUBTOTAL", Aggregate::kSubtotal}, {"COUNTIFS", Aggregate::kCountIfs}, {"SUMIFS", Aggregate::kSumIfs},
                           {"IFNA", Aggregate::kIfNa}, {"_xlfn.IFNA", Aggregate::kIfNa},
                           {"PHONETIC", Aggregate::kPhonetic}, {"FORMULATEXT", Aggregate::kFormulaText}, {"_xlfn.FORMULATEXT", Aggregate::kFormulaText},
-                          {"ISBLANK", Aggregate::kIsBlank}, {"ISNUMBER", Aggregate::kIsNumber}, {"ISREF", Aggregate::kIsRef}, {"ISLOGICAL", Aggregate::kIsLogical}, {"ISNONTEXT", Aggregate::kIsNonText}, {"ISTEXT", Aggregate::kIsText},
+                          {"ISBLANK", Aggregate::kIsBlank}, {"ISEVEN", Aggregate::kIsEven}, {"ISODD", Aggregate::kIsOdd}, {"ISNUMBER", Aggregate::kIsNumber}, {"ISREF", Aggregate::kIsRef}, {"ISLOGICAL", Aggregate::kIsLogical}, {"ISNONTEXT", Aggregate::kIsNonText}, {"ISTEXT", Aggregate::kIsText},
                           {"ERROR.TYPE", Aggregate::kErrorType}, {"ISERR", Aggregate::kIsErr}, {"ISERROR", Aggregate::kIsError}, {"ISNA", Aggregate::kIsNa}, {"AND", Aggregate::kAnd}, {"OR", Aggregate::kOr}, {"NOT", Aggregate::kNot},
                           {"CHOOSE", Aggregate::kChoose}, {"IFS", Aggregate::kIfs}, {"_xlfn.IFS", Aggregate::kIfs}, {"SWITCH", Aggregate::kSwitch}, {"_xlfn.SWITCH", Aggregate::kSwitch}, {"IF", Aggregate::kIf}, {"IFERROR", Aggregate::kIfError}})
     if (base::EqualsCaseInsensitiveASCII(name, text)) return op;
@@ -1620,8 +1622,9 @@ std::optional<SheetCommand> ParseExpression(std::string_view expression, const O
         if (datedif && (argument_count > 3 || (c == ')' && argument_count != 3))) return false;
         const bool days = *function == Aggregate::kDays;
         const bool round_to_multiple = *function == Aggregate::kCeilingMath || *function == Aggregate::kFloorMath;
-        if (*function == Aggregate::kPower || *function == Aggregate::kSqrt || *function == Aggregate::kMRound) {
-          const size_t arity = *function == Aggregate::kSqrt ? 1 : 2;
+        const bool parity = *function == Aggregate::kIsEven || *function == Aggregate::kIsOdd;
+        if (*function == Aggregate::kPower || *function == Aggregate::kSqrt || *function == Aggregate::kMRound || parity) {
+          const size_t arity = parity || *function == Aggregate::kSqrt ? 1 : 2;
           if (part.empty() || argument_count > arity || (c == ')' && argument_count != arity)) return false;
         }
         if (days && (argument_count > 2 || (c == ')' && argument_count != 2))) return false;
@@ -6927,9 +6930,15 @@ Calculation OfficeDocument::EvaluateSheetFormula(size_t section, const SheetComm
         else if (!nested) operand.arguments = {arg};
         auto value = self(self, current_sheet, nested ? **nested : operand, depth + 1);
         if (!value || !value->Operand()) return value;
+        if ((cmd.operation == Aggregate::kIsEven || cmd.operation == Aggregate::kIsOdd) && std::holds_alternative<bool>(value->value))
+          return FormulaResult{"#VALUE!"};
         auto number = OperandNumber(*value->Operand());
         if (!number) return FormulaResult{"#VALUE!"};
         args[i] = *number;
+      }
+      if (cmd.operation == Aggregate::kIsEven || cmd.operation == Aggregate::kIsOdd) {
+        const bool odd = std::fmod(std::trunc(args[0]), 2.) != 0.;
+        return FormulaResult{cmd.operation == Aggregate::kIsOdd ? odd : !odd};
       }
       if (cmd.operation == Aggregate::kSqrt) return args[0] < 0 ? FormulaResult{"#NUM!"} : FormulaResult{std::sqrt(args[0])};
       if (cmd.operation == Aggregate::kPower) {
@@ -7492,6 +7501,8 @@ Calculation OfficeDocument::EvaluateSheetFormula(size_t section, const SheetComm
         case Aggregate::kCeilingMath:
         case Aggregate::kMRound:
         case Aggregate::kPower:
+        case Aggregate::kIsOdd:
+        case Aggregate::kIsEven:
         case Aggregate::kSqrt:
         case Aggregate::kFloorMath:
         case Aggregate::kDays360:
@@ -9569,6 +9580,7 @@ std::unique_ptr<OfficeDocument> OfficeDocument::SheetScriptSnapshot() const {
   copy->calculation_generation_ = calculation_generation_;
   copy->saved_calculation_generation_ = saved_calculation_generation_;
   copy->can_save_workbook_view = can_save_workbook_view;
+  copy->custom_workbook_views = custom_workbook_views;
   copy->fully_calculated_revision_ = fully_calculated_revision_;
   copy->calculation_flags_changed_ = calculation_flags_changed_;
   copy->calculation_date_time_.emplace(CellValueRevision(), CalculationDateTime());

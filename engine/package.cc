@@ -29,6 +29,7 @@
 #include "libcr/svg/svg_decoder.h"
 #include "third_party/skia/experimental/rust_jpeg/decoder/SkJpegRustDecoder.h"
 #include "third_party/skia/include/codec/SkCodecAnimation.h"
+#include "third_party/skia/include/codec/SkBmpRustDecoder.h"
 #include "third_party/skia/include/codec/SkGifDecoder.h"
 #include "third_party/skia/include/codec/SkPngRustDecoder.h"
 #include "third_party/skia/include/core/SkStream.h"
@@ -205,14 +206,15 @@ bool Pack(const base::FilePath& file, const PackageData& data,
   return zipClose(archive, nullptr) == ZIP_OK && ok;
 }
 std::unique_ptr<SkCodec> PictureCodec(const std::string& bytes) {
-  const bool png = SkPngRustDecoder::IsPng(bytes.data(), bytes.size());
-  const bool gif = SkGifDecoder::IsGif(bytes.data(), bytes.size());
-  if (!png && !gif && !SkJpegRustDecoder::IsJpeg(bytes.data(), bytes.size())) return nullptr;
-  auto stream = std::make_unique<SkMemoryStream>(bytes.data(), bytes.size(), false);
-  SkCodec::Result status;
-  auto codec = png ? SkPngRustDecoder::Decode(std::move(stream), &status)
-                   : gif ? SkGifDecoder::Decode(std::move(stream), &status) : SkJpegRustDecoder::Decode(std::move(stream), &status);
-  return status == SkCodec::kSuccess ? std::move(codec) : nullptr;
+  const SkCodecs::Decoder decoders[] = {SkPngRustDecoder::Decoder(), SkGifDecoder::Decoder(),
+                                        SkJpegRustDecoder::Decoder(), SkBmpRustDecoder::Decoder()};
+  for (const auto& decoder : decoders) {
+    if (!decoder.isFormat(bytes.data(), bytes.size())) continue;
+    SkCodec::Result status;
+    auto codec = decoder.makeFromStream(std::make_unique<SkMemoryStream>(bytes.data(), bytes.size(), false), &status, nullptr);
+    return status == SkCodec::kSuccess ? std::move(codec) : nullptr;
+  }
+  return nullptr;
 }
 
 SkBitmap DecodePicture(const std::string& bytes, gfx::Size size, int64_t budget) {
@@ -659,7 +661,7 @@ std::unique_ptr<OfficeDocument> OfficeDocument::ApplyPackageAction(std::shared_p
   const bool slide_batch = !tab_actions.empty() && std::ranges::all_of(tab_actions, [](const auto& item) {
     return std::holds_alternative<DocumentEdits::SlideAction>(item);
   });
-  if (!source || ((source->archive || source->archive_source) && !action.word_drawing_move && action.chart_workbooks.empty() && action.slide_objects.empty() && action.slide_transform_edits.empty() && !action.slide_action && !action.slide_outline_collapse && !(action.sheet_action && action.sheet_action->kind == DocumentEdits::SheetAction::Kind::kCustomView) && !action.note_text && action.speaker_note_edits.empty() && action.shape_fills.empty() && action.shape_outlines.empty() && action.shape_offsets.empty() && action.picture_sizes.empty() && !slide_batch))
+  if (!source || ((source->archive || source->archive_source) && !action.word_drawing_move && !action.comment_reply && action.comment_resolutions.empty() && action.comment_authors.empty() && action.comment_edits.empty() && action.sheet_note_texts.empty() && action.added_comments.empty() && action.chart_workbooks.empty() && action.slide_objects.empty() && action.slide_transform_edits.empty() && !action.slide_action && !action.slide_outline_collapse && !(action.sheet_action && action.sheet_action->kind == DocumentEdits::SheetAction::Kind::kCustomView) && !action.note_text && action.word_note_edits.empty() && action.speaker_note_edits.empty() && action.shape_fills.empty() && action.shape_outlines.empty() && action.shape_offsets.empty() && action.picture_sizes.empty() && !slide_batch))
     return nullptr;
   auto data = std::make_shared<PackageData>();
   data->parts = source->parts;

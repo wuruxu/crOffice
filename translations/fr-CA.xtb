@@ -349,4 +349,24 @@
   <translation id="194185497243734397">Caractères avec espaces</translation>
   <translation id="2105002083830824660">Graphique</translation>
   <translation id="4244585830675386459">Faites glisser pour ajuster la hauteur de la zone de saisie. Double-cliquez pour rétablir sa hauteur par défaut.</translation>
+  <translation id="1203320568413057433">Pour ajouter un commentaire, sélectionnez du texte dans un seul paragraphe modifiable du corps du document ou dans une cellule de tableau.</translation>
+  <translation id="6597985552263413410">Désactivez le suivi des modifications avant d’ajouter un commentaire.</translation>
+  <translation id="2034125404654984480">Répondre (Ctrl+Entrée pour publier)</translation>
+  <translation id="7008505217486921990">Impossible de publier la réponse.</translation>
+  <translation id="293796669683825859">Commentaires</translation>
+  <translation id="2902312830803030883">Plus d’actions</translation>
+  <translation id="8023138010740281123">Afficher le texte intégral</translation>
+  <translation id="5383444837068353997">Réduire le texte</translation>
+  <translation id="3609286994317005842">Modifier le commentaire</translation>
+  <translation id="6637870182077520722">Modifier le texte…</translation>
+  <translation id="6429282051199368520">Changer l’auteur…</translation>
+  <translation id="5157653025449042213">Couleur du texte…</translation>
+  <translation id="2846203966112692001">Copier le texte du commentaire</translation>
+  <translation id="302779757958798611">Copier la discussion</translation>
+  <translation id="1732766937249033965">Copier la réponse</translation>
+  <translation id="6088724652189512881">Supprimer le commentaire</translation>
+  <translation id="3739363631271559799">Supprimer le commentaire et ses réponses</translation>
+  <translation id="5586264215164903239">Supprimer cette réponse</translation>
+  <translation id="7569983096843329377">Noir</translation>
+  <translation id="8110464376189468640">Impossible de mettre à jour le commentaire.</translation>
 </translationbundle>

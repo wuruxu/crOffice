@@ -2604,6 +2604,7 @@ void ReadPageFilters(Model& model, Node* table, WorksheetStyles::PivotTable& rep
       if (Namespace(member->uri) == S && !member->Is(S, "extLst")) members.push_back(member.get());
     int position = 0;
     auto selected = Index(fields[n], "item");
+    const auto code = model.doc->NumberFormatCode(Index(defs[f], "numFmtId", 0));
     for (auto* item : items->All(S, "item")) {
       const int index = Index(item, "x"), pos = position++;
       if (index < 0) continue;
@@ -2611,13 +2612,9 @@ void ReadPageFilters(Model& model, Node* table, WorksheetStyles::PivotTable& rep
       auto label = DecodeSheetString(item->Attr("n"));
       if (label.empty()) {
         label = DecodeSheetString(members[index]->Attr("v"));
-        if (members[index]->Is(S, "d")) {
-          auto number = ExcelDateSerial(members[index]->Attr("v"), model.doc->date1904);
-          int fmt = Index(defs[f], "numFmtId", 0);
-          auto custom = model.doc->number_formats.find(fmt);
-          if (number && (custom != model.doc->number_formats.end() || fmt == 16))
-            label = OfficeDocument::FormatNumberCode(*number, custom == model.doc->number_formats.end() ? "d-mmm" : custom->second,
-                                                    model.doc->date1904).value_or(label);
+        if (!code.empty() && code != "General" && (members[index]->Is(S, "d") || members[index]->Is(S, "n"))) {
+          const auto value = CacheItem(members[index], model.doc->date1904);
+          if (value) label = OfficeDocument::FormatNumberCode(std::get<double>(*value), code, model.doc->date1904).value_or(label);
         }
       }
       page.items.push_back({pos, std::move(label), (selected < 0 || selected == pos) &&

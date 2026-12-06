@@ -2069,6 +2069,34 @@ gfx::Range WordInlineLayout::RunBytes(size_t first, size_t end) const {
   return {byte(first), byte(end)};
 }
 
+std::vector<gfx::Rect> WordInlineLayout::RangeBounds(gfx::Range bytes) const {
+  std::vector<gfx::Rect> result;
+  for (const auto& line : lines_) {
+    const int begin = std::max<int>(bytes.start(), line.shaped->start_index);
+    const int end = std::min<int>(bytes.end(), line.shaped->start_index + line.shaped->length);
+    if (begin > end) continue;
+    if (begin == end) {
+      if (!bytes.is_empty()) continue;
+      int x;
+      pango_layout_line_index_to_x(line.shaped, begin, false, &x);
+      result.emplace_back(line.x + PANGO_PIXELS(x), line.top, 1, line.bottom - line.top);
+      break;
+    }
+    int* ranges = nullptr;
+    int count = 0;
+    pango_layout_line_get_x_ranges(line.shaped, begin, end, &ranges, &count);
+    // SAFETY: Pango returns two coordinates per range.
+    auto edges = UNSAFE_BUFFERS(base::span(ranges, static_cast<size_t>(count) * 2));
+    for (size_t i = 0; i < edges.size(); i += 2) {
+      const int left = PANGO_PIXELS(edges[i]);
+      result.emplace_back(left_inset_ + left, line.top, std::max(1, PANGO_PIXELS(edges[i + 1]) - left),
+                          line.bottom - line.top);
+    }
+    g_free(ranges);
+  }
+  return result;
+}
+
 size_t WordInlineLayout::CaretAt(gfx::Point point) const {
   if (lines_.empty()) return 0;
   auto row = std::ranges::upper_bound(lines_, point.y(), {}, &Line::bottom);

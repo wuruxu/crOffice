@@ -93,8 +93,9 @@ Node* SupportedSlideTransition(Node* transition) {
   for (const auto& child : transition->children) {
     if (child->uri == "http://schemas.microsoft.com/office/powerpoint/2015/09/main" &&
         child->Local() == "morph" && child->Attr("option") == "byObject") return child.get();
-    for (auto name : {"fade", "push", "wipe", "split", "cover", "pull", "wheel", "blinds", "checker", "dissolve", "cut", "randomBar", "strips", "plus", "zoom", "circle", "diamond", "wedge"})
-      if (child->Is(P, name)) return child.get();
+    const auto name = child->Local();
+    if (Namespace(child->uri) == P && name != "none" && name != "morph" && SlideTransitionSettings::CanSetType(name))
+      return child.get();
   }
   return nullptr;
 }
@@ -310,7 +311,7 @@ std::string EmbeddedImage(const Package& package, const Relationships& links, No
   auto link = links.find(Attr(blip, "embed", Ns::kOfficeRel));
   if (link == links.end() || link->second.external || !link->second.Is("image")) return {};
   const auto type = package.Type(link->second.target);
-  return (svg ? type == "image/svg+xml" : type == "image/png" || type == "image/gif" || type == "image/jpeg" ||
+  return (svg ? type == "image/svg+xml" : type == "image/bmp" || type == "image/png" || type == "image/gif" || type == "image/jpeg" ||
       type == "image/wmf" || type == "image/x-wmf" || type == "image/emf" || type == "image/x-emf") ?
       link->second.target : std::string();
 }
@@ -388,7 +389,14 @@ void ReadPictureEffects(InlinePicture& picture, Node* blip,
                         base::FunctionRef<std::optional<uint32_t>(Node*)> resolve) {
   if (!blip) return;
   for (const auto& effect : blip->children) {
-    if (effect->Is(A, "alphaModFix")) {
+    if (effect->Is(A, "blur")) {
+      double radius = 0;
+      if (base::StringToDouble(effect->Attr("rad"), &radius) && std::isfinite(radius) && radius > 0) {
+        const auto grow = effect->Attr("grow");
+        picture.color_effects.emplace_back(InlinePicture::Blur{static_cast<float>(std::min(radius / 9525., 4096.)),
+                                                              grow != "0" && grow != "false"});
+      }
+    } else if (effect->Is(A, "alphaModFix")) {
       picture.color_effects.emplace_back(InlinePicture::AlphaMod{static_cast<float>(DrawingPercent(effect->Attr("amt"), 1, 0, 1))});
     } else if (effect->Is(A, "alphaRepl") && !effect->Attr("a").empty()) {
       picture.color_effects.emplace_back(InlinePicture::AlphaReplace{static_cast<float>(DrawingPercent(effect->Attr("a"), 1, 0, 1))});
@@ -454,6 +462,7 @@ std::optional<SlideGeometry::Kind> PresetShape(std::string_view preset) {
       {"leftRightArrow", Kind::kLeftRightArrow}, {"parallelogram", Kind::kParallelogram},
       {"trapezoid", Kind::kTrapezoid}, {"flowChartProcess", Kind::kRectangle}, {"flowChartDecision", Kind::kDiamond},
       {"flowChartTerminator", Kind::kTerminator}, {"flowChartDocument", Kind::kFlowDocument},
+      {"flowChartMultidocument", Kind::kFlowMultidocument}, {"flowChartMagneticDisk", Kind::kFlowDisk},
       {"flowChartInputOutput", Kind::kInputOutput}, {"flowChartPredefinedProcess", Kind::kPredefinedProcess}, {"flowChartExtract", Kind::kTriangle}, {"flowChartDelay", Kind::kDelay},
       {"wedgeRoundRectCallout", Kind::kCallout}, {"pie", Kind::kPie}};
   auto match = std::ranges::find_if(presets, [&](const auto& entry) { return entry.first == preset; });
@@ -1082,8 +1091,11 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
     return false;
   }
 
+  if (!edits.sheet_note_texts.empty() && (doc.format != "xlsx" || !model.WriteSheetNotes(edits.sheet_note_texts))) return false;
   for (const auto& [slide, text] : edits.speaker_note_edits)
     if (doc.format != "pptx" || !model.WriteNote({NoteKind::kSpeaker, slide}, text, {})) return false;
+  for (const auto& [key, text] : edits.word_note_edits)
+    if (doc.format != "docx" || key.kind == NoteKind::kSpeaker || !model.WriteNote(key, text, {})) return false;
   if (edits.note_text && !model.WriteNote(edits.note_text->first, edits.note_text->second, edits.note_sections)) return false;
   WordFieldValues saved_dates;
   if (!doc.last_word_save.is_null() && doc.has_property_fields && !doc.filling_forms)
@@ -1305,6 +1317,7 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
   }
   if ((!transform_deltas.empty() || !edits.shape_offsets.empty() || !edits.picture_sizes.empty() || !doc.fitted_slide_sizes.empty() || !edits.connector_bends.empty()) &&
       !model.WriteSlideConnections(edits.shape_offsets, transform_deltas)) return false;
+  if (!edits.slide_objects.connectors.empty() && !model.AddSlideConnectors(edits.slide_objects.connectors)) return false;
   for (const auto& [shape, fill] : edits.shape_fills) {
     auto outline = edits.shape_outlines.find(shape);
     if (doc.format != "pptx" || !model.WriteShapeStyle(shape, &fill,
@@ -1350,6 +1363,7 @@ bool ReadModel(Package& package, OfficeDocument& doc, DocumentEdits edits,
                             std::ranges::any_of(edits.lookup_arrays, [](const auto& item) { return item.second.sequence.has_value(); }))) return false;
   if (doc.format == "xlsx" && !model.WriteChartCaches(edits)) return false;
   if (edits.conditional_edit && (doc.format != "xlsx" || !model.WriteConditional(*edits.conditional_edit))) return false;
+  if (edits.sheet_hyperlink && (doc.format != "xlsx" || !model.WriteSheetHyperlink(*edits.sheet_hyperlink))) return false;
   if (edits.validation_edit && (doc.format != "xlsx" || !model.WriteValidation(*edits.validation_edit))) return false;
   if (edits.freeze_panes && (doc.format != "xlsx" || !model.WriteFreezePanes(*edits.freeze_panes))) return false;
   if (!edits.word_body_edits.empty() && (doc.format != "docx" || !model.WriteWordBodyEdits(edits.word_body_edits, replacements))) return false;

@@ -204,6 +204,8 @@
       <message name="IDS_CROFFICE_SCRIPT_ARGUMENT" desc="Word script diagnostic">Check the arguments passed to the script operation.</message>
       <message name="IDS_CROFFICE_SCRIPT_TABLE_ANCHOR" desc="Word table insertion requires an editable body paragraph">Place the cursor in an editable body paragraph before inserting a table.</message>
       <message name="IDS_CROFFICE_SCRIPT_READ_ONLY" desc="Word script diagnostic">The script tried to edit protected content.</message>
+      <message name="IDS_CROFFICE_COMMENT_SELECTION" desc="Word comment diagnostic">Select text in one editable body paragraph or table cell to add a comment.</message>
+      <message name="IDS_CROFFICE_COMMENT_TRACKING" desc="Word comment diagnostic">Turn off Track Changes before adding a comment.</message>
       <message name="IDS_CROFFICE_SCRIPT_RANGE" desc="Word script diagnostic">The text range has changed. Get a new range and try again.</message>
       <message name="IDS_CROFFICE_SCRIPT_FAILED" desc="Word script error">The script could not be applied.</message>
       <message name="IDS_CROFFICE_STRIKE" desc="Toggle strikethrough on the selected text">Strikethrough</message>
@@ -346,6 +348,24 @@
       <message name="IDS_CROFFICE_INSERT_CELL_REVISION" desc="Tracked Word table cell revision">Inserted cell</message>
       <message name="IDS_CROFFICE_DELETE_CELL_REVISION" desc="Tracked Word table cell revision">Deleted cell</message>
       <message name="IDS_CROFFICE_MERGE_CELL_REVISION" desc="Tracked Word table cell revision">Changed cell merge</message>
+      <message name="IDS_CROFFICE_NAV_COMMENTS" desc="Word navigation pane mode">Comments</message>
+      <message name="IDS_CROFFICE_COMMENT_ACTIONS" desc="Word comment actions">More actions</message>
+      <message name="IDS_CROFFICE_EXPAND_COMMENT" desc="Word comment actions">Expand full text</message>
+      <message name="IDS_CROFFICE_COLLAPSE_COMMENT" desc="Word comment actions">Collapse text</message>
+      <message name="IDS_CROFFICE_EDIT_COMMENT" desc="Word comment actions">Edit comment</message>
+      <message name="IDS_CROFFICE_EDIT_COMMENT_TEXT" desc="Word comment actions">Edit text…</message>
+      <message name="IDS_CROFFICE_EDIT_COMMENT_AUTHOR" desc="Word comment actions">Change author…</message>
+      <message name="IDS_CROFFICE_COMMENT_TEXT_COLOR" desc="Word comment actions">Text color…</message>
+      <message name="IDS_CROFFICE_COPY_COMMENT" desc="Word comment actions">Copy comment text</message>
+      <message name="IDS_CROFFICE_COPY_THREAD" desc="Word comment actions">Copy discussion</message>
+      <message name="IDS_CROFFICE_COPY_REPLY" desc="Word comment actions">Copy reply</message>
+      <message name="IDS_CROFFICE_DELETE_COMMENT" desc="Word comment actions">Delete comment</message>
+      <message name="IDS_CROFFICE_DELETE_THREAD" desc="Word comment actions">Delete comment and replies</message>
+      <message name="IDS_CROFFICE_DELETE_REPLY" desc="Word comment actions">Delete this reply</message>
+      <message name="IDS_CROFFICE_COMMENT_BLACK" desc="Word comment actions">Black</message>
+      <message name="IDS_CROFFICE_COMMENT_UPDATE_FAILED" desc="Word comment actions">Could not update the comment.</message>
+      <message name="IDS_CROFFICE_COMMENT_REPLY" desc="Word comment reply">Reply (Ctrl+Enter to post)</message>
+      <message name="IDS_CROFFICE_REPLY_FAILED" desc="Word comment reply">Could not post the reply.</message>
       <message name="IDS_CROFFICE_RESOLVED_COMMENT" desc="Word comment thread">Resolved comment</message>
       <message name="IDS_CROFFICE_RESOLVE_COMMENT" desc="Word comment thread">Resolve thread</message>
       <message name="IDS_CROFFICE_REOPEN_COMMENT" desc="Word comment thread">Reopen thread</message>

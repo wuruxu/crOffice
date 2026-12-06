@@ -55,6 +55,7 @@ class Model {
   std::map<Node*, Node*> story_section_fields, ref_format_sources;
   std::map<std::string, std::string> open_bookmarks;
   std::map<std::string, std::shared_ptr<const WordCommentThread>> comment_threads;
+  std::map<std::string, Bookmark> comment_references;
   struct ContentsField {
     raw_ptr<Node> separate, end;
     std::string instruction;
@@ -63,6 +64,7 @@ class Model {
   std::map<Node*, InlinePicture> imported_word_pictures;
   struct ImportedImageParts { std::string bitmap, svg; };
   std::map<Node*, ImportedImageParts> imported_drawing_parts;
+  std::map<Node*, std::string> imported_hyperlinks;
   size_t imported_word_bytes = 0, imported_word_nodes = 0;
   std::vector<std::unique_ptr<Node>> removed_word_nodes;
   // Keep projected SmartArt shapes alive for the existing paragraph bindings.
@@ -139,6 +141,7 @@ class Model {
   std::shared_ptr<const OfficeDocument> ReadWordDiagram(Node* ids, Node* theme, gfx::Size size);
   bool WritePictureSize(int shape, gfx::Size size);
   bool AppendSlides(const SlideObjectEdits& edits);
+  bool AddSlideConnectors(const std::vector<SlideObjectEdits::Connector>& connectors);
   bool WriteSlideObjects(const SlideObjectEdits& edits, std::map<std::string, std::string>& replacements);
   std::map<int, raw_ptr<Node>> inherited_shape_effects;
   bool WriteSlideTransform(const SlideTransformEdit& edit, gfx::Transform& delta);
@@ -147,7 +150,7 @@ class Model {
   struct SlidePlacementBinding { Binding properties; gfx::Transform parent; };
   std::map<int, SlidePlacementBinding> move_bindings;
   bool WriteSlideConnections(const std::map<int, gfx::Vector2d>& offsets, const std::map<int, gfx::Transform>& transforms);
-  std::map<int, Binding> slide_chart_bindings, stacking_bindings;
+  std::map<int, Binding> slide_chart_bindings, stacking_bindings, slide_hyperlink_bindings;
   struct SlideChartUsage { bool shared = false; std::weak_ptr<OfficeChart> first; };
   std::map<std::string, SlideChartUsage> slide_chart_uses;
   std::map<int, Binding> fill_bindings, bend_bindings;
@@ -176,6 +179,7 @@ class Model {
   std::map<Node*, ChartSource> chart_sources;
   bool WriteChartCaches(const DocumentEdits& edits, bool all_sources = false, std::string_view only_part = {});
   bool WriteConditional(const DocumentEdits::ConditionalEdit& edit);
+  bool WriteSheetHyperlink(const DocumentEdits::SheetHyperlinkEdit& edit);
   bool WriteValidation(const DocumentEdits::ValidationEdit& edit);
   bool WriteFreezePanes(const DocumentEdits::FreezePanes& edit);
   bool WriteWordBodyEdits(const std::vector<WordBodyEdit>& edits, std::map<std::string, std::string>& replacements);
@@ -188,6 +192,7 @@ class Model {
   bool EnsureStylesPart(std::string& path);
   bool WriteCellFormats(const DocumentEdits& edits);
   bool WriteWorkbookTabs(Node* root, DocumentEdits::WorkbookTabs tabs);
+  bool WriteSheetNotes(const DocumentEdits::SheetNoteTexts& edits);
   bool WriteSheetSelection(size_t sheet, const DocumentEdits::SheetSelection& state);
   bool WriteTrackSize(SheetTrack track, double size, bool automatic);
   std::map<std::pair<std::string, CellAddress>, bool> formula_changes;

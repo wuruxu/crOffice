@@ -349,4 +349,24 @@
   <translation id="194185497243734397">字符数（含空格）</translation>
   <translation id="2105002083830824660">图表</translation>
   <translation id="4244585830675386459">拖动可调整输入框高度，双击可恢复默认高度。</translation>
+  <translation id="1203320568413057433">请在一个可编辑的正文段落或表格单元格内选中文字，再添加批注。</translation>
+  <translation id="6597985552263413410">请先关闭修订，再添加批注。</translation>
+  <translation id="2034125404654984480">回复（Ctrl+Enter 提交）</translation>
+  <translation id="7008505217486921990">未能提交回复。</translation>
+  <translation id="293796669683825859">批注</translation>
+  <translation id="2902312830803030883">更多操作</translation>
+  <translation id="8023138010740281123">展开全文</translation>
+  <translation id="5383444837068353997">收起全文</translation>
+  <translation id="3609286994317005842">编辑批注</translation>
+  <translation id="6637870182077520722">修改正文…</translation>
+  <translation id="6429282051199368520">更改作者…</translation>
+  <translation id="5157653025449042213">文字颜色…</translation>
+  <translation id="2846203966112692001">复制批注文本</translation>
+  <translation id="302779757958798611">复制整段讨论</translation>
+  <translation id="1732766937249033965">复制回复</translation>
+  <translation id="6088724652189512881">删除批注</translation>
+  <translation id="3739363631271559799">删除批注及回复</translation>
+  <translation id="5586264215164903239">删除这条回复</translation>
+  <translation id="7569983096843329377">黑色</translation>
+  <translation id="8110464376189468640">无法更新批注。</translation>
 </translationbundle>

@@ -127,6 +127,13 @@ bool PlainText(std::u16string_view text, bool allow_line_breaks = false) {
   });
 }
 
+std::optional<std::u16string> ReadCommentAuthor(const base::Value* value) {
+  if (!value || !value->is_string()) return {};
+  auto author = base::UTF8ToUTF16(value->GetString());
+  if (!PlainText(author) || base::TrimWhitespace(author, base::TRIM_ALL).empty()) return {};
+  return author;
+}
+
 std::optional<uint32_t> ParseRgbColor(const base::Value& value) {
   if (!value.is_string()) return {};
   std::string_view color = value.GetString();
@@ -482,7 +489,12 @@ class Session {
     }
     if (model_->format == "docx") {
       word_order_.reserve(blocks_.size());
-      for (const auto& [id, block] : blocks_) word_order_.push_back(id);
+      for (const auto& [id, block] : blocks_) {
+        word_order_.push_back(id);
+        auto text = WordStatistics::ParagraphText(block);
+        if (text.empty()) continue;
+        (block.endnote_paragraph ? page_.statistics_notes : statistics_body_).push_back(std::move(text));
+      }
     }
   }
 
@@ -627,6 +639,30 @@ class Session {
         ranges.resize(count);
       }
       for (auto& [id, edit] : word_chart_icons_) result_.word_body_edits.push_back(std::move(edit));
+      for (const auto& [key, index] : new_comments_) {
+        auto& added = result_.added_comments[index];
+        if (auto author = result_.comment_authors.extract(key)) added.author = std::move(author.mapped());
+        auto patch = result_.comment_edits.extract(key);
+        if (!patch) continue;
+        auto& edit = patch.mapped();
+        if (edit.remove) {
+          added.text.clear();
+          continue;
+        }
+        if (edit.text) {
+          added.text = std::move(*edit.text);
+          added.bold.reset();
+          added.rgb.reset();
+        }
+        if (edit.bold) added.bold = edit.bold;
+        if (edit.rgb) added.rgb = edit.rgb;
+        for (auto& [serial, reply] : edit.replies) added.replies.push_back(std::move(reply));
+      }
+      std::erase_if(result_.added_comments, [](const auto& item) { return item.text.empty(); });
+      std::erase_if(result_.comment_edits, [](const auto& item) {
+        const auto& edit = item.second;
+        return !edit.remove && !edit.text && !edit.bold && !edit.rgb && edit.replies.empty() && edit.reply_texts.empty() && edit.deleted_replies.empty();
+      });
       result_.cursor = cursor_;
       result_.typing = std::move(typing_);
       for (const auto& [action, first] : appended_cells_) {
@@ -641,7 +677,7 @@ class Session {
       }
       // Native style actions address the reparsed document, including newly
       // inserted table paragraphs. Translate snapshot handles in document order.
-      if (!inserted_.empty() && (!result_.added_bookmarks.empty() || !result_.paragraph_styles.empty() || !result_.chapter_moves.empty() || !result_.word_table_resizes.empty() || !result_.word_body_edits.empty())) {
+      if (!inserted_.empty() && (!result_.added_comments.empty() || !result_.added_bookmarks.empty() || !result_.paragraph_styles.empty() || !result_.chapter_moves.empty() || !result_.word_table_resizes.empty() || !result_.word_body_edits.empty())) {
         std::vector<size_t> positions(next_id_);
         auto styles = std::exchange(result_.paragraph_styles, {});
         size_t position = 0;
@@ -656,6 +692,7 @@ class Session {
           if (auto it = inserted_.find(id); it != inserted_.end())
             for (size_t cell : it->second) remap(cell);
         }
+        for (auto& comment : result_.added_comments) comment.anchor.paragraph = positions.at(comment.anchor.paragraph);
         for (auto& [name, mark] : result_.added_bookmarks) mark.paragraph = positions.at(mark.paragraph);
         for (auto& item : result_.word_body_edits)
           if (item.table_block != SIZE_MAX) item.table_block = positions.at(item.table_block);
@@ -683,7 +720,7 @@ class Session {
       }
       for (size_t id : changed_)
         if (id < original_count_) result_.paragraphs.emplace(id, std::move(blocks_.at(id)));
-      if (model_->format == "xlsx" && (!result_.tab_actions.empty() || !pending_outlines_.empty() || workbook_ || recalculated_)) {
+      if (model_->format == "xlsx" && (!result_.tab_actions.empty() || !pending_outlines_.empty() || workbook_ || recalculated_ || !pending_sheet_notes_.empty())) {
         if (!FlushWorkbookTabs(/*finishing=*/true)) return std::move(result_);
         if (workbook_) {
           result_.workbook = std::move(workbook_);
@@ -863,11 +900,13 @@ class Session {
       }
       return output + pos - old;
     };
-    for (auto& [name, mark] : result_.added_bookmarks) {
-      if (mark.paragraph != id) continue;
+    auto remap_anchor = [&](WordBookmarkEdit& mark) {
+      if (mark.paragraph != id) return;
       const size_t start = remap(mark.range.start(), true);
       mark.range = gfx::Range(start, mark.range.is_empty() ? start : remap(mark.range.end(), false));
-    }
+    };
+    for (auto& [name, mark] : result_.added_bookmarks) remap_anchor(mark);
+    for (auto& comment : result_.added_comments) remap_anchor(comment.anchor);
     if (track_ranges_ && id < original_count_) {
       auto& previous = result_.word_feedback_ranges[id];
       std::vector<gfx::Range> written;
@@ -1990,6 +2029,265 @@ class Session {
     return base::Value(true);
   }
 
+  std::optional<base::Value> SlideAnimations(const base::DictValue& req, std::string_view op) {
+    const auto section = req.FindInt("section");
+    if (!section || *section < 0 || size_t(*section) >= model_->sections.size()) return Fail("Unknown slide.");
+    const auto& original = model_->slide_object_animations[*section];
+    auto& staged = result_.slide_objects.animations;
+    auto previous = staged.find(*section);
+    const auto& current = previous == staged.end() ? original : previous->second;
+    const int tail = model_->slide_animation_tail[*section];
+    const bool writable = model_->can_manage_slides && tail >= 0;
+    auto describe = [&](const SlideObjectAnimation& e) {
+      return base::DictValue().Set("id", e.id).Set("effect", e.effect).Set("start", e.start).Set("sequence", e.sequence)
+          .Set("direction", e.direction).Set("by", e.by)
+          .Set("degrees", e.rotation_units / 60000.0).Set("scale", e.scale_units / 100000.0)
+          .Set("repeatCount", e.repeats_milli < 0 ? base::Value() : base::Value(e.repeats_milli / 1000.0)).Set("autoReverse", e.auto_reverse)
+          .Set("animateBackground", e.animate_background)
+          .Set("durationMs", e.duration_ms).Set("delayMs", e.delay_ms).Set("canEdit", writable && e.editable)
+          .Set("shapeId", e.shape == -1 ? base::Value() : base::Value(e.shape))
+          .Set("triggerShapeId", e.trigger_shape == -1 ? base::Value() : base::Value(e.trigger_shape));
+    };
+    if (op == "slideAnimations") {
+      base::ListValue list;
+      for (const auto& e : current) list.Append(describe(e));
+      return base::Value(std::move(list));
+    }
+    auto shape = [&](std::optional<int> handle) -> const OfficeDocument::ShapeInfo* {
+      if (!handle) return nullptr;
+      auto i = model_->slide_shapes.find(*handle);
+      if (i == model_->slide_shapes.end() || i->second.section != size_t(*section) || i->second.smart_art ||
+          (*handle >= 0 && i->second.drawing_id.empty())) return nullptr;
+      return &i->second;
+    };
+    auto has_paragraphs = [&](int handle, const OfficeDocument::ShapeInfo& target) {
+      return target.has_text_body && std::ranges::any_of(blocks_, [&](const auto& entry) {
+        return entry.second.shape == handle && std::ranges::any_of(entry.second.runs,
+            [](const Run& run) { return !run.text.empty(); });
+      });
+    };
+    auto chart_counts = [&](int handle) -> std::pair<size_t, size_t> {
+      auto found = page_.charts.find(handle);
+      if (found != page_.charts.end() && found->second)
+        return {found->second->series.size(), found->second->categories.size()};
+      if (handle <= -1000) {
+        const auto index = size_t(-1000LL - handle);
+        if (index < result_.slide_objects.charts.size()) {
+          const auto& data = result_.slide_objects.charts[index].data;
+          return {data.series.size(), data.categories.size()};
+        }
+      }
+      return {};
+    };
+    if (op == "animationCapabilities") {
+      const auto handle = req.FindInt("shape");
+      const auto* target = shape(handle);
+      const bool available = writable && target && current.size() < 8192;
+      const bool text = available && has_paragraphs(*handle, *target);
+      const auto [series, categories] = available && target->type == "chart" ? chart_counts(*handle) :
+          std::pair<size_t, size_t>{};
+      const auto source = handle ? model_->slide_shapes.find(*handle) : model_->slide_shapes.end();
+      const std::string reason = !writable ? "readOnlyTimeline" : current.size() >= 8192 ? "animationLimit" : target ? "" :
+          source == model_->slide_shapes.end() || source->second.section != size_t(*section) ? "unknownShape" :
+          source->second.smart_art ? "smartArtMember" : "unboundShape";
+      return base::Value(base::DictValue().Set("canAnimate", available).Set("canAnimateParagraphs", text)
+          .Set("canAnimateSeries", series > 0).Set("canAnimateCategories", categories > 0)
+          .Set("reason", reason).Set("paragraphReason", available && !text ? "noTextParagraphs" : reason)
+          .Set("chartReason", !available ? reason : target->type != "chart" ? "notChart" :
+              !series || !categories ? "missingChartData" : ""));
+    }
+    if (!writable) return Fail("The animation timeline on this slide is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    const auto* action = req.FindString("action");
+    const auto* id = req.FindString("id");
+    if (!action || !id) return Fail("Specify an animation on this slide.");
+    auto put_last = [](auto& list, SlideObjectAnimation value) {
+      auto last = std::find_if(list.rbegin(), list.rend(), [&](const auto& e) { return e.sequence == value.sequence; });
+      list.insert(last != list.rend() ? last.base() : value.sequence == "main" ? list.begin() : list.end(), std::move(value));
+    };
+    auto& list = previous == staged.end() ? staged.emplace(*section, original).first->second : previous->second;
+    auto item = std::ranges::find(list, *id, &SlideObjectAnimation::id);
+    base::Value response(true);
+    if (*action == "add" || *action == "update" || *action == "copy") {
+      const bool copying = *action == "copy";
+      const bool adding = *action != "update";
+      SlideObjectAnimation e;
+      if (adding) {
+        if (item != list.end() || !id->starts_with("new:") || !shape(req.FindInt("shape")) || list.size() >= 8192)
+          return Fail("Choose an animation target on this slide.");
+        if (copying) {
+          const auto* source = req.FindString("source");
+          auto from = source ? std::ranges::find(list, *source, &SlideObjectAnimation::id) : list.end();
+          if (from == list.end() || !from->editable) return Fail("Choose an editable source animation.");
+          e = *from;
+          if (e.copy_source.empty() && !from->id.starts_with("new:")) e.copy_source = from->id;
+        } else e.region = tail;
+        e.id = *id;
+        e.shape = *req.FindInt("shape");
+        e.editable = true;
+      } else {
+        if (item == list.end() || !item->editable) return Fail("This animation cannot be edited.");
+        e = *item;
+      }
+      const auto* patch = req.FindDict("options");
+      const base::DictValue empty_options;
+      if (copying) patch = &empty_options;
+      else if (!patch || patch->empty()) return Fail("Supply animation settings.");
+      for (const auto [key, field] : *patch) {
+        const auto* text = field.GetIfString();
+        if (key == "effect" && text && (*text == "appear" || *text == "disappear" || *text == "fadeIn" ||
+            *text == "fadeOut" || *text == "wipeIn" || *text == "wipeOut" || *text == "rotation" || *text == "scale")) e.effect = *text;
+        else if (key == "start" && text && (*text == "onClick" || *text == "withPrevious" || *text == "afterPrevious")) e.start = *text;
+        else if (key == "direction" && text && (*text == "left" || *text == "right" || *text == "up" || *text == "down")) e.direction = *text;
+        else if (key == "by" && text && (*text == "object" || *text == "paragraph" || *text == "series" || *text == "category")) e.by = *text;
+        else if (key == "autoReverse" && field.is_bool()) e.auto_reverse = field.GetBool();
+        else if (key == "animateBackground" && field.is_bool()) e.animate_background = field.GetBool();
+        else if (key == "degrees" || key == "scale" || key == "repeatCount") {
+          const auto number = field.GetIfDouble();
+          const int unit = key == "degrees" ? 60000 : key == "scale" ? 100000 : 1000;
+          const double encoded = number ? std::round(*number * unit) : NAN;
+          if (!std::isfinite(encoded) || encoded > INT_MAX || encoded < (key == "degrees" ? INT_MIN : 1))
+            return Fail("Invalid rotation, scale factor or repeat count.");
+          if (key == "degrees") e.rotation_units = static_cast<int>(encoded);
+          else if (key == "scale") e.scale_units = static_cast<int>(encoded);
+          else e.repeats_milli = static_cast<int>(encoded);
+        }
+        else if (key == "durationMs" && field.is_int() && field.GetInt() >= 0) e.duration_ms = field.GetInt();
+        else if (key == "delayMs" && field.is_int() && field.GetInt() >= 0) e.delay_ms = field.GetInt();
+        else return Fail("Invalid animation setting.");
+      }
+      const bool instant = e.effect == "appear" || e.effect == "disappear";
+      if (!copying && !patch->contains("durationMs") && (adding || (!instant && !e.duration_ms)))
+        e.duration_ms = instant ? 1 : 500;
+      if (e.effect == "unknown" || (!instant && !e.duration_ms) ||
+          (patch->contains("direction") && e.effect != "wipeIn" && e.effect != "wipeOut"))
+        return Fail("Specify an animation effect and a valid duration or wipe direction.");
+      const auto* target = shape(e.shape);
+      if (!target) return Fail("Choose an animation target on this slide.");
+      if ((patch->contains("degrees") && e.effect != "rotation") || (patch->contains("scale") && e.effect != "scale"))
+        return Fail("Use degrees with rotation and a scale factor with scale.");
+      if (e.by == "paragraph" && !has_paragraphs(e.shape, *target))
+        return Fail("Choose a shape containing text for a paragraph animation.");
+      const bool chart_parts = e.by == "series" || e.by == "category";
+      if (chart_parts) {
+        // Chart builds paint visibility per data step. Whole-object transforms
+        // and continuous clock effects use the slide object's compositor layer.
+        if (((adding && !copying) || patch->contains("by") || patch->contains("effect") || patch->contains("autoReverse") ||
+             patch->contains("repeatCount")) && (!instant || e.auto_reverse || e.repeats_milli != 1000))
+          return Fail("Use appear or disappear for a data build, or animate the chart as a whole.");
+        const auto [series, categories] = chart_counts(e.shape);
+        if (target->type != "chart" || !(e.by == "series" ? series : categories))
+          return Fail("Choose a chart with data for this build.");
+      } else if (patch->contains("animateBackground")) return Fail("Choose a series or category chart build.");
+      else e.animate_background = false;
+      response = base::Value(describe(e));
+      if (copying) {
+        const auto& source_id = *req.FindString("source");
+        auto position = std::next(std::ranges::find(list, source_id, &SlideObjectAnimation::id));
+        while (position != list.end() && position->sequence == e.sequence && position->region == e.region) {
+          auto parent = animation_copy_parents_.find(position->id);
+          if (parent == animation_copy_parents_.end() || parent->second != source_id) break;
+          ++position;
+        }
+        list.insert(position, e);
+        animation_copy_parents_[e.id] = source_id;
+      } else if (adding) put_last(list, std::move(e));
+      else *item = std::move(e);
+    } else {
+      if (item == list.end() || !item->editable) return Fail("This animation cannot be edited.");
+      if (*action == "remove") list.erase(item);
+      else if (*action == "moveBefore" || *action == "moveAfter") {
+        const auto* other = req.FindString("other");
+        auto anchor = other ? std::ranges::find(list, *other, &SlideObjectAnimation::id) : list.end();
+        if (anchor == list.end() || !anchor->editable || anchor->sequence != item->sequence || anchor->region != item->region)
+          return Fail("Choose two animations in the same editable sequence region.");
+        if (anchor != item) {
+          auto position = *action == "moveAfter" ? std::next(anchor) : anchor;
+          if (item < position) std::rotate(item, std::next(item), position);
+          else std::rotate(position, item, std::next(item));
+        }
+      } else if (*action == "clearTrigger") {
+        auto e = *item;
+        if (e.sequence != "main") {
+          list.erase(item);
+          e.sequence = "main";
+          e.trigger_shape = -1;
+          e.region = tail;
+          e.start = "onClick";
+          put_last(list, e);
+        }
+        response = base::Value(describe(e));
+      } else if (*action == "trigger") {
+        const auto trigger = req.FindInt("trigger");
+        if (!shape(trigger)) return Fail("Choose a trigger object on this slide.");
+        if (item->trigger_shape != *trigger) {
+          auto e = *item;
+          list.erase(item);
+          e.sequence = "trigger:" + base::NumberToString(*trigger);
+          e.region = 0;
+          // After reopening, a previously authored trigger has a package time-node ID.
+          // Reuse its sequence so successive clicks on the button advance its effects.
+          for (const auto& candidate : list) {
+            if (candidate.trigger_shape != *trigger || !candidate.editable || candidate.region != 0) continue;
+            if (std::ranges::all_of(list, [&](const auto& peer) {
+                  return peer.sequence != candidate.sequence || (peer.editable && peer.region == 0);
+                })) {
+              e.sequence = candidate.sequence;
+              break;
+            }
+          }
+          e.trigger_shape = *trigger;
+          response = base::Value(describe(e));
+          put_last(list, std::move(e));
+        }
+      } else return Fail("Unknown animation operation.");
+    }
+    for (size_t i = 0; i < list.size(); ++i) {
+      const auto& e = list[i];
+      if (e.editable && e.region > 0 && e.start != "onClick" &&
+          (!i || !list[i - 1].editable || list[i - 1].region != e.region || list[i - 1].sequence != e.sequence))
+        return Fail("Start a new click group after a complex animation.");
+    }
+    if (list == original) staged.erase(*section);
+    return response;
+  }
+
+  std::optional<base::Value> SlideTransition(const base::DictValue& req, bool write) {
+    auto section = req.FindInt("section");
+    if (!section || *section < 0 || size_t(*section) >= model_->sections.size()) return Fail("Unknown slide.");
+    const auto found = model_->slide_transition_settings.find(*section);
+    const auto original = found == model_->slide_transition_settings.end() ? SlideTransitionSettings{} : found->second;
+    auto& transitions = result_.slide_objects.transitions;
+    const auto staged = transitions.find(*section);
+    auto value = staged == transitions.end() ? original : staged->second;
+    if (!write) {
+      return base::Value(base::DictValue().Set("type", value.type).Set("durationMs", value.duration_ms)
+          .Set("advanceOnClick", value.advance_on_click).Set("advanceAfterMs",
+              value.advance_after_ms ? base::Value(static_cast<double>(*value.advance_after_ms)) : base::Value()));
+    }
+    if (!model_->can_manage_slides) return Fail("Slide transitions are read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    const auto* patch = req.FindDict("patch");
+    if (!patch || patch->empty()) return Fail("Supply transition settings.");
+    for (const auto [key, field] : *patch) {
+      if (key == "type" && field.is_string() && SlideTransitionSettings::CanSetType(field.GetString()))
+        value.type = field.GetString();
+      else if (key == "durationMs" && field.is_int() && field.GetInt() >= 0)
+        value.duration_ms = field.GetInt();
+      else if (key == "advanceOnClick" && field.is_bool())
+        value.advance_on_click = field.GetBool();
+      else if (key == "advanceAfterMs" && field.is_none())
+        value.advance_after_ms.reset();
+      else if (key == "advanceAfterMs") {
+        const auto ms = field.GetIfDouble();
+        if (!ms || !std::isfinite(*ms) || *ms < 0 || *ms > UINT32_MAX || std::floor(*ms) != *ms)
+          return Fail("Specify a nonnegative advance time in milliseconds or null.");
+        value.advance_after_ms = static_cast<uint32_t>(*ms);
+      } else return Fail("Invalid slide transition setting.");
+    }
+    if (value == original) transitions.erase(*section);
+    else transitions[*section] = std::move(value);
+    return base::Value(true);
+  }
+
   std::optional<base::Value> AddPresentationSlide(const base::DictValue& req) {
     const auto index = req.FindInt("section");
     const auto* name = Literal(req, "name");
@@ -2525,6 +2823,7 @@ class Session {
   // sheet names/order or rewritten formulas. Consecutive tab changes share a flush.
   bool FlushWorkbookTabs(bool finishing = false, DocumentEdits action = {}) {
     const bool data_edits = recalculated_ || !sheet_writes_.empty() || !result_.added_sheets.empty() || !result_.track_sizes.empty();
+    action.sheet_note_texts = std::exchange(pending_sheet_notes_, {});
     action.outline_actions = std::move(pending_outlines_);
     pending_outlines_.clear();
     if (result_.tab_actions.empty() && !data_edits && action.empty()) return true;
@@ -2551,6 +2850,7 @@ class Session {
     if (!next->snapshot) return true;
     recalculated_ = false;
     if (!next->editor_sheet && workbook_) next->editor_sheet = workbook_->editor_sheet;
+    if (workbook_ && workbook_->applied_custom_view) next->applied_custom_view = true;
     workbook_ = std::move(next);
     if (!finishing) {
       model_ = workbook_->SheetScriptSnapshot();
@@ -3468,7 +3768,32 @@ class Session {
     if (op == "sheetFreeze") return base::Value(base::DictValue().Set("rows", styles.frozen_rows).Set("columns", styles.frozen_columns));
     if (model_->opening_viewport || model_->sheet_locked[*sheet]) return Fail("This worksheet is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
     DocumentEdits action;
-    if (op == "setSheetFreeze") {
+    if (op == "sheetSetHyperlink" || op == "sheetClearHyperlink") {
+      const auto* address = req.FindString("address");
+      const auto range = address ? CellRange::Parse(*address) : std::nullopt;
+      if (!range || range->first != range->last || styles.protected_contents)
+        return Fail("Choose a single writable cell for a hyperlink.");
+      if (const auto* merge = styles.MergeAt(range->first); merge && merge->first != range->first)
+        return Fail("Choose the top-left cell of the merged area.");
+      auto& edit = action.sheet_hyperlink.emplace();
+      edit.sheet = *sheet;
+      edit.cell = range->first;
+      if (op == "sheetSetHyperlink") {
+        const auto* location = req.FindString("location");
+        const auto* url = req.FindString("url");
+        if (!!location == !!url) return Fail("Specify a worksheet location or URL.");
+        if (url) {
+          auto target = ooxml::ExternalOfficeLink(*url);
+          if (target.empty()) return Fail("Specify an HTTP, HTTPS or mailto URL.");
+          edit.url = target.substr(1);
+        } else {
+          WorksheetStyles::Hyperlink target{*range};
+          if (location->empty() || !ooxml::ResolveCellLink(*location, *model_, *sheet, target))
+            return Fail("Unknown worksheet hyperlink destination.");
+          edit.location = *location;
+        }
+      }
+    } else if (op == "setSheetFreeze") {
       const auto rows = req.FindInt("rows"), columns = req.FindInt("columns");
       if (!rows || !columns || *rows < 0 || *rows >= 1048576 || *columns < 0 || *columns >= 16384 ||
           !model_->can_save_workbook_view) return Fail("Invalid frozen pane settings.");
@@ -3723,19 +4048,23 @@ class Session {
     if (!name || !model_->bookmarks.contains(*name)) return Fail("Unknown Word bookmark.");
     const auto& start = model_->bookmarks.at(*name);
     const auto& end = model_->bookmark_ends.at(*name);
+    const auto columns = model_->bookmark_columns.find(*name);
+    return AnchoredRanges(start, end, columns == model_->bookmark_columns.end() ? nullptr : &columns->second);
+  }
+
+  std::optional<base::Value> AnchoredRanges(Bookmark start, Bookmark end, const std::pair<int, int>* columns) {
     const auto first = std::ranges::find(word_order_, start.block);
     const auto last = std::ranges::find(word_order_, end.block);
     base::ListValue ranges;
     if (first == word_order_.end()) return base::Value(std::move(ranges));
     if (last < first) return Fail("The bookmark boundaries are out of order.");
     const auto& origin = blocks_.at(*first);
-    const auto columns = model_->bookmark_columns.find(*name);
     auto append = [&](size_t id, bool starts, bool ends) {
       const auto& block = blocks_.at(id);
       if (block.floating_text != origin.floating_text || (origin.floating_text && block.shape != origin.shape) ||
           block.endnote_paragraph != origin.endnote_paragraph) return;
-      if (columns != model_->bookmark_columns.end()) {
-        const auto [low, high] = columns->second;
+      if (columns) {
+        const auto [low, high] = *columns;
         if (low < 0 || block.table_id != origin.table_id || block.column < 0 || block.column > high ||
             block.column + block.grid_span <= low) return;
       }
@@ -3748,6 +4077,31 @@ class Session {
       if (it == last) break;
       if (auto added = inserted_.find(*it); added != inserted_.end())
         for (size_t id : added->second) append(id, false, false);
+    }
+    return base::Value(std::move(ranges));
+  }
+
+  std::optional<base::Value> CommentAnchorRanges(const base::DictValue& req) {
+    const auto* id = req.FindString("id");
+    if (!id || !model_->word_comments.contains(*id)) return Fail("Unknown comment thread.");
+    base::ListValue ranges;
+    if (auto pending = new_comments_.find(*id); pending != new_comments_.end()) {
+      const auto& anchor = result_.added_comments.at(pending->second).anchor;
+      ranges.Append(Target(anchor.paragraph, anchor.range));
+    } else if (auto it = model_->comment_ranges.find(*id); it != model_->comment_ranges.end()) {
+      const auto& mark = it->second;
+      const auto& start = mark.start ? mark.start : mark.end;
+      const auto& end = mark.end ? mark.end : mark.start;
+      if (start && end && blocks_.contains(start->block) && blocks_.contains(end->block)) {
+        if (start->block == end->block) {
+          const auto& block = blocks_.at(start->block);
+          const auto first = BookmarkOffset(block, start->first_run);
+          const auto last = BookmarkOffset(block, end->first_run);
+          if (first <= last) ranges.Append(Target(start->block, gfx::Range(first, last)));
+        } else {
+          return AnchoredRanges(*start, *end, nullptr);
+        }
+      }
     }
     return base::Value(std::move(ranges));
   }
@@ -3852,32 +4206,193 @@ class Session {
     return base::Value(std::move(items));
   }
 
-  base::Value ReadComments(const base::DictValue& req) const {
+  std::optional<base::Value> EditComment(const base::DictValue& req, std::string_view op) {
+    const auto* id = req.FindString("id");
+    if (!id || !model_->word_comments.contains(*id)) return Fail("Unknown comment thread.");
+    auto& stored = model_->word_comments.at(*id);
+    if (!stored->front().can_set_author || model_->original_preview.has_value())
+      return Fail("This comment thread is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    auto& edit = result_.comment_edits[*id];
+    if (op == "deleteComment") {
+      result_.comment_authors.erase(*id);
+      result_.comment_resolutions.erase(stored->front().paragraph_id);
+      model_->word_comments.erase(*id);
+      mutable_threads_.erase(*id);
+      edit = {};
+      edit.remove = true;
+      return base::Value(true);
+    }
+    auto& local = mutable_threads_[*id];
+    if (!local) {
+      local = std::make_shared<WordCommentThread>(*stored);
+      stored = local;
+    }
+    auto& root = local->front();
+    if (op == "deleteCommentReply" || op == "setCommentReplyText") {
+      const auto* reply_id = req.FindString("replyId");
+      if (!reply_id) return Fail("Expected a reply ID.");
+      auto reply = std::ranges::find(*local, *reply_id, &WordComment::comment_id);
+      if (reply == local->end() || !reply->depth) return Fail("Unknown comment reply.");
+      size_t serial = 0;
+      const bool pending = reply_id->starts_with("pending:") && base::StringToSizeT(std::string_view(*reply_id).substr(8), &serial);
+      if (op == "setCommentReplyText") {
+        const auto* value = req.FindString("text");
+        auto text = value ? base::UTF8ToUTF16(*value) : std::u16string();
+        base::ReplaceSubstringsAfterOffset(&text, 0, u"\r\n", u"\n");
+        std::ranges::replace(text, u'\r', u'\n');
+        if (!PlainText(text, true) || base::TrimWhitespace(text, base::TRIM_ALL).empty() || text.size() > remaining_growth_)
+          return Fail("Supply nonempty reply text within the script text limit.");
+        if (reply->text != text) {
+          remaining_growth_ -= text.size();
+          reply->text = text;
+          reply->styles.clear();
+          if (pending) edit.replies.at(serial).text = std::move(text);
+          else edit.reply_texts[*reply_id] = std::move(text);
+        }
+        return base::Value(true);
+      }
+      auto next = std::next(reply);
+      if (next != local->end() && next->depth > reply->depth) return Fail("This reply has child replies.");
+      edit.reply_texts.erase(*reply_id);
+      if (pending)
+        edit.replies.erase(serial);
+      else edit.deleted_replies.insert(*reply_id);
+      local->erase(reply);
+      return base::Value(true);
+    }
+    if (op == "formatComment") {
+      auto bold = req.FindBool("bold");
+      const auto* color = req.Find("color");
+      const auto rgb = color ? ParseRgbColor(*color) : std::nullopt;
+      if ((!bold && !rgb) || (color && !rgb) || (req.contains("bold") && !bold))
+        return Fail("Expected a bold value or a #RRGGBB comment color.");
+      if (bold) edit.bold = bold;
+      if (rgb) edit.rgb = rgb;
+    } else {
+      const auto* value = req.FindString("text");
+      auto text = value ? base::UTF8ToUTF16(*value) : std::u16string();
+      base::ReplaceSubstringsAfterOffset(&text, 0, u"\r\n", u"\n");
+      std::ranges::replace(text, u'\r', u'\n');
+      if (!PlainText(text, true) || base::TrimWhitespace(text, base::TRIM_ALL).empty() || text.size() > remaining_growth_)
+        return Fail("Supply nonempty comment text within the script text limit.");
+      remaining_growth_ -= text.size();
+      if (op == "replyToComment") {
+        const auto resolved = result_.comment_resolutions.find(root.paragraph_id);
+        if (!root.can_reply || (resolved != result_.comment_resolutions.end() ? resolved->second : root.resolved))
+          return Fail("Reopen the comment thread before replying.");
+        auto author = req.contains("author") ? ReadCommentAuthor(req.Find("author")) : std::optional<std::u16string>(u"crOffice");
+        if (!author || author->size() > remaining_growth_) return Fail("Supply a valid comment author.");
+        remaining_growth_ -= author->size();
+        const size_t serial = next_comment_reply_++;
+        edit.replies.emplace(serial, WordThreadEdit::Reply{text, *author});
+        auto& reply = local->emplace_back();
+        reply.depth = 1;
+        reply.comment_id = "pending:" + base::NumberToString(serial);
+        reply.text = std::move(text);
+        reply.author = std::move(*author);
+        return base::Value(true);
+      }
+      if (text == root.text) return base::Value(true);
+      edit.text = text;
+      root.text = std::move(text);
+      root.styles.clear();
+      edit.bold.reset();
+      edit.rgb.reset();
+    }
+    if (edit.bold || edit.rgb) {
+      std::vector<WordComment::TextStyle> spans;
+      auto append = [&](size_t begin, size_t end, bool bold, std::optional<uint32_t> rgb) {
+        if (edit.bold) bold = *edit.bold;
+        if (edit.rgb) rgb = edit.rgb;
+        if (begin < end && (bold || rgb)) spans.push_back({gfx::Range(begin, end), bold, rgb});
+      };
+      size_t offset = 0;
+      for (const auto& span : root.styles) {
+        append(offset, span.range.start(), false, {});
+        append(span.range.start(), span.range.end(), span.bold, span.rgb);
+        offset = span.range.end();
+      }
+      append(offset, root.text.size(), false, {});
+      root.styles = std::move(spans);
+    }
+    return base::Value(true);
+  }
+
+  std::optional<base::Value> ReadComments(const base::DictValue& req) {
+    const auto* scope = req.FindString("scope");
+    const bool page = scope && *scope == "page";
+    const bool selection = scope && *scope == "selection";
+    if (scope && !page && !selection && *scope != "document") return Fail("Unknown comment scope.");
+    if (page && page_stale_) return Fail("The captured page has changed.", IDS_CROFFICE_SCRIPT_RANGE);
+    const auto* author_filter = req.FindString("author");
+    const auto author_text = author_filter ? base::UTF8ToUTF16(*author_filter) : std::u16string();
+    std::map<size_t, size_t> order;
+    if (page || selection)
+      for (size_t i = 0; i < word_order_.size(); ++i) order.emplace(word_order_[i], i);
     base::ListValue list;
+    auto format_runs = [](const WordComment& comment) {
+      base::ListValue spans;
+      for (const auto& style : comment.styles)
+        spans.Append(base::DictValue().Set("start", static_cast<int>(style.range.start()))
+            .Set("end", static_cast<int>(style.range.end())).Set("bold", style.bold)
+            .Set("color", style.rgb ? base::Value(base::StringPrintf("#%06X", *style.rgb)) : base::Value()));
+      return spans;
+    };
     for (const auto& [id, thread] : model_->word_comments) {
       const auto& root = thread->front();
       const auto pending = result_.comment_resolutions.find(root.paragraph_id);
       const bool resolved = pending != result_.comment_resolutions.end() ? pending->second : root.resolved;
       if (auto filter = req.FindBool("resolved"); filter && *filter != resolved) continue;
-      base::ListValue replies;
-      for (const auto& item : *thread)
-        if (item.depth) replies.Append(base::DictValue().Set("author", item.author).Set("text", item.text)
-            .Set("depth", static_cast<int>(item.depth)));
+      const auto author = result_.comment_authors.find(id);
+      const auto& name = author == result_.comment_authors.end() ? root.author : author->second;
+      if (author_filter && name != author_text) continue;
       base::Value anchor;
-      if (auto it = model_->comment_ranges.find(id); it != model_->comment_ranges.end()) {
-        const auto& range = it->second;
-        auto endpoint = [&](const Bookmark& mark) {
-          const auto offset = BookmarkOffset(blocks_.at(mark.block), mark.first_run);
-          return base::DictValue().Set("paragraphId", static_cast<int>(mark.block)).Set("offset", static_cast<int>(offset));
+      bool overlaps = false;
+      auto capture_anchor = [&](size_t start_block, size_t first, size_t end_block, size_t last) {
+        auto endpoint = [](size_t block, size_t offset) {
+          return base::DictValue().Set("paragraphId", static_cast<int>(block)).Set("offset", static_cast<int>(offset));
         };
-        const auto& start = range.start ? range.start : range.end;
-        const auto& end = range.end ? range.end : range.start;
+        anchor = base::Value(base::DictValue().Set("start", endpoint(start_block, first)).Set("end", endpoint(end_block, last)));
+        auto intersects = [&](size_t block, const gfx::Range& part) {
+          if (!part.IsValid() || !order.contains(block) || !order.contains(start_block) || !order.contains(end_block)) return false;
+          const std::pair begin(order.at(start_block), first), finish(order.at(end_block), last);
+          const std::pair left(order.at(block), size_t(part.GetMin())), right(order.at(block), size_t(part.GetMax()));
+          if (begin == finish) {
+            if (left == right) return left == begin;
+            if (page && begin == right && last == BookmarkOffset(blocks_.at(block), SIZE_MAX)) return true;
+            return left <= begin && begin < right;
+          }
+          return left == right ? begin <= left && left < finish : begin < right && left < finish;
+        };
+        if (selection) overlaps = intersects(cursor_.block, cursor_.selection);
+        if (page) overlaps = std::ranges::any_of(page_.ranges, [&](const auto& entry) {
+          return std::ranges::any_of(entry.second, [&](const auto& part) { return intersects(entry.first, part); });
+        });
+      };
+      if (auto fresh = new_comments_.find(id); fresh != new_comments_.end()) {
+        const auto& mark = result_.added_comments.at(fresh->second).anchor;
+        capture_anchor(mark.paragraph, mark.range.start(), mark.paragraph, mark.range.end());
+      } else if (auto it = model_->comment_ranges.find(id); it != model_->comment_ranges.end()) {
+        const auto& mark = it->second;
+        const auto& start = mark.start ? mark.start : mark.end;
+        const auto& end = mark.end ? mark.end : mark.start;
         if (start && end && blocks_.contains(start->block) && blocks_.contains(end->block))
-          anchor = base::Value(base::DictValue().Set("start", endpoint(*start)).Set("end", endpoint(*end)));
+          capture_anchor(start->block, BookmarkOffset(blocks_.at(start->block), start->first_run),
+                         end->block, BookmarkOffset(blocks_.at(end->block), end->first_run));
       }
-      list.Append(base::DictValue().Set("id", id).Set("author", root.author).Set("text", root.text)
+      if ((page || selection) && !overlaps) continue;
+      const bool writable = root.can_set_author && !model_->original_preview.has_value() && !page_.form_fields_only;
+      base::ListValue replies;
+      for (size_t i = 1; i < thread->size(); ++i) {
+        const auto& item = (*thread)[i];
+        const bool leaf = i + 1 == thread->size() || (*thread)[i + 1].depth <= item.depth;
+        replies.Append(base::DictValue().Set("id", item.comment_id).Set("canEdit", writable).Set("canDelete", writable && leaf)
+            .Set("author", item.author).Set("text", item.text).Set("formatRuns", format_runs(item)).Set("depth", static_cast<int>(item.depth)));
+      }
+      list.Append(base::DictValue().Set("id", id).Set("author", name).Set("text", root.text)
+          .Set("canEdit", writable).Set("canSetAuthor", writable).Set("canReply", writable && root.can_reply && !resolved)
           .Set("resolved", resolved).Set("canResolve", root.can_resolve && !model_->original_preview.has_value())
-          .Set("replies", std::move(replies)).Set("anchor", std::move(anchor)));
+          .Set("formatRuns", format_runs(root)).Set("replies", std::move(replies)).Set("anchor", std::move(anchor)));
     }
     return base::Value(std::move(list));
   }
@@ -3967,7 +4482,7 @@ class Session {
       auto descriptor = base::DictValue().Set("id", id).Set("type", item.type).Set("name", item.name)
           .Set("geometry", item.geometry.empty() ? base::Value() : base::Value(item.geometry))
           .Set("parentGroupId", item.parent_group ? base::Value(*item.parent_group) : base::Value())
-          .Set("canAdjustCalloutTail", item.can_adjust_tail).Set("canSetShadow", item.can_set_shadow)
+          .Set("canSetHyperlink", item.can_set_hyperlink).Set("canAdjustCalloutTail", item.can_adjust_tail).Set("canSetShadow", item.can_set_shadow)
           .Set("canRotate", model_->CanRotateSlideShape(id)).Set("rotation", ShapeRotation(id) / 60000.)
           .Set("isSmartArt", item.smart_art).Set("isTitle", item.title)
           .Set("text", texts.contains(id) ? texts.at(id) : std::u16string())
@@ -4319,6 +4834,8 @@ class Session {
     box.geometry = edit.preset.empty() ? "rect" : edit.preset;
     box.local_size = rect.size();
     box.bounds = rect;
+    box.can_set_hyperlink = true;
+    box.has_text_body = true;
     box.can_set_shadow = true;
     auto& permissions = model_->transform_permissions[*id];
     permissions.rotate = permissions.resize = permissions.move = true;
@@ -4984,8 +5501,26 @@ class Session {
       if (*op == "sheetAutoFilter" || *op == "setSheetFilterValues" || *op == "clearSheetFilter") return WorksheetAutoFilter(req, *op);
       if (*op == "sheetPoint" || *op == "sheetLegendEntries" || *op == "sheetChartGetIcons" || *op == "sheetChartSetIcon" || *op == "sheetChartFormat" || *op == "sheetSeriesFormat" || *op == "sheetSeriesPoints" ||
           *op == "sheetChartSeries" || *op == "sheetChartData" || *op == "sheetSelectedChart" || *op == "sheetChartById" || *op == "sheetCharts" || *op == "sheetAddChart" || *op == "sheetEditChart") return SheetCharts(req, *op);
-      if (*op == "sheetFreeze" || *op == "setSheetFreeze" || *op == "sheetSetListValidation" || *op == "sheetSetNumericValidation" || *op == "sheetClearValidation" || *op == "sheetAddConditional")
+      if (*op == "sheetSetHyperlink" || *op == "sheetClearHyperlink" || *op == "sheetFreeze" || *op == "setSheetFreeze" || *op == "sheetSetListValidation" || *op == "sheetSetNumericValidation" || *op == "sheetClearValidation" || *op == "sheetAddConditional")
         return SheetRulesAndPanes(req, *op);
+      if (*op == "customWorkbookViews") {
+        base::ListValue views;
+        for (const auto& [guid, name] : model_->custom_workbook_views)
+          views.Append(base::DictValue().Set("id", guid).Set("name", name));
+        return base::Value(std::move(views));
+      }
+      if (*op == "applyCustomWorkbookView") {
+        const auto* guid = req.FindString("id");
+        auto& views = model_->custom_workbook_views;
+        if (!guid || !model_->can_save_workbook_view || model_->opening_viewport || model_->visible_sheets.empty())
+          return Fail("Custom workbook views are unavailable.");
+        auto saved = std::ranges::find_if(views, [&](const auto& item) { return item.first == *guid; });
+        if (saved == views.end()) return Fail("This custom workbook view is unavailable.");
+        DocumentEdits action;
+        action.sheet_action = DocumentEdits::SheetAction{DocumentEdits::SheetAction::Kind::kCustomView,
+            model_->visible_sheets.front(), static_cast<size_t>(saved - views.begin()), {}, {}};
+        return FlushWorkbookTabs(false, std::move(action)) ? std::optional(base::Value(true)) : std::nullopt;
+      }
       if (*op == "sheetView" || *op == "setSheetView") return WorksheetView(req, *op == "setSheetView");
       if (*op == "pivots" || *op == "pivotFields" || *op == "setPivotFilter" || *op == "refreshPivot") {
         const auto sheet = req.FindInt("sheet");
@@ -5069,9 +5604,10 @@ class Session {
         if (*op == "setOutline" && pending_outlines_.empty() && !FlushWorkbookTabs()) return {};
         return WorksheetOutline(req, *op == "setOutline");
       }
-      if (*op == "autoFitColumns") {
+      if (*op == "autoFitColumns" || *op == "autoFitRows") {
         const auto sheet = req.FindInt("sheet");
-        const auto width = req.FindDouble("maxWidth");
+        const bool rows = *op == "autoFitRows";
+        const auto maximum = req.FindDouble(rows ? "maxHeight" : "maxWidth");
         const auto* address = req.FindString("address");
         const auto range = address ? CellRange::Parse(*address) : std::nullopt;
         auto display = [&](const Block& cell) {
@@ -5082,8 +5618,10 @@ class Session {
           return SheetDisplayText(*model_, cell, model_->CalculatedValue(cell));
         };
         if (!sheet || *sheet < 0 || !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet)) ||
-            !width || !range || !model_->AutoFitColumns(*sheet, *range, *width, display, result_.track_sizes))
-          return Fail("Cannot fit columns in this range.");
+            !maximum || !range) return Fail("Invalid AutoFit range or limit.");
+        if (rows ? !model_->AutoFitRows(*sheet, *range, *maximum, display, result_.track_sizes) :
+                   !model_->AutoFitColumns(*sheet, *range, *maximum, display, result_.track_sizes))
+          return Fail("Cannot fit the selected worksheet tracks.");
         return base::Value(true);
       }
       if (*op == "sizeTrack") return ResizeTracks(req);
@@ -5097,6 +5635,43 @@ class Session {
         if (!model_->AddWorksheet(title)) return Fail("A worksheet with that name already exists.", IDS_CROFFICE_SHEET_DUPLICATE_NAME);
         result_.added_sheets.push_back(model_->sections.back());
         if (!sheet_order_.empty()) sheet_order_.push_back(static_cast<int>(sheet_order_.size()));
+        return base::Value(true);
+      }
+      if (*op == "setExcelNoteText" || *op == "addExcelNote" || *op == "deleteExcelNote") {
+        const auto sheet = req.FindInt("sheet");
+        const auto* ref = req.FindString("address");
+        const auto range = ref ? CellRange::Parse(*ref) : std::nullopt;
+        if (!range || range->first != range->last || !sheet || *sheet < 0 ||
+            !std::ranges::binary_search(model_->visible_sheets, size_t(*sheet)) || model_->opening_viewport ||
+            size_t(*sheet) >= model_->sheet_locked.size() || model_->sheet_locked[*sheet] ||
+            model_->worksheet_styles[*sheet].protected_contents) return Fail("Choose one cell on an editable worksheet.");
+        const auto address = range->first;
+        auto& notes = model_->worksheet_styles[*sheet].notes;
+        const bool adding = *op == "addExcelNote";
+        if (adding ? notes.contains(address) : !model_->CanEditSheetNote(*sheet, address))
+          return Fail(adding ? "This cell already has a note or comment thread." : "Choose an editable legacy cell note.");
+        if (*op == "deleteExcelNote") {
+          notes.erase(address);
+          pending_sheet_notes_[*sheet][address] = {};
+          return base::Value(true);
+        }
+        const auto* value = req.FindString("text");
+        if (!value) return Fail("Expected note text.");
+        auto text = base::UTF8ToUTF16(*value);
+        auto author = adding ? ReadCommentAuthor(req.Find("author")) : std::optional<std::u16string>();
+        if ((adding && !author) || text.size() > 32767 || (author && author->size() > 32767) ||
+            text.size() + (author ? author->size() : 0) > remaining_growth_) return Fail("Invalid note text or author.");
+        auto& note = notes[address];
+        if (adding || text != note.comment.text) {
+          remaining_growth_ -= text.size() + (author ? author->size() : 0);
+          auto& edit = pending_sheet_notes_[*sheet][address];
+          if (author) {
+            note.comment.author = *author;
+            edit.author = std::move(author);
+          }
+          note.comment.text = text;
+          edit.text = std::move(text);
+        }
         return base::Value(true);
       }
       if (op->starts_with("excel"))
@@ -5133,11 +5708,76 @@ class Session {
     }
     if (model_->format == "pptx") {
       const auto section = req.FindInt("section");
+      if (*op == "slideAnimations" || *op == "editSlideAnimation" || *op == "animationCapabilities") return SlideAnimations(req, *op);
+      if (*op == "slideTransition" || *op == "setSlideTransition") return SlideTransition(req, *op == "setSlideTransition");
       if (*op == "addPresentationSlide") return AddPresentationSlide(req);
       if (*op == "slidePoint" || *op == "slideLegendText" || *op == "slideLegendEntries" || *op == "slideChartFormat" || *op == "slideChartUpdate" || *op == "slideChartFill" || *op == "slideChartSetTitle" ||
           *op == "getSlideTitleAlignment" || *op == "setSlideTitleAlignment" || *op == "getSlideCategoryIcons" || *op == "setSlideCategoryIcon" ||
           *op == "addSlideChart" || *op == "slideCharts" || *op == "slideChartData" || *op == "slideChartValues")
         return SlideChart(req, *op, section);
+      if (*op == "shapeHyperlinks" || *op == "setShapeHyperlink" || *op == "clearShapeHyperlink") {
+        const auto handle = req.FindInt("shape");
+        auto found = handle ? model_->slide_shapes.find(*handle) : model_->slide_shapes.end();
+        if (!section || found == model_->slide_shapes.end() || size_t(*section) != found->second.section)
+          return Fail("Choose an object on this slide.");
+        const auto& info = found->second;
+        auto& edits = result_.slide_objects.click_destinations;
+        auto internal = [&](const std::string& target) -> std::optional<size_t> {
+          auto it = model_->slide_by_part.find(target);
+          return it == model_->slide_by_part.end() ? std::nullopt : std::optional<size_t>(it->second);
+        };
+        if (*op == "shapeHyperlinks") {
+          base::ListValue links;
+          auto append = [&](const char* trigger, const std::string& target, std::optional<size_t> slide) {
+            if (!slide && target.empty()) return;
+            auto link = base::DictValue().Set("trigger", trigger);
+            if (slide) link.Set("section", static_cast<int>(*slide));
+            else if (target.front() == kExternalLink) link.Set("url", target.substr(1));
+            else link.Set("action", target);
+            links.Append(std::move(link));
+          };
+          auto staged = edits.find(*handle);
+          if (staged == edits.end()) append("click", info.click_target, internal(info.click_target));
+          else append("click", {}, staged->second);
+          append("hover", info.hover_target, internal(info.hover_target));
+          return base::Value(std::move(links));
+        }
+        if (!info.can_set_hyperlink) return Fail("This shape hyperlink is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+        std::optional<size_t> destination;
+        if (*op == "setShapeHyperlink") {
+          const auto index = req.FindInt("destination");
+          if (!index || *index < 0 || size_t(*index) >= model_->sections.size()) return Fail("Choose a slide in this presentation.");
+          destination = *index;
+        }
+        if ((destination && destination == internal(info.click_target)) || (!destination && !info.has_click))
+          edits.erase(*handle);
+        else edits[*handle] = destination;
+        return base::Value(true);
+      }
+      if (*op == "slideComments") {
+        if (!section || *section < 0 || size_t(*section) >= model_->sections.size()) return {};
+        base::ListValue comments;
+        auto found = model_->slide_comments.find(*section);
+        if (found != model_->slide_comments.end()) for (const auto& note : found->second) {
+          if (!note.comments || note.comments->empty()) continue;
+          const auto& root = note.comments->front();
+          base::ListValue replies;
+          for (size_t i = 1; i < note.comments->size(); ++i) {
+            const auto& reply = (*note.comments)[i];
+            replies.Append(base::DictValue().Set("author", reply.author).Set("text", reply.text)
+                .Set("depth", static_cast<int>(reply.depth)).Set("resolved", reply.resolved));
+          }
+          base::Value shape;
+          if (note.shape >= 0) {
+            auto target = ReadSlideShapes(section, false, note.shape);
+            if (target) shape = std::move(*target);
+          }
+          comments.Append(base::DictValue().Set("author", root.author).Set("text", root.text).Set("resolved", root.resolved)
+              .Set("anchor", base::DictValue().Set("x", note.anchor.x()).Set("y", note.anchor.y()))
+              .Set("shape", std::move(shape)).Set("replies", std::move(replies)));
+        }
+        return base::Value(std::move(comments));
+      }
       if (*op == "speakerNotes" || *op == "setSpeakerNotes") {
         if (!section || *section < 0 || size_t(*section) >= model_->sections.size()) return {};
         if (*op == "setSpeakerNotes") {
@@ -5185,6 +5825,21 @@ class Session {
       if (*op == "findShapeText" || *op == "formatShapeRange") return ShapeTextRange(req, *op);
       if (*op == "formatShapeText") return FormatShapeText(req);
       if (*op == "setShapeText") return SetShapeText(req);
+      if (*op == "addSlideConnector") {
+        const auto from = req.FindInt("from"), to = req.FindInt("to");
+        const auto arrow = req.FindBool("arrow");
+        if (!model_->can_manage_slides || !section || *section < 0 || !from || !to || *from == *to || !arrow ||
+            result_.slide_objects.connectors.size() >= 256) return Fail("Choose two different shapes on this slide.");
+        for (int endpoint : {*from, *to}) {
+          const auto found = model_->slide_shapes.find(endpoint);
+          if (found == model_->slide_shapes.end() || found->second.section != size_t(*section) || found->second.parent_group ||
+              found->second.smart_art || (found->second.type != "shape" && found->second.type != "textBox") ||
+              (found->second.geometry != "rect" && found->second.geometry != "roundRect" &&
+              found->second.geometry != "ellipse")) return Fail("Choose two ungrouped rectangles, rounded rectangles or ellipses on this slide.");
+        }
+        result_.slide_objects.connectors.push_back({size_t(*section), *from, *to, *arrow});
+        return base::Value(true);
+      }
       if (*op == "addSlideTextBox") return AddSlideTextBox(req);
       if (*op == "shapeChildren" || *op == "getCalloutTail" || *op == "setCalloutTail" ||
           *op == "getShapeShadow" || *op == "setShapeShadow" || *op == "clearShapeShadow") return EditSlideShape(req, *op);
@@ -5210,6 +5865,27 @@ class Session {
       }
       if (*op != "replaceAll") return {};
     }
+    if (*op == "deleteComment" || *op == "deleteCommentReply" || *op == "setCommentReplyText" || *op == "replyToComment" ||
+        *op == "formatComment" || *op == "setCommentText") return EditComment(req, *op);
+    if (*op == "setCommentAuthor") {
+      const auto* id = req.FindString("id");
+      if (!id || !model_->word_comments.contains(*id)) return Fail("Unknown comment thread.");
+      const auto& root = model_->word_comments.at(*id)->front();
+      if (!root.can_set_author || model_->original_preview.has_value())
+        return Fail("This comment thread is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+      auto author = ReadCommentAuthor(req.Find("author"));
+      if (!author) return Fail("Supply a nonempty, single-line comment author.");
+      const auto pending = result_.comment_authors.find(*id);
+      const size_t old_size = pending == result_.comment_authors.end() ? root.author.size() : pending->second.size();
+      if (author->size() > old_size) {
+        const size_t growth = author->size() - old_size;
+        if (growth > remaining_growth_) return Fail("The comment author exceeds the script text limit.");
+        remaining_growth_ -= growth;
+      }
+      if (*author == root.author) result_.comment_authors.erase(*id);
+      else result_.comment_authors[*id] = std::move(*author);
+      return base::Value(true);
+    }
     if (*op == "resolveComment") {
       const auto* id = req.FindString("id");
       const auto resolved = req.FindBool("resolved");
@@ -5226,6 +5902,57 @@ class Session {
     if (*op == "reviewRevision") return ReviewRevision(req);
     if (*op == "revisions") return ReadRevisions();
     if (*op == "comments") return ReadComments(req);
+    if (*op == "wordStatistics") {
+      if (!body_statistics_) {
+        auto& body = body_statistics_.emplace();
+        for (const auto& text : statistics_body_) body.AddText(text);
+        statistics_body_.clear();
+      }
+      const auto include_notes = req.FindBool("includeNotes");
+      if (!include_notes) return {};
+      if (*include_notes && !all_statistics_) {
+        auto& all = all_statistics_.emplace(*body_statistics_);
+        for (const auto& text : page_.statistics_notes) all.AddText(text);
+        page_.statistics_notes.clear();
+      }
+      const auto& counts = *include_notes ? *all_statistics_ : *body_statistics_;
+      return base::Value(base::DictValue().Set("words", static_cast<double>(counts.words))
+          .Set("characters", static_cast<double>(counts.characters)).Set("charactersWithSpaces", static_cast<double>(counts.with_spaces)));
+    }
+    if (*op == "wordNotes" || *op == "setWordNoteParagraph") {
+      const auto* kind = req.FindString("kind");
+      if (!kind || (*kind != "footnote" && *kind != "endnote")) return {};
+      const NoteKind type = *kind == "footnote" ? NoteKind::kFootnote : NoteKind::kEndnote;
+      if (*op == "wordNotes") {
+        base::ListValue notes;
+        for (const auto& [key, paragraph] : page_.word_note_paragraphs) {
+          if (key.kind != type) continue;
+          auto staged = result_.word_note_edits.find(key);
+          notes.Append(base::DictValue().Set("id", static_cast<int>(key.id)).Set("index", static_cast<int>(key.paragraph))
+              .Set("text", staged == result_.word_note_edits.end() ? paragraph.text : staged->second)
+              .Set("canEdit", paragraph.can_edit));
+        }
+        return base::Value(std::move(notes));
+      }
+      auto note_id = req.FindInt("id"), index = req.FindInt("index");
+      const auto* value = req.FindString("text");
+      if (!note_id || !index || *index < 0 || !value) return {};
+      NoteKey key{type, size_t(*note_id), size_t(*index)};
+      auto original = page_.word_note_paragraphs.find(key);
+      if (original == page_.word_note_paragraphs.end() || !original->second.can_edit)
+        return Fail("This note paragraph is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+      auto text = base::UTF8ToUTF16(*value);
+      if (text.size() > remaining_growth_ || text.size() > (1u << 20) || std::ranges::any_of(text, [](char16_t c) {
+            return (c < 32 && c != u'\n' && c != u'\t') || c == 0xfffe || c == 0xffff;
+          })) return Fail("Supply plain text for one note paragraph.");
+      if (text == original->second.text) result_.word_note_edits.erase(key);
+      else {
+        remaining_growth_ -= text.size();
+        result_.word_note_edits[key] = std::move(text);
+      }
+      return base::Value(true);
+    }
+    if (*op == "commentAnchorRanges") return CommentAnchorRanges(req);
     if (*op == "bookmarks") {
       base::ListValue names;
       for (const auto& [name, start] : model_->bookmarks) names.Append(name);
@@ -5422,7 +6149,7 @@ class Session {
       out.Set("version", versions_[*id]);
       return base::Value(std::move(out));
     }
-    if (*op != "read" && *op != "wordHyperlinks" && *op != "wordFormatRuns" && !block.editable) return Fail("This paragraph is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+    if (*op != "read" && *op != "wordHyperlinks" && *op != "wordFormatRuns" && *op != "wordAddComment" && !block.editable) return Fail("This paragraph is read-only.", IDS_CROFFICE_SCRIPT_READ_ONLY);
     if (*op == "paragraphFormat") {
       const auto* dict = req.FindDict("format");
       ParagraphPatch patch;
@@ -5463,7 +6190,72 @@ class Session {
       cursor_ = {static_cast<size_t>(*id), range};
       return base::Value(true);
     }
-    if (*op == "wordAddBookmark") {
+    if (*op == "wordAddBookmark" || *op == "wordAddComment") {
+      const bool comment = *op == "wordAddComment";
+      if (comment) {
+        if (model_->track_revisions)
+          return Fail("Turn off Track Changes to add a comment.", IDS_CROFFICE_COMMENT_TRACKING);
+        if (model_->word_comments_protected || block.permission_range)
+          return Fail("The document or selection is protected.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+        if (story_by_id_.contains(*id) || !block.IsWordCommentParagraph() || !block.editable || range.is_empty())
+          return Fail("Choose ordinary text in one editable body or table paragraph.", IDS_CROFFICE_COMMENT_SELECTION);
+      } else if (!block.body_paragraph || !block.editable || block.floating_text || block.endnote_paragraph ||
+                 block.permission_range || model_->track_revisions || story_by_id_.contains(*id)) {
+        return Fail("Choose an editable body paragraph with tracking off.", IDS_CROFFICE_SCRIPT_READ_ONLY);
+      }
+      size_t offset = 0;
+      for (const auto& run : block.runs) {
+        const size_t stop = offset + run.text.size();
+        if (range.start() < stop && range.end() > offset && (run.IsProtectedField() || run.field_content))
+          return Fail("Choose ordinary text outside fields.", comment ? IDS_CROFFICE_COMMENT_SELECTION : IDS_CROFFICE_SCRIPT_READ_ONLY);
+        offset = stop;
+      }
+      if (comment) {
+        WordCommentEdit edit;
+        edit.anchor = {size_t(*id), range};
+        if (req.contains("format")) {
+          const auto* format = req.FindDict("format");
+          if (!format) return Fail("Expected a comment text format.");
+          for (const auto [key, property] : *format) {
+            if (key == "bold" && property.is_bool()) {
+              edit.bold = property.GetBool();
+            } else if (key == "color") {
+              edit.rgb = ParseRgbColor(property);
+              if (!edit.rgb) return Fail("Use a #RRGGBB comment color.");
+            } else if (key == "author") {
+              auto author = ReadCommentAuthor(&property);
+              if (!author) return Fail("Supply a nonempty, single-line comment author.");
+              if (author->size() > remaining_growth_) return Fail("The comment author exceeds the script text limit.");
+              remaining_growth_ -= author->size();
+              edit.author = std::move(*author);
+            } else {
+              return Fail("Supported comment options are author, bold and color.");
+            }
+          }
+        }
+        const auto* value = req.FindString("text");
+        auto body = value ? base::UTF8ToUTF16(*value) : std::u16string();
+        base::ReplaceSubstringsAfterOffset(&body, 0, u"\r\n", u"\n");
+        std::ranges::replace(body, u'\r', u'\n');
+        if (body.empty() || body.size() > remaining_growth_ || !PlainText(body, true))
+          return Fail("Select text and supply a nonempty comment.");
+        remaining_growth_ -= body.size();
+        edit.text = std::move(body);
+        const auto key = "new:" + base::NumberToString(result_.added_comments.size());
+        auto thread = std::make_shared<WordCommentThread>();
+        auto& root = thread->emplace_back();
+        root.comment_id = key;
+        root.can_reply = root.can_set_author = true;
+        root.text = edit.text;
+        root.author = edit.author;
+        if (edit.bold.value_or(false) || edit.rgb)
+          root.styles.push_back({gfx::Range(0, root.text.size()), edit.bold.value_or(false), edit.rgb});
+        model_->word_comments.emplace(key, thread);
+        mutable_threads_.emplace(key, thread);
+        new_comments_.emplace(key, result_.added_comments.size());
+        result_.added_comments.push_back(std::move(edit));
+        return base::Value(key);
+      }
       const auto* name = req.FindString("name");
       const auto label = name ? base::UTF8ToUTF16(*name) : std::u16string();
       if (label.empty() || label.size() > 40) return Fail("Use a bookmark name of 1 to 40 characters.");
@@ -5478,16 +6270,6 @@ class Session {
       auto same = [&](const auto& entry) { return base::i18n::FoldCase(base::UTF8ToUTF16(entry.first)) == folded; };
       if (std::ranges::any_of(model_->bookmarks, same) || std::ranges::any_of(result_.added_bookmarks, same))
         return Fail("This bookmark name is already in use.");
-      if (!block.body_paragraph || block.floating_text || block.endnote_paragraph || block.permission_range ||
-          model_->track_revisions || story_by_id_.contains(*id))
-        return Fail("Choose an editable body paragraph with tracking off.", IDS_CROFFICE_SCRIPT_READ_ONLY);
-      size_t offset = 0;
-      for (const auto& run : block.runs) {
-        const size_t stop = offset + run.text.size();
-        if (range.start() < stop && range.end() > offset && (run.IsProtectedField() || run.field_content))
-          return Fail("Choose ordinary text outside fields.", IDS_CROFFICE_SCRIPT_READ_ONLY);
-        offset = stop;
-      }
       result_.added_bookmarks.emplace(*name, WordBookmarkEdit{size_t(*id), range});
       return base::Value(true);
     }
@@ -5652,6 +6434,8 @@ class Session {
   }
 
   std::vector<size_t> word_order_;
+  std::vector<std::u16string> statistics_body_;
+  std::optional<WordStatistics> body_statistics_, all_statistics_;
   std::optional<SheetIconBatch> sheet_icon_batch_;
   std::unique_ptr<ChartIconChoice> icon_choice_;
   std::vector<base::DictValue> missing_icon_requests_;
@@ -5670,6 +6454,7 @@ class Session {
   bool recalculated_ = false;
   std::vector<DocumentEdits::SheetAction> pending_outlines_;
   std::map<int, gfx::Vector2d> live_offsets_;
+  std::map<std::string, std::string> animation_copy_parents_;
   std::map<int, gfx::Size> initial_picture_sizes_;
   std::map<int, bool> shape_text_writable_;
   std::set<int> range_styled_shapes_;
@@ -5677,6 +6462,10 @@ class Session {
   WordScriptPage page_;
   std::unique_ptr<gfx::FontList> default_font_;
   bool page_stale_ = false;
+  size_t next_comment_reply_ = 0;
+  std::map<std::string, std::shared_ptr<WordCommentThread>> mutable_threads_;
+  std::map<std::string, size_t> new_comments_;
+  DocumentEdits::SheetNoteTexts pending_sheet_notes_;
   size_t remaining_growth_ = 16u << 20;
   const bool track_ranges_;
   size_t next_id_;
@@ -5843,8 +6632,13 @@ void RunDocumentScript(std::string script, const OfficeDocument& document, WordS
     model = std::make_unique<OfficeDocument>();
     model->format = document.format;
     model->sections = document.sections;
+    model->slide_by_part = document.slide_by_part;
     model->slide_shapes = document.slide_shapes;
     model->slide_layers = document.slide_layers;
+    model->slide_comments = document.slide_comments;
+    model->slide_transition_settings = document.slide_transition_settings;
+    model->slide_object_animations = document.slide_object_animations;
+    model->slide_animation_tail = document.slide_animation_tail;
     model->transform_permissions = document.transform_permissions;
     model->snapshot = document.snapshot;
     for (const auto& [section, pictures] : document.slide_pictures) {
@@ -5997,22 +6791,34 @@ void RunDocumentScript(std::string script, const OfficeDocument& document, WordS
     model->filling_forms = document.filling_forms;
     model->mapped_forms = document.mapped_forms;
     model->opening_viewport = document.opening_viewport;
+    auto capture_note = [&](NoteKey key, const Block& block) {
+      auto native = document.editable_note_text.find(key);
+      if (native != document.editable_note_text.end()) {
+        const bool can_edit = !document.linked_note_sections.contains(key) && !document.original_preview.has_value() && !document.opening_viewport;
+        page.word_note_paragraphs.emplace(key, WordScriptPage::NoteParagraph{native->second, can_edit});
+      } else {
+        std::u16string text;
+        for (const auto& run : block.runs)
+          if (!run.footnote_mark && !run.endnote_mark) text += run.text;
+        page.word_note_paragraphs.emplace(key, WordScriptPage::NoteParagraph{std::move(text), false});
+      }
+    };
+    for (const auto& [id, span] : document.footnote_ranges)
+      for (size_t i = span.first; i < span.second; ++i) {
+        const auto& paragraph = document.footnote_paragraphs.at(i);
+        capture_note({NoteKind::kFootnote, size_t(id), i - span.first}, paragraph);
+        page.statistics_notes.push_back(WordStatistics::ParagraphText(paragraph));
+      }
+    std::map<int, size_t> endnote_offsets;
+    for (const auto& block : document.blocks)
+      if (block.endnote_paragraph)
+        capture_note({NoteKind::kEndnote, size_t(block.endnote_owner), endnote_offsets[block.endnote_owner]++}, block);
     model->word_comments = document.word_comments;
     model->original_preview = document.original_preview;
     model->comment_ranges = document.comment_ranges;
     for (auto& [id, anchor] : model->comment_ranges) {
       for (auto* endpoint : {&anchor.start, &anchor.end})
         if (*endpoint) (*endpoint)->block = document.BookmarkBlock(**endpoint);
-    }
-    for (size_t i = 0; !model->word_comments.empty() && i < document.blocks.size(); ++i) {
-      const auto& block = document.blocks[i];
-      for (const auto& picture : block.pictures) {
-        if (!picture.comment || !model->word_comments.contains(picture.comment_id) ||
-            model->comment_ranges.contains(picture.comment_id)) continue;
-        const size_t origin = picture.before_run < block.runs.size() ? block.runs[picture.before_run].origin : SIZE_MAX;
-        const Bookmark point{i, origin};
-        model->comment_ranges.emplace(picture.comment_id, OfficeDocument::CommentRange{point, point});
-      }
     }
     model->can_edit_word_charts = document.can_edit_word_charts;
     model->word_sections = document.word_sections;
@@ -6022,6 +6828,7 @@ void RunDocumentScript(std::string script, const OfficeDocument& document, WordS
     model->can_update_contents = document.can_update_contents;
     model->can_move_chapters = document.can_move_chapters;
     model->track_revisions = document.track_revisions;
+    model->word_comments_protected = document.word_comments_protected;
     model->character_style_names = document.character_style_names;
     model->paragraph_style_names = document.paragraph_style_names;
     model->paragraph_style_levels = document.paragraph_style_levels;

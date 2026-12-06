@@ -349,4 +349,24 @@
   <translation id="194185497243734397">字元數（含空格）</translation>
   <translation id="2105002083830824660">圖表</translation>
   <translation id="4244585830675386459">拖曳可調整輸入框高度，按兩下可還原預設高度。</translation>
+  <translation id="1203320568413057433">請在一個可編輯的正文段落或表格儲存格內選取文字，再加入註解。</translation>
+  <translation id="6597985552263413410">請先關閉追蹤修訂，再加入註解。</translation>
+  <translation id="2034125404654984480">回覆（Ctrl+Enter 發佈）</translation>
+  <translation id="7008505217486921990">無法發佈回覆。</translation>
+  <translation id="293796669683825859">註解</translation>
+  <translation id="2902312830803030883">更多操作</translation>
+  <translation id="8023138010740281123">展開全文</translation>
+  <translation id="5383444837068353997">收起全文</translation>
+  <translation id="3609286994317005842">編輯註解</translation>
+  <translation id="6637870182077520722">修改內文…</translation>
+  <translation id="6429282051199368520">更改作者…</translation>
+  <translation id="5157653025449042213">文字顏色…</translation>
+  <translation id="2846203966112692001">複製註解文字</translation>
+  <translation id="302779757958798611">複製整段討論</translation>
+  <translation id="1732766937249033965">複製回覆</translation>
+  <translation id="6088724652189512881">刪除註解</translation>
+  <translation id="3739363631271559799">刪除註解及回覆</translation>
+  <translation id="5586264215164903239">刪除此回覆</translation>
+  <translation id="7569983096843329377">黑色</translation>
+  <translation id="8110464376189468640">無法更新註解。</translation>
 </translationbundle>

@@ -349,4 +349,24 @@
   <translation id="194185497243734397">文字数（スペースを含める）</translation>
   <translation id="2105002083830824660">グラフ</translation>
   <translation id="4244585830675386459">ドラッグして入力欄の高さを調整します。ダブルクリックすると既定の高さに戻ります。</translation>
+  <translation id="1203320568413057433">コメントを追加するには、編集可能な本文の段落または表のセル内でテキストを選択してください。</translation>
+  <translation id="6597985552263413410">コメントを追加する前に変更履歴の記録をオフにしてください。</translation>
+  <translation id="2034125404654984480">返信（Ctrl+Enter で投稿）</translation>
+  <translation id="7008505217486921990">返信を投稿できませんでした。</translation>
+  <translation id="293796669683825859">コメント</translation>
+  <translation id="2902312830803030883">その他の操作</translation>
+  <translation id="8023138010740281123">全文を表示</translation>
+  <translation id="5383444837068353997">本文を折りたたむ</translation>
+  <translation id="3609286994317005842">コメントの編集</translation>
+  <translation id="6637870182077520722">本文を編集…</translation>
+  <translation id="6429282051199368520">作成者を変更…</translation>
+  <translation id="5157653025449042213">文字の色…</translation>
+  <translation id="2846203966112692001">コメントの本文をコピー</translation>
+  <translation id="302779757958798611">スレッド全体をコピー</translation>
+  <translation id="1732766937249033965">返信をコピー</translation>
+  <translation id="6088724652189512881">コメントを削除</translation>
+  <translation id="3739363631271559799">コメントと返信を削除</translation>
+  <translation id="5586264215164903239">この返信を削除</translation>
+  <translation id="7569983096843329377">黒</translation>
+  <translation id="8110464376189468640">コメントを更新できませんでした。</translation>
 </translationbundle>

@@ -349,4 +349,24 @@
   <translation id="194185497243734397">الأحرف مع المسافات</translation>
   <translation id="2105002083830824660">مخطط</translation>
   <translation id="4244585830675386459">اسحب لتغيير ارتفاع مربع الإدخال. انقر نقرًا مزدوجًا لاستعادة الارتفاع الافتراضي.</translation>
+  <translation id="1203320568413057433">لإضافة تعليق، حدّد نصًا داخل فقرة واحدة قابلة للتحرير في المتن أو داخل خلية جدول واحدة.</translation>
+  <translation id="6597985552263413410">أوقف تشغيل تعقّب التغييرات قبل إضافة تعليق.</translation>
+  <translation id="2034125404654984480">ردّ (Ctrl+Enter للنشر)</translation>
+  <translation id="7008505217486921990">تعذّر نشر الرد.</translation>
+  <translation id="293796669683825859">التعليقات</translation>
+  <translation id="2902312830803030883">المزيد من الإجراءات</translation>
+  <translation id="8023138010740281123">عرض النص الكامل</translation>
+  <translation id="5383444837068353997">طي النص</translation>
+  <translation id="3609286994317005842">تعديل التعليق</translation>
+  <translation id="6637870182077520722">تعديل النص…</translation>
+  <translation id="6429282051199368520">تغيير المؤلف…</translation>
+  <translation id="5157653025449042213">لون النص…</translation>
+  <translation id="2846203966112692001">نسخ نص التعليق</translation>
+  <translation id="302779757958798611">نسخ المناقشة كاملة</translation>
+  <translation id="1732766937249033965">نسخ الرد</translation>
+  <translation id="6088724652189512881">حذف التعليق</translation>
+  <translation id="3739363631271559799">حذف التعليق والردود</translation>
+  <translation id="5586264215164903239">حذف هذا الرد</translation>
+  <translation id="7569983096843329377">أسود</translation>
+  <translation id="8110464376189468640">تعذّر تحديث التعليق.</translation>
 </translationbundle>

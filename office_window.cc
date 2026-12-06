@@ -21,6 +21,7 @@
 #include <numbers>
 #include <numeric>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -85,8 +86,10 @@
 #include "ui/views/view_class_properties.h"
 #include "ui/views/masked_targeter_delegate.h"
 #include "ui/views/view_targeter.h"
+#include "ui/views/vector_icons.h"
 #include "crOffice/word_layout.h"
 #include "crOffice/word_page_previews.h"
+#include "crOffice/word_comment_menu.h"
 #include "crOffice/word_ai_feedback.h"
 #include "crOffice/writer_toolbar.h"
 #include "crOffice/toolbar_controls.h"
@@ -140,6 +143,7 @@
 #include "cc/paint/paint_recorder.h"
 #include "base/no_destructor.h"
 #include "third_party/skia/include/core/SkCanvas.h"
+#include "third_party/skia/include/effects/SkImageFilters.h"
 #include "third_party/skia/include/core/SkRRect.h"
 #include "third_party/skia/include/core/SkColorFilter.h"
 #include "third_party/skia/include/effects/SkRuntimeEffect.h"
@@ -157,6 +161,7 @@
 #include "ui/gfx/image/image_skia.h"
 #include "ui/gfx/image/image_skia_rep.h"
 #include "ui/gfx/render_text.h"
+#include "ui/gfx/paint_vector_icon.h"
 #include "ui/gfx/text_utils.h"
 #include "ui/gfx/text_elider.h"
 #include "ui/shell_dialogs/select_file_dialog.h"
@@ -367,48 +372,368 @@ void ShowCommentBubble(views::View* anchor, ui::DialogModel::Builder& dialog) {
       std::move(bubble), views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET)->Show();
 }
 
-void ShowWordComments(views::View* anchor, std::shared_ptr<const WordCommentThread> thread,
-                      base::OnceClosure closed = {}, base::OnceClosure toggle = {}) {
+constexpr size_t kCommentPreviewLength = 240;
+
+std::unique_ptr<views::StyledLabel> CommentBody(const WordComment& comment, bool preview = false) {
+  auto body = std::make_unique<views::StyledLabel>();
+  body->SetText(preview ? gfx::TruncateString(comment.text, kCommentPreviewLength, gfx::CHARACTER_BREAK) : comment.text);
+  // StyledLabel trims trailing whitespace; keep imported UTF-16 ranges inside its text.
+  for (const auto& span : comment.styles) {
+    const size_t end = std::min<size_t>(span.range.end(), body->GetText().size());
+    if (span.range.start() >= end) continue;
+    views::StyledLabel::RangeStyleInfo style;
+    if (span.bold) style.custom_font = body->GetFontList().DeriveWithWeight(gfx::Font::Weight::BOLD);
+    if (span.rgb) style.override_color = SK_ColorBLACK | *span.rgb;
+    body->AddStyleRange(gfx::Range(span.range.start(), end), style);
+  }
+  size_t previous = 0;
+  for (const auto& mention : comment.mentions) {
+    const size_t end = mention.start + mention.length;
+    if (!mention.length || mention.start < previous || end > body->GetText().size()) continue;
+    views::StyledLabel::RangeStyleInfo style;
+    style.override_color_id = ui::kColorLinkForeground;
+    style.tooltip = style.accessible_name = mention.identity;
+    body->AddStyleRange(gfx::Range(mention.start, end), style);
+    previous = end;
+  }
+  return body;
+}
+
+void ShowWordComments(views::View* anchor, std::shared_ptr<const WordCommentThread> thread) {
   ui::DialogModel::Builder dialog;
-  if (closed) dialog.SetDialogDestroyingCallback(std::move(closed));
   dialog.SetAccessibleTitle(GetStringUTF16(IDS_AX_ROLE_COMMENT));
   if (!thread->empty() && thread->front().resolved)
     dialog.SetTitle(GetStringUTF16(IDS_CROFFICE_RESOLVED_COMMENT));
-  if (toggle) {
-    ui::DialogModel::Button::Params button;
-    button.SetLabel(GetStringUTF16(thread->front().resolved ? IDS_CROFFICE_REOPEN_COMMENT : IDS_CROFFICE_RESOLVE_COMMENT));
-    dialog.AddOkButton(std::move(toggle), button);
-  }
   for (const auto& comment : *thread) {
     std::u16string heading;
     if (comment.depth) heading = std::u16string(std::min<size_t>(comment.depth - 1, 8), u'\u2002') + u"↳ ";
     heading += comment.author;
     if (comment.depth && comment.resolved) heading += u" · " + GetStringUTF16(IDS_CROFFICE_RESOLVED_COMMENT);
-    if (comment.mentions.empty()) {
+    if (comment.mentions.empty() && comment.styles.empty()) {
       dialog.AddParagraph(ui::DialogModelLabel(comment.text), heading);
       continue;
     }
     auto group = std::make_unique<views::View>();
     group->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical));
-    auto* author = group->AddChildView(std::make_unique<views::Label>(heading));
-    author->SetHorizontalAlignment(gfx::ALIGN_LEFT);
-    auto* body = group->AddChildView(std::make_unique<views::StyledLabel>());
-    body->SetText(comment.text);
-    size_t previous = 0;
-    for (const auto& mention : comment.mentions) {
-      const size_t end = mention.start + mention.length;
-      if (mention.start < previous || end > body->GetText().size()) continue;
-      views::StyledLabel::RangeStyleInfo style;
-      style.override_color_id = ui::kColorLinkForeground;
-      style.tooltip = style.accessible_name = mention.identity;
-      body->AddStyleRange(gfx::Range(mention.start, end), style);
-      previous = end;
+    if (!heading.empty()) {
+      auto* author = group->AddChildView(std::make_unique<views::Label>(heading));
+      author->SetHorizontalAlignment(gfx::ALIGN_LEFT);
     }
+    group->AddChildView(CommentBody(comment));
     dialog.AddCustomField(std::make_unique<views::BubbleDialogModelHost::CustomView>(
         std::move(group), views::BubbleDialogModelHost::FieldType::kText));
   }
   ShowCommentBubble(anchor, dialog);
 }
+
+class WordReplyInput : public views::Textarea, public views::TextfieldController {
+  METADATA_HEADER(WordReplyInput, views::Textarea)
+ public:
+  using Change = base::RepeatingCallback<void(const std::u16string&)>;
+  WordReplyInput(Change change, base::RepeatingClosure post)
+      : change_(std::move(change)), post_(std::move(post)) {
+    const auto label = GetStringUTF16(IDS_CROFFICE_COMMENT_REPLY);
+    SetPlaceholderText(label);
+    GetViewAccessibility().SetName(label);
+    SetController(this);
+  }
+  ~WordReplyInput() override { SetController(nullptr); }
+ private:
+  void ContentsChanged(views::Textfield*, const std::u16string& value) override { change_.Run(value); }
+  bool SkipDefaultKeyEventProcessing(const ui::KeyEvent& event) override {
+    const auto command = GetCommandForKeyEvent(event);
+    return command == ui::TextEditCommand::UNDO || command == ui::TextEditCommand::REDO ||
+           Textarea::SkipDefaultKeyEventProcessing(event);
+  }
+  bool PreHandleKeyPressed(const ui::KeyEvent& event) override {
+    if (event.key_code() == ui::VKEY_RETURN && event.IsControlDown() && !event.IsAltDown() && !event.IsShiftDown()) {
+      if (!IsIMEComposing() && !event.is_repeat() && !GetReadOnly()) post_.Run();
+      return true;
+    }
+    return Textarea::PreHandleKeyPressed(event);
+  }
+  Change change_;
+  base::RepeatingClosure post_;
+};
+BEGIN_METADATA(WordReplyInput)
+END_METADATA
+
+class WordCommentCard : public views::Button {
+  METADATA_HEADER(WordCommentCard, views::Button)
+ public:
+  static constexpr int kPreviewHeight = 76;
+  static constexpr int kExpandedHeight = 200;
+  static constexpr int kRepliesHeight = 82;
+  static constexpr int kComposerHeight = 62;
+  WordCommentCard(const WordCommentThread& thread, base::RepeatingClosure select,
+                  std::unique_ptr<WordCommentMenu> menu,
+                  base::RepeatingCallback<void(bool)> hover, WordReplyInput::Change draft_changed,
+                  base::RepeatingClosure post)
+      : menu_(std::move(menu)), hover_(std::move(hover)), draft_changed_(std::move(draft_changed)), post_(std::move(post)) {
+    SetNotifyEnterExitOnChild(true);
+    const auto& comment = thread.front();
+    SetCallback(std::move(select));
+    SetUseDefaultFillLayout(false);
+    SetPaintToLayer();
+    layer()->SetFillsBoundsOpaquely(false);
+    SetFocusBehavior(FocusBehavior::ALWAYS);
+    body_ = AddChildView(CommentBody(comment, true));
+    author_ = AddChildView(std::make_unique<views::Label>(comment.author));
+    author_->SetHorizontalAlignment(gfx::MaybeFlipForRTL(gfx::ALIGN_LEFT));
+    author_->SetEnabledColor(ui::kColorSysOnSurfaceSecondary);
+    for (views::View* child : children()) child->SetCanProcessEventsWithinSubtree(false);
+    details_ = AddChildView(menu_->MakeButton(0));
+    auto name = comment.text;
+    if (!comment.author.empty()) name += u"\n" + comment.author;
+    if (name.empty()) name = GetStringUTF16(IDS_AX_ROLE_COMMENT);
+    GetViewAccessibility().SetName(name);
+  }
+
+  void Place(const gfx::Rect& rect, bool selected, bool expanded, const WordCommentThread& thread, bool editable,
+             std::u16string_view draft, bool submitting) {
+    if (selected != selected_) {
+      selected_ = selected;
+      SchedulePaint();
+    }
+    SetBoundsRect(parent()->GetMirroredRect(rect));
+    const bool full = rect.width() > 32;
+    const int preview_height = expanded ? kExpandedHeight : kPreviewHeight;
+    body_->SetVisible(full && !expanded);
+    if (full && expanded && !full_body_) {
+      full_body_ = AddChildView(std::make_unique<views::ScrollView>());
+      full_body_->SetHorizontalScrollBarMode(views::ScrollView::ScrollBarMode::kDisabled);
+      full_text_ = full_body_->SetContents(CommentBody(thread.front()));
+    }
+    if (full_body_) full_body_->SetVisible(full && expanded);
+    author_->SetVisible(full);
+    const bool show_replies = full && selected && thread.size() > 1;
+    const bool opening_replies = show_replies && !replies_;
+    if (opening_replies) {
+      replies_ = AddChildView(std::make_unique<views::ScrollView>());
+      replies_->ClipHeightTo(0, kRepliesHeight - 4);
+      replies_->SetHorizontalScrollBarMode(views::ScrollView::ScrollBarMode::kDisabled);
+      auto list = std::make_unique<views::View>();
+      list->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical,
+                                                               gfx::Insets::VH(2, 4), 2));
+      for (size_t i = 1; i < thread.size(); ++i) {
+        list->AddChildView(CommentBody(thread[i]));
+        auto* footer = list->AddChildView(std::make_unique<views::View>());
+        auto* row = footer->SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kHorizontal));
+        auto* by = footer->AddChildView(std::make_unique<views::Label>(thread[i].author));
+        by->SetHorizontalAlignment(gfx::MaybeFlipForRTL(gfx::ALIGN_LEFT));
+        row->SetFlexForView(by, 1);
+        auto* more = footer->AddChildView(menu_->MakeButton(i));
+        more->SetPreferredSize(gfx::Size(24, 24));
+        by->SetEnabledColor(ui::kColorSysOnSurfaceSecondary);
+      }
+      replies_->SetContents(std::move(list));
+    }
+    if (replies_) {
+      replies_->SetVisible(show_replies);
+      if (show_replies) replies_->SetBounds(6, preview_height, rect.width() - 12, kRepliesHeight - 4);
+      if (opening_replies) {
+        replies_->DeprecatedLayoutImmediately();
+        auto* list = replies_->contents();
+        list->ScrollRectToVisible(gfx::Rect(0, std::max(0, list->height() - 1), 1, 1));
+      }
+    }
+    const bool compose = full && selected && editable;
+    if (compose && !input_) {
+      input_ = AddChildView(std::make_unique<WordReplyInput>(base::BindRepeating(
+          &WordCommentCard::DraftChanged, base::Unretained(this)), post_));
+      input_->SetText(draft);
+      send_ = AddChildView(views::CreateVectorImageButtonWithNativeTheme(
+          base::BindRepeating(&WordCommentCard::SendReply, base::Unretained(this)), vector_icons::kSendIcon, 16));
+      send_->SetRequestFocusOnPress(false);
+      send_->SetTooltipText(GetStringUTF16(IDS_CROFFICE_CODEX_SEND));
+      send_->GetViewAccessibility().SetName(GetStringUTF16(IDS_CROFFICE_CODEX_SEND));
+    }
+    if (input_) {
+      input_->SetVisible(compose);
+      send_->SetVisible(compose);
+      if (compose) {
+        const int y = rect.height() - kComposerHeight + 2;
+        input_->SetBounds(6, y, rect.width() - 44, kComposerHeight - 8);
+        send_->SetBounds(rect.width() - 34, y + 12, 28, 28);
+        input_->SetReadOnly(submitting);
+        send_->SetEnabled(!submitting && !base::TrimWhitespace(input_->GetText(), base::TRIM_ALL).empty());
+      }
+    }
+    if (!full) {
+      details_->SetVisible(false);
+      return;
+    }
+    const int content_width = rect.width() - 20;
+    const int author_height = author_->GetText().empty() ? 0 : author_->GetPreferredSize().height();
+    const int available = std::clamp(kPreviewHeight - 16 - author_height, 1, kPreviewHeight - 36);
+    menu_->SetPreviewState(thread.front().text.size() > kCommentPreviewLength ||
+                           body_->GetHeightForWidth(content_width) > available, expanded);
+    details_->SetVisible(true);
+    if (expanded && full_body_) {
+      full_text_->SizeToFit(std::max(1, content_width - 16));
+      full_body_->SetBounds(10, 6, content_width, preview_height - 38);
+    }
+    int body_height = 0;
+    for (const auto& line : body_->GetLayoutSizeInfoForWidth(content_width).line_sizes) {
+      if (body_height && body_height + line.height() > available) break;
+      body_height += line.height();
+    }
+    body_height = std::clamp(body_height, 1, available);
+    body_->SetBounds(10, 6, content_width, body_height);
+    const int author_bottom = preview_height - 6;
+    author_->SetBoundsRect(GetMirroredRect(gfx::Rect(10, author_bottom - author_height,
+        content_width - 24, author_height)));
+    details_->SetBoundsRect(GetMirroredRect(gfx::Rect(rect.width() - 28, preview_height - 28, 24, 24)));
+  }
+
+ private:
+  void SendReply() {
+    if (input_ && !input_->IsIMEComposing() && !input_->GetReadOnly()) post_.Run();
+  }
+  void DraftChanged(const std::u16string& text) {
+    draft_changed_.Run(text);
+    send_->SetEnabled(!input_->GetReadOnly() && !base::TrimWhitespace(text, base::TRIM_ALL).empty());
+  }
+  void OnMouseEntered(const ui::MouseEvent& event) override {
+    views::Button::OnMouseEntered(event);
+    hover_.Run(true);
+  }
+  void OnMouseExited(const ui::MouseEvent& event) override {
+    views::Button::OnMouseExited(event);
+    hover_.Run(false);
+  }
+  void PaintButtonContents(gfx::Canvas* canvas) override {
+    auto* colors = GetColorProvider();
+    cc::PaintFlags paint;
+    paint.setAntiAlias(true);
+    const auto box = gfx::RectF(GetLocalBounds());
+    paint.setColor(colors->GetColor(GetState() == STATE_NORMAL ? ui::kColorSysSurface1 : ui::kColorSysSurface3));
+    canvas->DrawRoundRect(box, 7, paint);
+    auto edge = box;
+    edge.Inset(1);
+    paint.setStyle(cc::PaintFlags::kStroke_Style);
+    paint.setStrokeWidth(selected_ ? 2 : 1);
+    paint.setColor(colors->GetColor(selected_ ? ui::kColorSysPrimary : ui::kColorSysNeutralOutline));
+    canvas->DrawRoundRect(edge, 6, paint);
+    if (!body_->GetVisible())
+      canvas->DrawImageInt(gfx::CreateVectorIcon(vector_icons::kChatIcon, 16,
+          colors->GetColor(ui::kColorSysPrimary)), (width() - 16) / 2, (height() - 16) / 2);
+  }
+  raw_ptr<views::StyledLabel> body_;
+  raw_ptr<views::Label> author_;
+  raw_ptr<views::ImageButton> details_;
+  raw_ptr<views::ScrollView> full_body_ = nullptr;
+  raw_ptr<views::StyledLabel> full_text_ = nullptr;
+  std::unique_ptr<WordCommentMenu> menu_;
+  raw_ptr<views::ScrollView> replies_ = nullptr;
+  raw_ptr<WordReplyInput> input_ = nullptr;
+  raw_ptr<views::ImageButton> send_ = nullptr;
+  base::RepeatingCallback<void(bool)> hover_;
+  WordReplyInput::Change draft_changed_;
+  base::RepeatingClosure post_;
+  bool selected_ = false;
+};
+BEGIN_METADATA(WordCommentCard)
+END_METADATA
+
+class WordCommentConnector : public views::View {
+  METADATA_HEADER(WordCommentConnector, views::View)
+ public:
+  WordCommentConnector() {
+    SetCanProcessEventsWithinSubtree(false);
+    SetPaintToLayer();
+    layer()->SetFillsBoundsOpaquely(false);
+  }
+  void Connect(gfx::Point text, gfx::Point card, const gfx::Rect& viewport) {
+    auto bounds = gfx::BoundingRect(text, card);
+    bounds.Outset(kArrowLength / 2 + 2);
+    bounds.Intersect(viewport);
+    SetVisible(!bounds.IsEmpty());
+    if (bounds.IsEmpty()) return;
+    SetBoundsRect(parent()->GetMirroredRect(bounds));
+    text.Offset(-bounds.x(), -bounds.y());
+    card.Offset(-bounds.x(), -bounds.y());
+    if (text_ == text && card_ == card) return;
+    text_ = text;
+    card_ = card;
+    SchedulePaint();
+  }
+ private:
+  void OnPaint(gfx::Canvas* canvas) override {
+    const float dx = card_.x() - text_.x();
+    const float dy = card_.y() - text_.y();
+    const float distance = std::hypot(dx, dy);
+    if (!distance) return;
+    const float scale = std::min(1.f, kArrowLength / distance);
+    const float along_x = dx * scale;
+    const float along_y = dy * scale;
+    const gfx::PointF base(text_.x() + along_x, text_.y() + along_y);
+    cc::PaintFlags flags;
+    flags.setAntiAlias(true);
+    flags.setColor(GetColorProvider()->GetColor(ui::kColorSysPrimary));
+    SkPathBuilder arrow;
+    arrow.moveTo(text_.x(), text_.y());
+    arrow.lineTo(base.x() - along_y / 2, base.y() + along_x / 2);
+    arrow.lineTo(base.x() + along_y / 2, base.y() - along_x / 2);
+    arrow.close();
+    canvas->DrawPath(arrow.detach(), flags);
+    flags.setStrokeWidth(1.5f);
+    constexpr float pattern[] = {4, 3};
+    flags.setPathEffect(cc::PathEffect::MakeDash(pattern, 2, 0));
+    canvas->DrawLine(base, gfx::PointF(card_), flags);
+  }
+  static constexpr int kArrowLength = 14;
+  gfx::Point text_, card_;
+};
+BEGIN_METADATA(WordCommentConnector)
+END_METADATA
+
+class WordReviewCanvas : public views::View {
+  METADATA_HEADER(WordReviewCanvas, views::View)
+ public:
+  using Select = base::RepeatingCallback<void(const std::string&)>;
+  explicit WordReviewCanvas(Select select) : hit_handler_(this, std::move(select)) {
+    SetUseDefaultFillLayout(false);
+    connector = AddChildView(std::make_unique<WordCommentConnector>());
+    connector->SetVisible(false);
+    AddPreTargetHandler(&hit_handler_);
+  }
+  ~WordReviewCanvas() override { RemovePreTargetHandler(&hit_handler_); }
+
+  std::map<std::string, raw_ptr<WordCommentCard>> cards;
+  std::vector<std::pair<gfx::Rect, std::string>> text_hits;
+  raw_ptr<WordCommentConnector> connector;
+  int comments_bottom = 0;
+
+ private:
+  class HitHandler : public ui::EventHandler {
+   public:
+    HitHandler(WordReviewCanvas* owner, Select select) : owner_(owner), select_(std::move(select)) {}
+    void OnMouseEvent(ui::MouseEvent* event) override {
+      if (event->type() == ui::EventType::kMousePressed && event->IsOnlyLeftMouseButton()) SelectAt(*event);
+    }
+    void OnGestureEvent(ui::GestureEvent* event) override {
+      if (event->type() == ui::EventType::kGestureTap) SelectAt(*event);
+    }
+   private:
+    void SelectAt(const ui::LocatedEvent& event) {
+      auto* target = static_cast<views::View*>(event.target());
+      if (!target || !owner_->Contains(target)) return;
+      for (auto* ancestor = target; ancestor != owner_; ancestor = ancestor->parent())
+        if (views::IsViewClass<WordCommentCard>(ancestor)) return;
+      const auto point = views::View::ConvertPointToTarget(target, owner_, event.location());
+      for (const auto& [bounds, id] : owner_->text_hits) {
+        if (bounds.Contains(point)) { select_.Run(id); return; }
+      }
+      select_.Run({});
+    }
+    raw_ptr<WordReviewCanvas> owner_;
+    Select select_;
+  };
+  HitHandler hit_handler_;
+};
+BEGIN_METADATA(WordReviewCanvas)
+END_METADATA
 
 constexpr SkColor kWordFormShade = SK_ColorBLACK | Run::kFormShadeRGB;
 
@@ -461,6 +786,7 @@ class WordFormTextBackground : public views::Background {
 
 DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kTableRows);
 DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kRevisionChoice);
+DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kCommentEditValue);
 DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kPagePaper);
 DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kPageLandscape);
 DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kPageLeft);
@@ -1052,6 +1378,11 @@ struct TextLines {
   std::vector<libcr::DoubleTextLine> double_lines;
   struct Accounting { gfx::Range range; SkColor color; bool twice; };
   std::vector<Accounting> accounting;
+  struct AccountingAmount {
+    std::unique_ptr<gfx::RenderText> prefix, value;
+    gfx::Insets padding;
+  };
+  std::optional<AccountingAmount> accounting_amount;
   std::vector<Pattern> patterns;
   std::vector<std::pair<gfx::Range, std::shared_ptr<const ParagraphBorder>>> borders;
   struct Annotation {
@@ -1871,6 +2202,22 @@ void PaintSheetCellText(gfx::Canvas& canvas, gfx::RenderText& render, const Text
     const auto& font = render.font_list();
     canvas.sk_canvas()->translate(0, font.GetHeight() - font.GetBaseline() - *descent);
   }
+  if (lines.accounting_amount) {
+    const auto& amount = *lines.accounting_amount;
+    canvas.ClipRect(box);
+    render.SetDisplayRect(box);
+    box.Inset(amount.padding);
+    if (box.IsEmpty()) return;
+    auto prefix_box = box;
+    prefix_box.set_width(std::min(box.width(), amount.prefix->GetStringSize().width()));
+    amount.prefix->SetDisplayRect(prefix_box);
+    amount.prefix->Draw(&canvas);
+    box.Inset(gfx::Insets::TLBR(0, prefix_box.width(), 0, 0));
+    amount.value->SetDisplayRect(box);
+    amount.value->Draw(&canvas);
+    PaintTextLines(canvas, render, lines);
+    return;
+  }
   if (lines.stacked) {
     auto& stacked = *lines.stacked;
     gfx::ScopedCanvas scoped(&canvas);
@@ -2006,7 +2353,7 @@ std::shared_ptr<const CellBrush> EffectiveCellBrush(const OfficeDocument& doc, c
 
 SkColor StyleSheetText(const OfficeDocument& doc, const Block& block, gfx::RenderText& source,
                       const DifferentialStyle& style, std::optional<uint32_t> color,
-                      TextLines& lines, bool display = true, bool printing = false) {
+                      TextLines& lines, bool display, const Calculation& result, bool printing = false) {
   const auto& base_style = doc.cell_styles[block.cell_style].appearance;
   const auto& sheet = doc.worksheet_styles[block.section];
   const auto table = sheet.TableStyleAt({block.row, block.column});
@@ -2114,6 +2461,27 @@ SkColor StyleSheetText(const OfficeDocument& doc, const Block& block, gfx::Rende
     for (auto& line : lines.double_lines) line.color = SK_ColorBLACK;
     for (auto& line : lines.accounting) line.color = SK_ColorBLACK;
     for (auto& annotation : lines.annotations) annotation.color = SK_ColorBLACK;
+  }
+  const auto& format = style.number_format ? style.number_format :
+      !xf.explicit_number_format ? table.number_format : style.number_format;
+  const auto code = format && !format->code.empty() ? std::string_view(format->code) :
+      doc.NumberFormatCode(format ? format->id : xf.number_format);
+  if (display && !lines.stacked && !xf.text_angle && code.contains("* ") && !original.empty()) {
+    auto number = result ? result->Number() : doc.CellNumber(block);
+    auto layout = number ? OfficeDocument::AccountingDisplay(*number, code, doc.date1904) : std::nullopt;
+    if (layout && original == layout->prefix + layout->value) {
+      auto& amount = lines.accounting_amount.emplace();
+      amount.prefix = render.CreateInstanceOfSameStyle(layout->prefix);
+      amount.value = render.CreateInstanceOfSameStyle(layout->value);
+      amount.prefix->SetCursorEnabled(false);
+      amount.value->SetCursorEnabled(false);
+      amount.prefix->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+      amount.value->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
+      amount.prefix->SetVerticalAlignment(render.vertical_alignment());
+      amount.value->SetVerticalAlignment(render.vertical_alignment());
+      amount.padding = gfx::Insets::TLBR(0, gfx::GetStringWidth(layout->left_space, render.font_list()),
+                                        0, gfx::GetStringWidth(layout->right_space, render.font_list()));
+    }
   }
   return background;
 }
@@ -2522,7 +2890,7 @@ class ParagraphField : public views::Textarea {
         OnPaintBorder(canvas);
         return;
       }
-      if (double_lines_.vertical_spacing != TextLines::VerticalSpacing::kNone || style.stacked_text || style.text_angle || style.shrink_to_fit ||
+      if (double_lines_.accounting_amount || double_lines_.vertical_spacing != TextLines::VerticalSpacing::kNone || style.stacked_text || style.text_angle || style.shrink_to_fit ||
           (!editing_cell() && document_->worksheet_styles[block_->section].RowDescent(block_->row))) {
         OnPaintBackground(canvas);
         auto box = GetRenderText()->display_rect();
@@ -2695,7 +3063,7 @@ class ParagraphField : public views::Textarea {
         data_bar_ = style.bar;
         cell_icon_ = editing || show_formula ? std::nullopt : style.icon;
         if (!editing && !show_formula) document_->CellDisplay(block, &color, result, &style);
-        SetBackgroundColor(StyleSheetText(*document_, block, *GetRenderText(), style, color, double_lines_, !editing && !show_formula));
+        SetBackgroundColor(StyleSheetText(*document_, block, *GetRenderText(), style, color, double_lines_, !editing && !show_formula, result));
       }
       text_styles_reset_ = false;
       return;
@@ -2812,11 +3180,35 @@ class PageText : public views::Button {
     }
   }
 
-  void SetCommentRuns(size_t first, size_t end) {
+  gfx::Range CommentRunRange(size_t first, size_t end) const {
     auto offset = [&](size_t run) {
       return std::ranges::lower_bound(run_positions_, run, {}, &std::pair<size_t, size_t>::first)->second;
     };
-    comment_range_ = gfx::Range(offset(first), offset(end));
+    return gfx::Range(offset(first), offset(end));
+  }
+
+  std::vector<gfx::Rect> CommentBounds(size_t first, size_t end) {
+    const auto range = CommentRunRange(first, end);
+    layout_->Layout(GetContentsBounds());
+    std::vector<gfx::Rect> boxes;
+    auto append = [&](gfx::RenderText* text, size_t offset) {
+      if (!text) return;
+      const size_t start = std::max<size_t>(offset, range.start());
+      const size_t finish = std::min<size_t>(offset + text->text().size(), range.end());
+      if (start < finish) {
+        auto part = text->GetSubstringBounds(gfx::Range(start - offset, finish - offset));
+        boxes.insert(boxes.end(), part.begin(), part.end());
+      } else if (range.is_empty() && start == finish) {
+        boxes.push_back(text->GetCursorBounds(gfx::SelectionModel(start - offset, gfx::CURSOR_FORWARD), true));
+      }
+    };
+    append(layout_->left(), 0);
+    append(layout_->right(), layout_->left()->text().size() + 1);
+    return boxes;
+  }
+
+  void SetCommentRuns(size_t first, size_t end) {
+    comment_range_ = CommentRunRange(first, end);
     SchedulePaint();
   }
 
@@ -3013,6 +3405,11 @@ class InlineParagraphView : public views::View {
       child->SetBoundsRect(bounds);
     }
   }
+  std::vector<gfx::Rect> CommentBounds(size_t first, size_t end) const {
+    auto boxes = layout_->RangeBounds(layout_->RunBytes(first, end));
+    for (auto& box : boxes) box.Offset(origin_);
+    return boxes;
+  }
   void SetCommentRuns(size_t first, size_t end) {
     comment_range_ = layout_->RunBytes(first, end);
     SchedulePaint();
@@ -3031,7 +3428,7 @@ class InlineParagraphView : public views::View {
         targets_.try_emplace(run.bookmark_link, block.link_targets[run.bookmark_link]);
     }
     const bool has_controls = std::ranges::any_of(block.pictures, [](const InlinePicture& image) {
-      return image.comment || image.checkbox.has_value() || (image.chart && !image.chart->embedded_workbook.empty());
+      return image.checkbox.has_value() || (image.chart && !image.chart->embedded_workbook.empty());
     });
     GetViewAccessibility().SetRole(has_controls ? ax::mojom::Role::kGroup :
         targets_.empty() ? ax::mojom::Role::kStaticText : ax::mojom::Role::kLink);
@@ -3130,9 +3527,10 @@ class OfficePicturePainter {
       chart_icons_ = LoadChartIcons(*chart_, loader, repaint_);
       return;
     }
+    blur_outset_ = picture.BlurOutset();
     const auto effects = base::span(picture.color_effects);
     const bool ordered_alpha = std::ranges::any_of(effects, [](const auto& e) {
-      return std::holds_alternative<InlinePicture::ColorChange>(e) || std::holds_alternative<InlinePicture::ColorReplacement>(e) || std::holds_alternative<InlinePicture::AlphaReplace>(e) ||
+      return std::holds_alternative<InlinePicture::Blur>(e) || std::holds_alternative<InlinePicture::ColorChange>(e) || std::holds_alternative<InlinePicture::ColorReplacement>(e) || std::holds_alternative<InlinePicture::AlphaReplace>(e) ||
              std::holds_alternative<InlinePicture::AlphaBiLevel>(e);
     });
     size_t segment_start = 0;
@@ -3142,12 +3540,15 @@ class OfficePicturePainter {
       const auto* replace = std::get_if<InlinePicture::AlphaReplace>(&effects[i]);
       const auto* level = std::get_if<InlinePicture::AlphaBiLevel>(&effects[i]);
       const auto* solid = std::get_if<InlinePicture::ColorReplacement>(&effects[i]);
-      if (!alpha && !change && !replace && !level && !solid) continue;
+      const auto* blur = std::get_if<InlinePicture::Blur>(&effects[i]);
+      if (!alpha && !change && !replace && !level && !solid && !blur) continue;
       SetColorEffects(effects.subspan(segment_start, i - segment_start));
       segment_start = i + 1;
       if (ordered_alpha) {
         CollectPixelFilters();
-        if (change) {
+        if (blur) {
+          blur_stages_.push_back({std::move(pixel_filter_), *blur});
+        } else if (change) {
           pixel_filter_ = SkColorFilters::Compose(ReplacementFilter(*change), pixel_filter_);
         } else if (solid) {
           // An opaque source with SrcIn takes the alpha of each input pixel.
@@ -3184,6 +3585,10 @@ class OfficePicturePainter {
     }
     if (chart_) { PaintOfficeChart(*canvas, *chart_, gfx::Rect(size), nullptr, &chart_icons_); return; }
     if (source_.IsEmpty() || size.IsEmpty() || opacity_ <= 0) return;
+    if (!blur_stages_.empty()) {
+      PaintBlurred(*canvas, size, vector_scale);
+      return;
+    }
     cc::PaintFlags opacity;
     opacity.setAlphaf(opacity_);
     cc::PaintCanvasAutoRestore restore(canvas->sk_canvas(), false);
@@ -3241,6 +3646,7 @@ class OfficePicturePainter {
         SkSamplingOptions(SkFilterMode::kLinear), &opacity, SkCanvas::kStrict_SrcRectConstraint);
   }
   void SetAnimationFrame(const SkBitmap& bitmap) {
+    blurred_ = {};
     animation_frame_ = FilteredBitmap(bitmap);
     repaint_.Run();
   }
@@ -3275,7 +3681,7 @@ class OfficePicturePainter {
     filters_.clear();
   }
   gfx::ImageSkia FilteredBitmap(const SkBitmap& bitmap) const {
-    if (pixel_filter_) {
+    if (blur_stages_.empty() && pixel_filter_) {
       SkBitmap filtered = FilterPixels(bitmap.asImage());
       if (!filtered.drawsNothing()) return gfx::ImageSkia::CreateFrom1xBitmap(filtered);
     }
@@ -3290,6 +3696,59 @@ class OfficePicturePainter {
     SkCanvas(result).drawImage(source, 0, 0, SkSamplingOptions(), &paint);
     result.setImmutable();
     return result;
+  }
+  void PaintBlurred(gfx::Canvas& canvas, gfx::Size size, double vector_scale) {
+    const auto& image = animation_frame_.isNull() ? image_ : animation_frame_;
+    if (!vector_asset_ && image.isNull()) return;
+    auto bounds = vector_asset_ ? vector_asset_->vector->cullRect() : SkRect::MakeWH(image.width(), image.height());
+    const auto src = SkRect::MakeXYWH(bounds.x() + source_.x() * bounds.width(), bounds.y() + source_.y() * bounds.height(),
+                                      source_.width() * bounds.width(), source_.height() * bounds.height());
+    if (src.isEmpty()) return;
+    const auto target = tile_ ? gfx::Size(std::max(1, base::ClampRound(src.width())), std::max(1, base::ClampRound(src.height()))) : size;
+    const int pad = tile_ ? 0 : blur_outset_;
+    const gfx::Size expanded(target.width() + 2 * pad, target.height() + 2 * pad);
+    const auto pixels = libcr::SvgRasterSize(expanded, vector_scale * canvas.image_scale());
+    if (!blurred_ || blur_size_ != target || blur_pixels_ != pixels) {
+      SkBitmap bitmap;
+      if (pixels.IsEmpty() || !bitmap.tryAllocN32Pixels(pixels.width(), pixels.height())) return;
+      bitmap.eraseColor(SK_ColorTRANSPARENT);
+      const auto dst = SkRect::MakeWH(target.width(), target.height());
+      {
+        SkCanvas offscreen(bitmap);
+        offscreen.scale(float(pixels.width()) / expanded.width(), float(pixels.height()) / expanded.height());
+        offscreen.translate(pad, pad);
+        sk_sp<SkImageFilter> chain;
+        for (const auto& stage : blur_stages_) {
+          if (stage.color) chain = SkImageFilters::ColorFilter(stage.color, std::move(chain));
+          const float sigma = stage.blur.radius / 2;
+          chain = SkImageFilters::Blur(sigma, sigma, SkTileMode::kDecal, std::move(chain));
+          if (!stage.blur.grow) chain = SkImageFilters::Crop(dst, std::move(chain));
+        }
+        if (pixel_filter_) chain = SkImageFilters::ColorFilter(pixel_filter_, std::move(chain));
+        SkPaint effects;
+        effects.setImageFilter(std::move(chain));
+        offscreen.saveLayer(nullptr, &effects);
+        offscreen.clipRect(dst);
+        if (vector_asset_) {
+          auto transform = SkMatrix::RectToRect(src, dst, SkMatrix::kFill_ScaleToFit);
+          offscreen.drawPicture(vector_asset_->vector, &transform, nullptr);
+        } else {
+          offscreen.drawImageRect(image.GetRepresentation(1).GetBitmap().asImage(), src, dst,
+                                  SkSamplingOptions(SkFilterMode::kLinear), nullptr, SkCanvas::kStrict_SrcRectConstraint);
+        }
+        offscreen.restore();
+      }
+      bitmap.setImmutable();
+      blurred_ = cc::PaintImageBuilder::WithDefault().set_id(cc::PaintImage::GetNextId())
+          .set_image(bitmap.asImage(), cc::PaintImage::GetNextContentId()).TakePaintImage();
+      blur_size_ = target;
+      blur_pixels_ = pixels;
+    }
+    cc::PaintFlags paint;
+    const auto raster = SkRect::MakeWH(pixels.width(), pixels.height());
+    if (tile_) PaintTile(&canvas, size, blurred_, raster, SkRect::MakeWH(src.width(), src.height()), paint);
+    else canvas.sk_canvas()->drawImageRect(blurred_, raster, SkRect::MakeXYWH(-pad, -pad, expanded.width(), expanded.height()),
+        SkSamplingOptions(SkFilterMode::kLinear), &paint, SkCanvas::kStrict_SrcRectConstraint);
   }
   void SetColorEffects(base::span<const InlinePicture::ColorEffect> effects) {
     if (effects.empty()) return;
@@ -3367,6 +3826,7 @@ class OfficePicturePainter {
   ChartIconPainters chart_icons_;
   std::shared_ptr<const OfficeChart> chart_;
   void Loaded(PictureLoader::Result picture) {
+    blurred_ = {};
     if (picture->vector) vector_asset_ = std::move(picture);
     else if (!picture->bitmap.drawsNothing()) {
       bitmap_asset_ = std::move(picture);
@@ -3381,6 +3841,11 @@ class OfficePicturePainter {
   sk_sp<SkColorFilter> pixel_filter_;
   std::vector<sk_sp<cc::ColorFilter>> filters_;
   std::optional<SlidePictureFill::Tile> tile_;
+  struct BlurStage { sk_sp<SkColorFilter> color; InlinePicture::Blur blur; };
+  std::vector<BlurStage> blur_stages_;
+  int blur_outset_ = 0;
+  gfx::Size blur_size_, blur_pixels_;
+  cc::PaintImage blurred_;
   gfx::Size raster_size_;
   cc::PaintImage raster_;
   base::RepeatingClosure repaint_;
@@ -3534,6 +3999,13 @@ class OfficePictureView : public SlideObjectView {
     SetFocusBehavior(FocusBehavior::ALWAYS);
   }
   int Padding() const { return padding_; }
+  void SetWordBlurBounds(gfx::Rect bounds, int outset) {
+    blur_outset_ = padding_ = outset;
+    frame_size_ = bounds.size();
+    destination_ = gfx::Rect(frame_size_);
+    bounds.Outset(outset);
+    SetBoundsRect(bounds);
+  }
   void ShowSelection(bool selected, gfx::Size size) {
     ShowSlideSelection(selected);
     if (selected_ == selected && current_size_ == size) return;
@@ -3608,7 +4080,8 @@ class OfficePictureView : public SlideObjectView {
     inner_shadow_ = picture.inner_shadow;
     glow_ = picture.glow;
     reflection_ = picture.reflection;
-    double extent = stroke_ ? stroke_width_ / 2. : 0;
+    blur_outset_ = picture.image.BlurOutset();
+    double extent = blur_outset_ + (stroke_ ? stroke_width_ / 2. : 0);
     if (reflection_) extent += reflection_->Padding(frame_size_);
     if (glow_) extent += 1.5 * glow_->blur;
     if (shadow_) extent += std::hypot(shadow_->x, shadow_->y) + 1.5 * shadow_->blur;
@@ -3654,7 +4127,11 @@ class OfficePictureView : public SlideObjectView {
         if (soft_edge_) canvas->sk_canvas()->saveLayer(SoftEdgeLayer(soft_edge_));
         if (inner_shadow_) canvas->sk_canvas()->saveLayer(InnerShadowLayer(*inner_shadow_, true));
         if (mask_) canvas->sk_canvas()->clipPath(*mask_, SkClipOp::kIntersect, true);
-        else if (destination_) canvas->ClipRect(gfx::Rect(frame_size_));
+        else if (destination_) {
+          gfx::Rect clip(frame_size_);
+          clip.Outset(blur_outset_);
+          canvas->ClipRect(clip);
+        }
         const auto destination = destination_.value_or(GetLocalBounds());
         canvas->Translate(destination.origin().OffsetFromOrigin());
         if (!video_ || !video_->Paint(*canvas, destination.size())) painter_.Paint(canvas, destination.size(), vector_scale_);
@@ -3727,7 +4204,7 @@ class OfficePictureView : public SlideObjectView {
   std::optional<SkPath> mask_;
   std::optional<gfx::Rect> destination_;
   gfx::Size frame_size_;
-  int padding_ = 0;
+  int padding_ = 0, blur_outset_ = 0;
   std::optional<uint32_t> stroke_;
   float stroke_width_ = 1;
   DrawingLinePattern dash_;
@@ -3873,7 +4350,7 @@ SkPath RoutedConnectorPath(const SlideGeometry& shape, SkRect box, const SlideAd
   return path.detach();
 }
 
-SkPath SlideShapePath(const SlideGeometry& shape, float w, float h) {
+SkPath SlideShapePath(const SlideGeometry& shape, float w, float h, bool include_seams = false) {
   using Kind = SlideGeometry::Kind;
   const auto box = SkRect::MakeWH(w, h);
   const float side = std::min(w, h);
@@ -3894,6 +4371,27 @@ SkPath SlideShapePath(const SlideGeometry& shape, float w, float h) {
       SkPathBuilder path;
       path.addRect(box);
       path.moveTo(w/8, 0).lineTo(w/8, h).moveTo(7*w/8, 0).lineTo(7*w/8, h);
+      return path.detach();
+    }
+    case Kind::kFlowMultidocument: {
+      SkPathBuilder path;
+      path.moveTo(0, 3675).lineTo(1532, 3675).lineTo(1532, 1815).lineTo(2972, 1815)
+          .lineTo(2972, 0).lineTo(21600, 0).lineTo(21600, 14392)
+          .cubicTo(20800, 14392, 20000, 14467, 20000, 14467).lineTo(20000, 16252)
+          .cubicTo(19298, 16252, 18595, 16352, 18595, 16352).lineTo(18595, 18022)
+          .cubicTo(9298, 18022, 9298, 23542, 0, 20782).close();
+      if (include_seams) {
+        path.moveTo(1532, 3675).lineTo(18595, 3675).lineTo(18595, 16352);
+        path.moveTo(2972, 1815).lineTo(20000, 1815).lineTo(20000, 14467);
+      }
+      return path.detach().makeTransform(SkMatrix::Scale(w / 21600, h / 21600));
+    }
+    case Kind::kFlowDisk: {
+      SkPathBuilder path;
+      const auto top = SkRect::MakeWH(w, h / 3);
+      const auto bottom = SkRect::MakeXYWH(0, h * 2 / 3, w, h / 3);
+      path.arcTo(top, 180, 180, true).arcTo(bottom, 0, 180, false).close();
+      if (include_seams) path.arcTo(top, 0, 180, true);
       return path.detach();
     }
     case Kind::kFlowDocument: {
@@ -7178,6 +7676,17 @@ class MovableShapeText : public views::View, public views::MaskedTargeterDelegat
 BEGIN_METADATA(MovableShapeText)
 END_METADATA
 
+SkMatrix CameraPlane(const SlideGeometry::Surface& face, float x, float y, bool back) {
+  const auto& m = face.front_matrix;
+  const auto& p = face.perspective;
+  SkMatrix plane;
+  plane.setAll(m[0], m[1], back ? face.depth_x : 0, m[2], m[3], back ? face.depth_y : 0,
+               p[0], p[1], back ? 1 + p[2] : 1);
+  plane.preTranslate(-x, -y);
+  plane.postTranslate(x, y);
+  return plane;
+}
+
 class SlideGeometryView : public SlideObjectView, public views::MaskedTargeterDelegate, public views::ViewObserver {
   METADATA_HEADER(SlideGeometryView, SlideObjectView)
  public:
@@ -7467,11 +7976,11 @@ class SlideGeometryView : public SlideObjectView, public views::MaskedTargeterDe
       extent += std::hypot(shape.shadow->x, shape.shadow->y) + 1.5 * shape.shadow->blur;
     if (shape.surface) {
       const auto& face = *shape.surface;
-      const auto& m = face.front_matrix;
-      const double w = shape.size.width(), h = shape.size.height();
-      const double extra = std::max({0., std::abs(m[0]) * w + std::abs(m[1]) * h - w,
-                                     std::abs(m[2]) * w + std::abs(m[3]) * h - h});
-      extent += extra / 2 + std::max(std::abs(face.depth_x), std::abs(face.depth_y));
+      const float w = shape.size.width(), h = shape.size.height();
+      const auto box = SkRect::MakeWH(w, h);
+      SkRect projected = CameraPlane(face, w/2, h/2, false).mapRect(box);
+      projected.join(CameraPlane(face, w/2, h/2, true).mapRect(box));
+      extent += std::max({0.f, -projected.left(), -projected.top(), projected.right() - w, projected.bottom() - h});
     }
     extent += shape.contour_width / 2;
     if (!geometry_->stroke) return base::ClampCeil(std::min(extent, 32768.));
@@ -7513,12 +8022,8 @@ class SlideGeometryView : public SlideObjectView, public views::MaskedTargeterDe
     cc::PaintFlags flags;
     flags.setAntiAlias(true);
     const auto& paths = adjusted_ ? adjusted_->second : shape.paths;
-    SkMatrix front = SkMatrix::I();
-    if (shape.surface) {
-      const auto& m = shape.surface->front_matrix;
-      const float x = width() * .5f, y = height() * .5f;
-      front.setAll(m[0], m[1], x - m[0]*x - m[1]*y, m[2], m[3], y - m[2]*x - m[3]*y, 0, 0, 1);
-    }
+    const auto front = shape.surface ? CameraPlane(*shape.surface, width() / 2.f, height() / 2.f, false) : SkMatrix::I();
+    const auto back = shape.surface ? CameraPlane(*shape.surface, width() / 2.f, height() / 2.f, true) : SkMatrix::I();
     auto draw = [&](uint32_t rgb, bool outline, bool contour_only = false) {
       flags.setColor(rgb);
       flags.setStyle(outline ? cc::PaintFlags::kStroke_Style : cc::PaintFlags::kFill_Style);
@@ -7594,7 +8099,7 @@ class SlideGeometryView : public SlideObjectView, public views::MaskedTargeterDe
         return;
       }
       if (shape.kind != SlideGeometry::Kind::kLine) {
-        const auto contour = SlideShapePath(shape, w, h);
+        const auto contour = SlideShapePath(shape, w, h, outline && !contour_only);
         flags.setShader(contour_only || (!outline && fill) ? nullptr : FillShader(contour, matrix, w, h, outline));
         const auto symbol = SlideActionSymbol(shape.kind, w, h);
         auto paint = [&](const SkPath& path) { stroke_path(path.makeTransform(matrix)); };
@@ -7704,26 +8209,24 @@ class SlideGeometryView : public SlideObjectView, public views::MaskedTargeterDe
           else for (const auto& path : paths) if (path.fill) contour.addPath(path.contour);
           auto placement = SkMatrix::Scale(sx, sy);
           placement.postTranslate(pad, pad);
-          placement.postConcat(front);
           surface_path = contour.detach().makeTransform(placement);
         }
       }
-      auto surface = [&](bool front) {
+      auto surface = [&](bool is_front) {
         if (surface_path.isEmpty()) return;
         const auto& face = *shape.surface;
-        const auto bounds = surface_path.getBounds();
-        const float rim = std::min({front ? face.bevel_width : face.back_width, bounds.width() / 2, bounds.height() / 2});
-        const float height = front ? face.bevel_height : face.back_height;
-        const float dx = front ? 0 : face.depth_x, dy = front ? 0 : face.depth_y;
-        const float depth = std::hypot(dx, dy);
-        if (!front && !depth) return;
+        const auto plane = surface_path.makeTransform(is_front ? front : back);
+        const auto bounds = plane.getBounds();
+        const float rim = std::min({is_front ? face.bevel_width : face.back_width, bounds.width() / 2, bounds.height() / 2});
+        const float height = is_front ? face.bevel_height : face.back_height;
+        if (!is_front && front == back) return;
         auto* sk = canvas->sk_canvas();
         cc::PaintFlags paint;
         paint.setAntiAlias(true);
-        if (!front) {
+        if (!is_front) {
           // Sweep the actual outline from the back plane towards the face.
           paint.setColor(face.side_color.value_or(fill.value_or(shape.fill.value_or(0xff777777))) | SK_ColorBLACK);
-          sk->drawPath(surface_path.makeOffset(dx, dy), paint);
+          sk->drawPath(plane, paint);
           SkPathMeasure contours(surface_path, true);
           int budget = 4096;
           do {
@@ -7735,7 +8238,7 @@ class SlideGeometryView : public SlideObjectView, public views::MaskedTargeterDe
             for (int i = 1; i <= steps; ++i) {
               SkPoint next;
               if (!contours.getPosTan(length * i / steps, &next, nullptr)) break;
-              const SkPoint side[] = {previous, next, {next.x()+dx, next.y()+dy}, {previous.x()+dx, previous.y()+dy}};
+              const SkPoint side[] = {front.mapPoint(previous), front.mapPoint(next), back.mapPoint(next), back.mapPoint(previous)};
               sk->drawPath(SkPath::Polygon(side, true), paint);
               previous = next;
             }
@@ -7743,18 +8246,17 @@ class SlideGeometryView : public SlideObjectView, public views::MaskedTargeterDe
           } while (budget && contours.nextContour());
         }
         if (rim <= 0 || height <= 0) return;
-        const auto& preset = front ? face.front_preset : face.back_preset;
+        const auto& preset = is_front ? face.front_preset : face.back_preset;
         const bool slant = preset == "angle" || preset == "coolSlant" || preset == "relaxedInset";
         const bool inset = preset == "relaxedInset" || preset == "divot";
         const int bands = slant ? 1 : std::clamp(base::ClampCeil(rim), 2, 12);
         const float strength = height / (height + rim) * face.contrast;
-        const auto plane = surface_path.makeOffset(dx, dy);
         const float light = std::max(1.f, std::hypot(face.light_x, face.light_y));
         // Nested offset silhouettes produce an inward highlight and shadow,
         // including the curved edges and interior cutouts of custom paths.
         for (int sign : {-1, 1}) {
           const float lx = -sign * face.light_x / light, ly = -sign * face.light_y / light;
-          const auto shade = ((sign > 0) != inset) == front ? SK_ColorWHITE : SK_ColorBLACK;
+          const auto shade = ((sign > 0) != inset) == is_front ? SK_ColorWHITE : SK_ColorBLACK;
           for (int band = 0; band < bands; ++band) {
             const float from = rim * band / bands, to = rim * (band + 1) / bands;
             const float t = (band + .5f) / bands;
@@ -9348,6 +9850,8 @@ class WorksheetDrawingView : public views::Button, public views::MaskedTargeterD
       dx = std::abs(1 - shadow->scale_x) * size.width() + std::abs(effect.x) + 2 * effect.blur;
       dy = std::abs(1 - shadow->scale_y) * size.height() + std::abs(effect.y) + 2 * effect.blur;
     }
+    dx += drawing.picture.BlurOutset();
+    dy += drawing.picture.BlurOutset();
     dy = std::max(dy, float(overflow));
     if (drawing.rotation) {
       const double angle = base::DegToRad(double(drawing.rotation));
@@ -9432,7 +9936,12 @@ class WorksheetDrawingView : public views::Button, public views::MaskedTargeterD
         if (outline) DrawDrawingLine(*canvas, contour, flags, geometry.dash.compound);
         else canvas->sk_canvas()->drawPath(contour, flags);
       };
-      if (geometry.paths.empty()) { draw(path); return; }
+      if (geometry.paths.empty()) {
+        if (outline && (geometry.kind == SlideGeometry::Kind::kFlowDisk || geometry.kind == SlideGeometry::Kind::kFlowMultidocument))
+          draw(SlideShapePath(geometry, frame_size_.width(), frame_size_.height(), true));
+        else draw(path);
+        return;
+      }
       const auto matrix = SkMatrix::Scale(frame_size_.width() / geometry.local_size.width(),
                                           frame_size_.height() / geometry.local_size.height());
       for (const auto& part : geometry.paths) {
@@ -11053,7 +11562,7 @@ class WorksheetGrid : public views::View, public ui::CompositorAnimationObserver
     AlignSheetText(*document_, cell, *render, false, result, !formula.empty(), style);
     render->SetWordWrapBehavior(gfx::WRAP_LONG_WORDS);
     TextLines lines;
-    const SkColor fill = StyleSheetText(*document_, cell, *render, style, color, lines, formula.empty(), print_only_);
+    const SkColor fill = StyleSheetText(*document_, cell, *render, style, color, lines, formula.empty(), result, print_only_);
     auto bar = style.bar;
     if (bar && !formula.empty()) bar->show_value = true;
     return {box, Edges({cell.row, cell.column}, cell.cell_style, style), index, fill, bar, formula.empty() ? style.icon : std::nullopt, std::move(render), nullptr, std::move(lines), cell.cell_style, EffectiveCellBrush(*document_, cell, style, print_only_)};
@@ -12527,12 +13036,13 @@ class NavigationPane : public views::View, public ui::TableModel, public views::
   METADATA_HEADER(NavigationPane, views::View)
  public:
   NavigationPane(WordPagePreviews::Render render, base::RepeatingCallback<void(size_t)> jump, base::RepeatingCallback<void(size_t)> heading,
-                 base::RepeatingCallback<void(const std::string&)> bookmark, base::RepeatingCallback<void(size_t, size_t)> move)
-      : heading_(std::move(heading)), bookmark_(std::move(bookmark)), move_(std::move(move)) {
+                 base::RepeatingCallback<void(const std::string&)> bookmark, base::RepeatingCallback<void(size_t, size_t)> move,
+                 base::RepeatingCallback<void(const std::string&)> comment)
+      : heading_(std::move(heading)), bookmark_(std::move(bookmark)), move_(std::move(move)), comment_(std::move(comment)) {
     SetPreferredSize(gfx::Size(188, 0));
     auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(views::BoxLayout::Orientation::kVertical));
     std::vector<ui::SimpleComboboxModel::Item> modes;
-    for (int id : {IDS_CROFFICE_NAV_PAGES, IDS_CROFFICE_NAV_HEADINGS, IDS_CROFFICE_NAV_BOOKMARKS})
+    for (int id : {IDS_CROFFICE_NAV_PAGES, IDS_CROFFICE_NAV_HEADINGS, IDS_CROFFICE_NAV_BOOKMARKS, IDS_CROFFICE_NAV_COMMENTS})
       modes.emplace_back(GetStringUTF16(id));
     mode_ = AddChildView(std::make_unique<views::Combobox>(std::make_unique<ui::SimpleComboboxModel>(std::move(modes))));
     mode_->GetViewAccessibility().SetName(GetStringUTF16(IDS_CROFFICE_NAVIGATION));
@@ -12596,7 +13106,7 @@ class NavigationPane : public views::View, public ui::TableModel, public views::
   struct Row {
     size_t block;
     std::u16string text;
-    std::string bookmark;
+    std::string key;
     bool children = false;
     bool internal_group = false;
   };
@@ -12609,8 +13119,9 @@ class NavigationPane : public views::View, public ui::TableModel, public views::
       const int prefix = gfx::GetStringWidth(std::u16string(2 * depth, u' ') + u"▾ ", gfx::FontList());
       if (entry.children && x >= 0 && x < prefix + 8) Toggle(entry.block);
       else heading_.Run(entry.block);
-    } else if (entry.internal_group) ToggleInternal();
-    else bookmark_.Run(entry.bookmark);
+    } else if (Mode() == 3) comment_.Run(entry.key);
+    else if (entry.internal_group) ToggleInternal();
+    else bookmark_.Run(entry.key);
   }
   void Toggle(size_t index) {
     if (!collapsed_.erase(index)) collapsed_.insert(index);
@@ -12654,6 +13165,18 @@ class NavigationPane : public views::View, public ui::TableModel, public views::
         if (internal_) for (const auto& [name, mark] : doc_->bookmarks)
           if (name.starts_with('_')) rows_.push_back({mark.block, u"  " + base::UTF8ToUTF16(name), name});
       }
+    } else if (doc_ && Mode() == 3) {
+      for (const auto& [id, thread] : doc_->word_comments) {
+        const auto at = doc_->comment_ranges.find(id);
+        if (thread->empty() || at == doc_->comment_ranges.end()) continue;
+        const auto& mark = at->second.start ? at->second.start : at->second.end;
+        if (!mark) continue;
+        const auto& root = thread->front();
+        auto label = root.text.empty() ? root.author : root.text;
+        if (root.resolved) label = GetStringUTF16(IDS_CROFFICE_RESOLVED_COMMENT) + u" · " + label;
+        rows_.push_back({doc_->BookmarkBlock(*mark), std::move(label), id});
+      }
+      std::ranges::stable_sort(rows_, {}, &Row::block);
     }
     if (observer_) observer_->OnModelChanged();
     table_->SchedulePaint();
@@ -12700,6 +13223,7 @@ class NavigationPane : public views::View, public ui::TableModel, public views::
   base::RepeatingCallback<void(size_t)> heading_;
   base::RepeatingCallback<void(const std::string&)> bookmark_;
   base::RepeatingCallback<void(size_t, size_t)> move_;
+  base::RepeatingCallback<void(const std::string&)> comment_;
   raw_ptr<views::Combobox> mode_ = nullptr;
   raw_ptr<HeadingTable> table_;
   raw_ptr<ui::TableModelObserver> observer_ = nullptr;
@@ -15402,7 +15926,8 @@ class EditorView : public OfficeEditor,
         base::BindRepeating(&EditorView::Jump, weak_.GetWeakPtr()),
         base::BindRepeating(&EditorView::GoToHeading, weak_.GetWeakPtr()),
         base::BindRepeating(&EditorView::FollowBookmark, weak_.GetWeakPtr()),
-        base::BindRepeating(&EditorView::MoveChapter, weak_.GetWeakPtr())));
+        base::BindRepeating(&EditorView::MoveChapter, weak_.GetWeakPtr()),
+        base::BindRepeating(&EditorView::GoToWordComment, weak_.GetWeakPtr())));
     slide_pane_ = workspace_->AddChildView(std::make_unique<SlideNavigationPane>(
         base::BindRepeating(&EditorView::Jump, weak_.GetWeakPtr()),
         base::BindRepeating(&EditorView::CreateThumbnail, base::Unretained(this)),
@@ -16391,7 +16916,7 @@ class EditorView : public OfficeEditor,
       SyncWordViewport();
     }
   }
-  void FitWidth() { use_opening_zoom_ = false; fit_width_ = true; SyncWordViewport(); UpdateControls(); }
+  void FitWidth() { fit_width_ = true; SyncWordViewport(); UpdateControls(); }
   void ActualSize() { SetZoom(100); }
 
   views::ImageButton* ZoomButton(int message, const gfx::VectorIcon& icon, int step) {
@@ -16458,7 +16983,6 @@ class EditorView : public OfficeEditor,
   }
   void SetZoom(int percent) {
     if (!document_) return;
-    use_opening_zoom_ = false;
     fit_width_ = false;
     fit_slide_ = false;
     const bool word = document_->format == "docx";
@@ -17550,8 +18074,14 @@ class EditorView : public OfficeEditor,
     const bool kept_previews = reordered_slides && slide_pane_->AdoptSlideOrder(*result, target.value_or(0));
     presentation_outline_->Reset();
     if (!kept_previews) slide_pane_->Reset();
-    ++comment_epoch_;
     selected_comment_.reset();
+    hovered_comment_id_.clear();
+    const auto next_thread = result->word_comments.find(selected_comment_id_);
+    if (!contents_change || next_thread == result->word_comments.end() || next_thread->second->empty() ||
+        next_thread->second->front().resolved) selected_comment_id_.clear();
+    if (expanded_comment_id_ != selected_comment_id_ || !contents_change) expanded_comment_id_.clear();
+    if (!contents_change) reply_drafts_.clear();
+    else std::erase_if(reply_drafts_, [&](const auto& draft) { return !result->word_comments.contains(draft.first); });
     if ((replacing || contents_change) && document_ && document_->format == "xlsx" && result->format == "xlsx") {
       for (size_t i = 0; i < document_->worksheet_styles.size(); ++i) {
         const auto& id = document_->worksheet_styles[i].selected_chart_id;
@@ -17577,6 +18107,10 @@ class EditorView : public OfficeEditor,
       if (!prepared && result->has_file_name_field && result->has_property_fields) result->UpdateWordFields(false, true);
     }
     document_ = std::move(result);
+    has_active_word_comments_ = std::ranges::any_of(document_->word_comments, [](const auto& entry) {
+      return !entry.second->empty() && !entry.second->front().resolved;
+    });
+    if (!selected_comment_id_.empty()) RefreshWordCommentHighlight();
     writer_tools_->SetStyles(document_->paragraph_style_names, document_->quick_styles, document_->other_styles);
     // Reordering preserves media parts and pending thumbnail decode requests.
     if (!replacing && !kept_previews) pictures_ = std::make_unique<PictureLoader>(document_->snapshot, document_->imported_pictures);
@@ -17602,12 +18136,8 @@ class EditorView : public OfficeEditor,
         if (!show_pane_ || document_->slide_view.side_fraction == 0.) slide_pane_->RestorePaneWidth();
       }
       fit_slide_ = false;
-      use_opening_zoom_ = true;
-      const auto& mode = document_->word_zoom_mode;
-      align_opening_text_ = mode == "textFit";
-      fit_width_ = mode == "bestFit" || mode == "fullPage" || mode == "textFit" || !document_->word_zoom_percent;
-      manual_scale_ = document_->word_zoom_percent.value_or(100) / 100.;
-      view_scale_ = fit_width_ ? 1.0 : manual_scale_;
+      fit_width_ = document_->format == "docx";
+      view_scale_ = manual_scale_ = 1.0;
       if (document_->format == "pptx") {
         const auto& view = document_->slide_view;
         fit_slide_ = show_pane_ || view.fit;
@@ -18788,7 +19318,8 @@ class EditorView : public OfficeEditor,
     if (!picture || busy_ || !IsWordDocument()) return;
     const auto& grid = document_->drawing_grid;
     const auto target = delta.IsZero() ? start : grid.Snap(start + delta, grid_origin);
-    picture->SetPosition(commit ? start : target);
+    const int pad = picture->Padding();
+    picture->SetPosition((commit ? start : target) - gfx::Vector2d(pad, pad));
     if (commit && start != target) CommitWordDrawingMove(id, target - start);
   }
 
@@ -18817,6 +19348,15 @@ class EditorView : public OfficeEditor,
       }
       view->SetVectorScale(view_scale_);
       view->SetBoundsRect(bounds);
+      if (int outset = picture.BlurOutset()) view->SetWordBlurBounds(bounds, outset);
+      if (picture.word_picture_rotation || picture.word_flip_x || picture.word_flip_y) {
+        gfx::Transform orientation;
+        orientation.Translate(view->width() / 2.f, view->height() / 2.f);
+        orientation.Rotate(picture.word_picture_rotation);
+        orientation.Scale(picture.word_flip_x ? -1 : 1, picture.word_flip_y ? -1 : 1);
+        orientation.Translate(-view->width() / 2.f, -view->height() / 2.f);
+        view->SetTransform(orientation);
+      }
       return view;
     }
     const auto& source = *picture.diagram;
@@ -18844,16 +19384,7 @@ class EditorView : public OfficeEditor,
       const auto& bounds = metrics.picture_bounds[j];
       if (!slice.Intersects(bounds)) continue;
       const auto& image = block.pictures[j];
-      if (image.comment) {
-        auto* button = view->AddChildView(views::CreateVectorImageButtonWithNativeTheme(
-            views::Button::PressedCallback(), vector_icons::kChatIcon, 14));
-        button->SetCallback(base::BindRepeating(&EditorView::OpenComment, weak_.GetWeakPtr(), image.comment_id, image.comment));
-        auto label = GetStringUTF16(IDS_AX_ROLE_COMMENT);
-        if (!image.description.empty()) label += u" — " + image.description;
-        button->SetTooltipText(label);
-        button->GetViewAccessibility().SetName(label);
-        button->SetBoundsRect(bounds);
-      } else if (image.form_choices && image.form_choices->text_input) {
+      if (image.form_choices && image.form_choices->text_input) {
         const size_t id = image.checkbox_id;
         const auto* form = id < document_->checkboxes.size() ? &document_->checkboxes[id] : nullptr;
         auto* input = view->AddChildView(std::make_unique<WordInputField>(*image.form_choices,
@@ -19387,41 +19918,139 @@ class EditorView : public OfficeEditor,
     }
   }
 
-  void OpenComment(std::string id, std::shared_ptr<const WordCommentThread> thread) {
-    const auto epoch = ++comment_epoch_;
+  const std::string& HighlightedCommentId() const {
+    return hovered_comment_id_.empty() ? selected_comment_id_ : hovered_comment_id_;
+  }
+
+  void RefreshWordCommentHighlight() {
     selected_comment_.reset();
-    auto found = document_->comment_ranges.find(id);
+    const auto found = document_->comment_ranges.find(HighlightedCommentId());
     if (found != document_->comment_ranges.end()) {
       const auto& range = found->second;
-      // A lone boundary identifies a point anchor in the document.
-      selected_comment_.emplace(range.start ? *range.start : *range.end, range.end ? *range.end : *range.start);
-      const auto& mark = selected_comment_->first;
-      const size_t block = document_->BookmarkBlock(mark);
-      if (block < document_->blocks.size() && block < locations_.size() && !locations_[block].empty()) {
-        const size_t page = PageForBlock(block, BookmarkOffset({block, mark.first_run}));
-        EnsureWordPage(page);
-        auto* sheet = live_pages_.at(page).get();
-        if (auto* target = sheet->GetViewByID(static_cast<int>(block + 1)))
-          target->ScrollRectToVisible(target->GetLocalBounds());
-      }
+      if (range.start || range.end)
+        selected_comment_.emplace(range.start ? *range.start : *range.end, range.end ? *range.end : *range.start);
     }
     for (auto& [index, page] : live_pages_) UpdateCommentPieces(page);
-    base::OnceClosure toggle;
-    if (!thread->empty() && thread->front().can_resolve && document_->snapshot &&
-        !document_->original_preview.has_value() && !busy_) {
-      toggle = base::BindOnce([](base::WeakPtr<EditorView> editor, std::shared_ptr<const PackageData> snapshot,
-                                std::string paragraph, bool done) {
-        if (!editor || editor->busy_ || !editor->document_ || editor->document_->snapshot != snapshot) return;
-        DocumentEdits action;
-        action.comment_resolutions.emplace(std::move(paragraph), done);
-        editor->ApplyPackageAction(std::move(action), IDS_CROFFICE_REVISION_FAILED);
-      }, weak_.GetWeakPtr(), document_->snapshot, thread->front().paragraph_id, !thread->front().resolved);
-    }
-    ShowWordComments(scroll_, std::move(thread), base::BindOnce([](base::WeakPtr<EditorView> self, size_t epoch) {
-      if (!self || epoch != self->comment_epoch_) return;
-      self->selected_comment_.reset();
-      for (auto& [index, page] : self->live_pages_) self->UpdateCommentPieces(page);
-    }, weak_.GetWeakPtr(), epoch), std::move(toggle));
+    ScheduleWordViewport();
+  }
+
+  void SelectWordComment(const std::string& id) {
+    if (!document_ || (selected_comment_id_ == id && hovered_comment_id_.empty())) return;
+    if (selected_comment_id_ != id) expanded_comment_id_.clear();
+    selected_comment_id_ = id;
+    hovered_comment_id_.clear();
+    RefreshWordCommentHighlight();
+  }
+
+  void GoToWordComment(const std::string& id) {
+    // Reflow can rebuild the navigation table that supplied the row key.
+    const std::string target = id;
+    if (!document_ || pages_.empty() || !FinishComposition()) return;
+    if (opening_layout_) Reflow();
+    SelectWordComment(target);
+    if (!selected_comment_) return;
+    const auto mark = selected_comment_->first;
+    const size_t block = document_->BookmarkBlock(mark);
+    if (block < document_->blocks.size()) RevealWordPosition(block, mark);
+  }
+
+  void HoverWordComment(const std::string& id, bool entered) {
+    if (!document_ || (entered ? hovered_comment_id_ == id : hovered_comment_id_ != id)) return;
+    hovered_comment_id_ = entered ? id : std::string();
+    RefreshWordCommentHighlight();
+  }
+
+  void ChangeReplyDraft(const std::string& id, const std::u16string& value) {
+    if (value.empty()) reply_drafts_.erase(id);
+    else reply_drafts_[id] = value;
+  }
+
+  void PostWordReply(const std::string& id) {
+    if (!document_ || !document_->snapshot || busy_ || saving_ || close_pending_ || script_running_ ||
+        document_->original_preview.has_value() || selected_comment_id_ != id) return;
+    const auto draft = reply_drafts_.find(id);
+    const auto thread = document_->word_comments.find(id);
+    if (draft == reply_drafts_.end() || base::TrimWhitespace(draft->second, base::TRIM_ALL).empty() ||
+        thread == document_->word_comments.end() || thread->second->empty() ||
+        !thread->second->front().can_reply || thread->second->front().resolved) return;
+    DocumentEdits action;
+    action.comment_reply.emplace(id, draft->second);
+    pending_reply_ = id;
+    ApplyPackageAction(std::move(action), IDS_CROFFICE_REPLY_FAILED);
+    ScheduleWordViewport();
+  }
+
+  bool CanChangeComment(const std::shared_ptr<const PackageData>& snapshot) const {
+    return document_ && snapshot && document_->snapshot == snapshot && IsDrawn() &&
+           !document_->original_preview.has_value() && !document_->filling_forms &&
+           !busy_ && !saving_ && !close_pending_ && !script_running_;
+  }
+
+  void CommitComment(std::shared_ptr<const PackageData> snapshot, DocumentEdits action) {
+    if (CanChangeComment(snapshot) && !action.empty())
+      ApplyPackageAction(std::move(action), IDS_CROFFICE_COMMENT_UPDATE_FAILED);
+  }
+
+  void EditCommentText(std::shared_ptr<const PackageData> snapshot, const std::string& id, bool author) {
+    if (!CanChangeComment(snapshot) || !document_->word_comments.contains(id)) return;
+    const auto& root = document_->word_comments.at(id)->front();
+    if (!root.can_set_author) return;
+    const auto title = GetStringUTF16(author ? IDS_CROFFICE_EDIT_COMMENT_AUTHOR : IDS_CROFFICE_EDIT_COMMENT_TEXT);
+    const auto& original = author ? root.author : root.text;
+    std::unique_ptr<views::Textfield> field;
+    if (author) field = std::make_unique<views::Textfield>();
+    else field = std::make_unique<views::Textarea>();
+    field->SetText(original);
+    field->SetPreferredSize(gfx::Size(380, author ? field->GetPreferredSize().height() : 120));
+    field->GetViewAccessibility().SetName(title);
+    auto tracker = std::make_unique<views::ViewTracker>(field.get());
+    ui::DialogModel::Builder dialog;
+    dialog.SetTitle(title);
+    dialog.AddCustomField(std::make_unique<views::BubbleDialogModelHost::CustomView>(
+        std::move(field), views::BubbleDialogModelHost::FieldType::kControl, tracker->view()), kCommentEditValue);
+    dialog.SetInitiallyFocusedField(kCommentEditValue);
+    dialog.AddOkButton(base::BindRepeating([](base::WeakPtr<EditorView> editor, std::shared_ptr<const PackageData> source,
+        std::string key, bool by_author, std::u16string old_text, views::ViewTracker* input) {
+      if (!editor || !editor->CanChangeComment(source) || !input->view()) return true;
+      auto* control = static_cast<views::Textfield*>(input->view());
+      std::u16string value(control->GetText());
+      if (!by_author) {
+        base::ReplaceSubstringsAfterOffset(&value, 0, u"\r\n", u"\n");
+        std::ranges::replace(value, u'\r', u'\n');
+      }
+      if (base::TrimWhitespace(value, base::TRIM_ALL).empty() || std::ranges::any_of(value, [by_author](char16_t c) {
+            return (c < 0x20 && (by_author || c != u'\n')) || c == 0xfffe || c == 0xffff;
+          })) {
+        control->SetInvalid(true);
+        control->RequestFocus();
+        return false;
+      }
+      if (value == old_text) return true;
+      DocumentEdits action;
+      if (by_author) action.comment_authors[key] = std::move(value);
+      else action.comment_edits[key].text = std::move(value);
+      editor->CommitComment(source, std::move(action));
+      return true;
+    }, weak_.GetWeakPtr(), snapshot, id, author, original, base::Owned(std::move(tracker))));
+    dialog.AddCancelButton(base::DoNothing());
+    ShowDocumentDialog(GetWidget(), dialog.Build());
+  }
+
+  std::unique_ptr<WordCommentMenu> MakeWordCommentMenu(const std::string& id) {
+    return std::make_unique<WordCommentMenu>(document_->word_comments.at(id),
+        base::BindRepeating([](base::WeakPtr<EditorView> editor, std::shared_ptr<const PackageData> snapshot) {
+          return editor && editor->CanChangeComment(snapshot);
+        }, weak_.GetWeakPtr(), document_->snapshot),
+        base::BindRepeating(&EditorView::CommitComment, weak_.GetWeakPtr(), document_->snapshot),
+        base::BindRepeating(&EditorView::EditCommentText, weak_.GetWeakPtr(), document_->snapshot, id),
+        base::BindRepeating(&EditorView::SelectWordComment, weak_.GetWeakPtr(), id),
+        base::BindRepeating(&EditorView::ToggleCommentPreview, weak_.GetWeakPtr(), id));
+  }
+
+  void ToggleCommentPreview(const std::string& id) {
+    SelectWordComment(id);
+    expanded_comment_id_ = expanded_comment_id_ == id ? std::string() : id;
+    ScheduleWordViewport();
   }
 
   void FieldResultFocused() {
@@ -20699,11 +21328,167 @@ class EditorView : public OfficeEditor,
     UpdateControls();
   }
 
+  // Display-space gutter. Leave room for the text itself in narrow windows.
+  int WordCommentGutter(int viewport_width) const {
+    if (document_->comment_ranges.empty() || (!has_active_word_comments_ && selected_comment_id_.empty())) return 0;
+    const int room = viewport_width - DisplayLength(document_->paper_width);
+    if (fit_width_) return viewport_width >= 760 ? std::clamp(viewport_width / 5, 176, 272) : 44;
+    return room >= 176 ? std::min(room, 272) : 44;
+  }
+
+  int WordPaperLeft(int paper_width) const {
+    auto* canvas = scroll_->contents();
+    return std::max(0, (canvas->width() - DisplayLength(paper_width) -
+                        WordCommentGutter(scroll_->GetVisibleRect().width())) / 2);
+  }
+
+  std::vector<gfx::Rect> CommentPieceBounds(size_t page, const WordPiece& piece,
+                                           size_t first_run, size_t end_run) {
+    const gfx::Range offsets(BookmarkOffset({piece.block, first_run}), BookmarkOffset({piece.block, end_run}));
+    if (WordFieldAt(piece.block, page, std::max<size_t>(piece.text_start, offsets.start())))
+      return EditRects(page, piece, offsets);
+    auto* sheet = live_pages_.at(page).get();
+    auto* view = sheet->GetViewByID(static_cast<int>(piece.block + 1));
+    std::vector<gfx::Rect> boxes;
+    if (auto* text = views::AsViewClass<PageText>(view)) boxes = text->CommentBounds(first_run, end_run);
+    else if (auto* text_view = views::AsViewClass<InlineParagraphView>(view))
+      boxes = text_view->CommentBounds(first_run, end_run);
+    const auto clip = views::View::ConvertRectToTarget(sheet, scroll_->contents(), piece.bounds);
+    for (auto& box : boxes) {
+      box = views::View::ConvertRectToTarget(view, scroll_->contents(), box);
+      box.Intersect(clip);
+    }
+    std::erase_if(boxes, [](const gfx::Rect& box) { return box.IsEmpty(); });
+    return boxes;
+  }
+
+  void PositionWordComments(WordReviewCanvas* canvas, const gfx::Rect& visible) {
+    if (document_->word_comments.empty()) return;
+    const size_t visible_first = PageAt(visible.y());
+    const size_t visible_last = PageAt(visible.bottom());
+    struct Anchor {
+      std::string id;
+      size_t block, run;
+      int top, paper_right;
+      std::optional<gfx::Point> endpoint;
+    };
+    std::vector<Anchor> anchors;
+    canvas->text_hits.clear();
+    for (const auto& [id, thread] : document_->word_comments) {
+      const auto found = document_->comment_ranges.find(id);
+      if (thread->empty() || found == document_->comment_ranges.end() ||
+          (thread->front().resolved && id != selected_comment_id_)) continue;
+      const auto& range = found->second;
+      if (!range.start && !range.end) continue;
+      const Bookmark start = range.start ? *range.start : *range.end;
+      const Bookmark finish = range.end ? *range.end : start;
+      const size_t block = document_->BookmarkBlock(start);
+      if (block >= locations_.size() || locations_[block].empty()) continue;
+      const size_t offset = BookmarkOffset({block, start.first_run});
+      const size_t page = PageForBlock(block, offset);
+      const auto& layout = pages_[page];
+      const auto at = std::ranges::find_if(layout.pieces, [&](const WordPiece& piece) {
+        return piece.block == block && !piece.repeated && piece.text_start <= offset &&
+               piece.first_character <= offset && offset <= piece.text_end;
+      });
+      if (at == layout.pieces.end()) continue;
+      const int paper_width = document_->word_sections[layout.section].paper_width;
+      int line_y = 0;
+      const auto& lines = metrics_[block].lines;
+      auto after = std::ranges::upper_bound(lines, offset, {}, &WordLine::start);
+      if (after - lines.begin() >= 2) line_y = std::prev(after, 2)->bottom;
+      const int local_y = at->bounds.y() + std::clamp(line_y - at->source_y, 0, at->bounds.height());
+      auto& anchor = anchors.emplace_back(Anchor{id, block, start.first_run,
+          DisplayLength(layout.top + local_y - layout.display_inset),
+          WordPaperLeft(paper_width) + DisplayLength(paper_width), {}});
+      const size_t last_block = document_->BookmarkBlock(finish);
+      const size_t last_page = last_block < locations_.size() && !locations_[last_block].empty() ?
+          PageForBlock(last_block, BookmarkOffset({last_block, finish.first_run})) : pages_.size() - 1;
+      const size_t end_page = std::min(last_page, visible_last);
+      for (auto live = live_pages_.lower_bound(std::max(page, visible_first));
+           live != live_pages_.end() && live->first <= end_page; ++live) {
+        for (const auto& piece : pages_[live->first].pieces) {
+          if (piece.repeated || piece.block < block || piece.block > last_block) continue;
+          for (auto box : CommentPieceBounds(live->first, piece, piece.block == block ? start.first_run : 0,
+                                             piece.block == last_block ? finish.first_run : SIZE_MAX)) {
+            if (live->first == page && !anchor.endpoint)
+              anchor.endpoint = gfx::Point(box.right(), box.CenterPoint().y());
+            box.Intersect(visible);
+            if (!box.IsEmpty()) canvas->text_hits.emplace_back(box, id);
+          }
+        }
+      }
+    }
+    // Stable document coordinates keep stacked cards in place as pages are recycled.
+    std::ranges::sort(anchors, [](const Anchor& a, const Anchor& b) {
+      return std::tie(a.top, a.block, a.run, a.id) < std::tie(b.top, b.block, b.run, b.id);
+    });
+    int bottom = 0;
+    bool connected = false;
+    std::set<std::string> shown;
+    for (const auto& anchor : anchors) {
+      int x = anchor.paper_right + 6;
+      const int available = canvas->width() - x - 6;
+      const bool selected = anchor.id == selected_comment_id_;
+      const bool full = available >= 150 || selected;
+      int width = available >= 150 ? std::min(available, 260) : 32;
+      if (selected && width == 32) {
+        width = std::clamp(visible.width() - 12, 80, 240);
+        x = std::max(visible.x(), std::min(x, visible.right() - width - 6));
+      }
+      const auto& thread = *document_->word_comments.at(anchor.id);
+      const bool editable = thread.front().can_reply && !thread.front().resolved && !document_->original_preview.has_value();
+      const bool expanded = selected && expanded_comment_id_ == anchor.id;
+      int height = expanded ? WordCommentCard::kExpandedHeight : full ? WordCommentCard::kPreviewHeight : 32;
+      if (selected && thread.size() > 1) height += WordCommentCard::kRepliesHeight;
+      if (selected && editable) height += WordCommentCard::kComposerHeight;
+      const gfx::Rect card(x, std::max(bottom + 8, anchor.top), width, height);
+      bottom = card.bottom();
+      if (anchor.id == HighlightedCommentId() && anchor.endpoint) {
+        canvas->connector->Connect(*anchor.endpoint, gfx::Point(x, card.y() + 16), visible);
+        connected = true;
+      }
+      // Keep the active text input (including its IME composition) alive during scrolling.
+      auto previous = canvas->cards.find(anchor.id);
+      if (!visible.Intersects(card) && !(selected && previous != canvas->cards.end() &&
+          previous->second->Contains(GetFocusManager()->GetFocusedView()))) continue;
+      shown.insert(anchor.id);
+      auto& view = canvas->cards[anchor.id];
+      if (!view) view = canvas->AddChildView(std::make_unique<WordCommentCard>(
+          thread,
+          base::BindRepeating(&EditorView::SelectWordComment, weak_.GetWeakPtr(), anchor.id),
+          MakeWordCommentMenu(anchor.id),
+          base::BindRepeating(&EditorView::HoverWordComment, weak_.GetWeakPtr(), anchor.id),
+          base::BindRepeating(&EditorView::ChangeReplyDraft, weak_.GetWeakPtr(), anchor.id),
+          base::BindRepeating(&EditorView::PostWordReply, weak_.GetWeakPtr(), anchor.id)));
+      const auto draft = reply_drafts_.find(anchor.id);
+      view->Place(card, selected, expanded, thread, editable, draft == reply_drafts_.end() ? std::u16string_view() : std::u16string_view(draft->second),
+                  pending_reply_ == anchor.id);
+    }
+    if (!connected) canvas->connector->SetVisible(false);
+    for (auto it = canvas->cards.begin(); it != canvas->cards.end();) {
+      if (shown.contains(it->first)) { ++it; continue; }
+      HoverWordComment(it->first, false);
+      auto* view = it->second.get();
+      it = canvas->cards.erase(it);
+      canvas->RemoveChildViewT(view);
+    }
+    const int extent = bottom ? bottom + 8 : 0;
+    if (canvas->comments_bottom != extent) {
+      canvas->comments_bottom = extent;
+      SetWordCanvasSize();
+    }
+  }
+
   void SetWordCanvasSize() {
     const auto& last = pages_.back();
     int height = base::ClampAdd(last.top, last.display_height, document_->hide_word_page_space ? 1 : kPageGap);
-    scroll_->contents()->SetPreferredSize(gfx::Size(DisplayLength(document_->paper_width),
-                                                    DisplayLength(height)));
+    auto* canvas = views::AsViewClass<WordReviewCanvas>(scroll_->contents());
+    if (!canvas) return;
+    const int gutter = WordCommentGutter(scroll_->GetVisibleRect().width());
+    const gfx::Size size(base::ClampAdd(DisplayLength(document_->paper_width), gutter),
+                         std::max(DisplayLength(height), canvas->comments_bottom));
+    if (canvas->GetPreferredSize() != size) canvas->SetPreferredSize(size);
   }
 
   using Sheets = std::map<size_t, raw_ptr<WordPageView>>;
@@ -20739,7 +21524,7 @@ class EditorView : public OfficeEditor,
     }
     const auto& page = pages_[index];
     const int paper_width = document_->word_sections[page.section].paper_width;
-    const int left = (canvas->width() - DisplayLength(paper_width)) / 2;
+    const int left = WordPaperLeft(paper_width);
     views::View* surface = it->second;
     int height = page.height;
     if (document_->hide_word_page_space) {
@@ -20839,18 +21624,9 @@ class EditorView : public OfficeEditor,
     if (!document_ || document_->format != "docx" || pages_.empty() || !scroll_->contents()) return;
     gfx::Rect visible = scroll_->GetVisibleRect();
     if (visible.IsEmpty()) return;
-    const int paper_width = std::max(1, visible.width() - 2 * kPageGap);
-    double scale = manual_scale_;
-    const auto& section = document_->word_sections[pages_.front().section];
-    const bool text_fit = fit_width_ && use_opening_zoom_ && document_->word_zoom_mode == "textFit";
-    if (fit_width_) {
-      const int width = text_fit ? section.paper_width - section.margin_left - section.margin_right : document_->paper_width;
-      scale = double(paper_width) / std::max(1, width);
-      if (use_opening_zoom_ && document_->word_zoom_mode == "fullPage")
-        scale = std::min(scale, double(std::max(1, visible.height() - 2 * kPageGap)) / section.paper_height);
-    }
-    if (scale != view_scale_ || (text_fit && align_opening_text_)) {
-      align_opening_text_ = false;
+    const int paper_width = std::max(1, visible.width() - 2 * kPageGap - WordCommentGutter(visible.width()));
+    const double scale = fit_width_ ? double(paper_width) / std::max(1, document_->paper_width) : manual_scale_;
+    if (scale != view_scale_) {
       auto* canvas = scroll_->contents();
       auto* field = ActiveField();
       std::optional<gfx::Vector2d> caret_offset;
@@ -20876,16 +21652,13 @@ class EditorView : public OfficeEditor,
         offset = gfx::PointF(field->CaretInCanvas(canvas).origin() - *caret_offset);
       }
       const auto viewport = scroll_->GetVisibleRect();
-      if (text_fit && !caret_offset) {
-        const int left = (canvas->width() - DisplayLength(section.paper_width)) / 2;
-        offset.set_x(left + DisplayLength(section.margin_left) - kPageGap);
-      }
       offset.SetToMax(gfx::PointF());
       offset.SetToMin(gfx::PointF(std::max(0, canvas->width() - viewport.width()),
                                   std::max(0, canvas->height() - viewport.height())));
       scroll_->ScrollToOffset(offset);
       visible = scroll_->GetVisibleRect();
     }
+    SetWordCanvasSize();
     const size_t current = CurrentWordPage(visible);
     const bool needs_format_target = !active_ && !live_pages_.contains(current);
     const size_t first = PageAt(visible.y());
@@ -20911,6 +21684,7 @@ class EditorView : public OfficeEditor,
     for (size_t i = first; i <= last; ++i) EnsureWordPage(i);
     if (begin < first) EnsureWordPage(begin);
     if (last + 1 < end) EnsureWordPage(last + 1);
+    if (auto* review = views::AsViewClass<WordReviewCanvas>(scroll_->contents())) PositionWordComments(review, visible);
     if (page_ != current) {
       page_ = current;
       UpdatePosition();
@@ -20947,8 +21721,7 @@ class EditorView : public OfficeEditor,
     fields_.clear();
     live_pages_.clear();
     if (document_->format == "docx") {
-      auto canvas = std::make_unique<views::View>();
-      canvas->SetUseDefaultFillLayout(false);
+      auto canvas = std::make_unique<WordReviewCanvas>(base::BindRepeating(&EditorView::SelectWordComment, weak_.GetWeakPtr()));
       scroll_->SetContents(std::move(canvas));
       SetWordCanvasSize();
       if (word_offset) RestoreWordScrollOffset(*word_offset);
@@ -21663,6 +22436,24 @@ class EditorView : public OfficeEditor,
     dialog.AddCancelButton(base::DoNothing());
     ShowDocumentDialog(GetWidget(), dialog.Build());
   }
+  void ReplyUpdated(DocumentEdits::CommentReply submitted, std::unique_ptr<OfficeDocument> next) {
+    auto publish = base::BindOnce(&EditorView::PublishReply, weak_.GetWeakPtr(), std::move(submitted));
+    if (next && next->snapshot && IsDrawn() && scroll_->contents()) {
+      next->path = document_->path;
+      StartPreparingWordViewport(std::move(next), std::move(publish));
+    } else std::move(publish).Run(nullptr, std::move(next));
+  }
+
+  void PublishReply(DocumentEdits::CommentReply submitted, std::unique_ptr<PreparedWordViewport> prepared,
+                    std::unique_ptr<OfficeDocument> next) {
+    const auto draft = reply_drafts_.find(submitted.parent_id);
+    if (next && next->snapshot && draft != reply_drafts_.end() && draft->second == submitted.text)
+      reply_drafts_.erase(draft);
+    pending_reply_.clear();
+    ScheduleWordViewport();
+    ContentsUpdated(IDS_CROFFICE_REPLY_FAILED, {}, {}, false, std::move(prepared), std::move(next));
+  }
+
   void ApplyPackageAction(DocumentEdits action, int failure, std::optional<Cursor> restore = {}) {
     const auto chapter = action.move_chapter;
     const bool reordered_slides = action.slide_action &&
@@ -21674,6 +22465,8 @@ class EditorView : public OfficeEditor,
     ++script_epoch_;
     UpdateControls();
     auto done = base::BindOnce(&EditorView::ContentsUpdated, weak_.GetWeakPtr(), failure, restore, chapter, reordered_slides, nullptr);
+    if (action.comment_reply)
+      done = base::BindOnce(&EditorView::ReplyUpdated, weak_.GetWeakPtr(), *action.comment_reply);
     if (!action.slide_transform_edits.empty()) {
       done = base::BindOnce([](base::WeakPtr<EditorView> editor, int shape, size_t page, decltype(done) finish,
                                std::unique_ptr<OfficeDocument> next) {
@@ -23216,7 +24009,7 @@ class EditorView : public OfficeEditor,
           timing.id, std::move(rows), scroll_->CurrentOffset(), last,
           target.cursor.block < document_->blocks.size() ? std::optional(target.cursor) : std::nullopt});
     }
-    if (result.refresh_character_styles || !result.added_bookmarks.empty() || !result.word_body_edits.empty() || !result.revision_decisions.empty() || !result.word_table_resizes.empty() || !result.form_values.empty() || !result.comment_resolutions.empty() || !result.chapter_moves.empty() || result.refresh_toc || !result.paragraph_styles.empty() || !result.story_styles.empty()) {
+    if (!result.word_note_edits.empty() || result.refresh_character_styles || !result.added_comments.empty() || !result.added_bookmarks.empty() || !result.word_body_edits.empty() || !result.revision_decisions.empty() || !result.word_table_resizes.empty() || !result.form_values.empty() || !result.comment_resolutions.empty() || !result.comment_authors.empty() || !result.comment_edits.empty() || !result.chapter_moves.empty() || result.refresh_toc || !result.paragraph_styles.empty() || !result.story_styles.empty()) {
       CommitWordPackageScript(target, std::move(result), start);
       return;
     }
@@ -23245,8 +24038,12 @@ class EditorView : public OfficeEditor,
     styles.revision_decisions = std::move(result.revision_decisions);
     styles.word_table_resizes = std::move(result.word_table_resizes);
     styles.word_body_edits = std::move(result.word_body_edits);
+    styles.added_comments = std::move(result.added_comments);
     styles.added_bookmarks = std::move(result.added_bookmarks);
     styles.comment_resolutions = std::move(result.comment_resolutions);
+    styles.comment_authors = std::move(result.comment_authors);
+    styles.word_note_edits = std::move(result.word_note_edits);
+    styles.comment_edits = std::move(result.comment_edits);
     const bool other_edits = !result.paragraphs.empty() || !result.word_edits.pages.empty() ||
         !result.word_edits.inserted.empty() || !result.word_edits.stories.parts.empty() ||
         !result.word_edits.stories.bindings.empty() || result.word_edits.stories.enable_even_headers;
@@ -24014,13 +24811,14 @@ class EditorView : public OfficeEditor,
   std::string active_slide_view_;
   std::optional<std::string> selected_slide_view_, saved_slide_view_;
   bool show_pane_ = false;
-  bool use_opening_zoom_ = true, align_opening_text_ = false;
   bool fit_width_ = true;
   bool fit_slide_ = false;
   std::optional<DocumentEdits::WorkbookTabs> saved_workbook_tabs_;
   std::optional<size_t> selected_sheet_tab_;
-  size_t comment_epoch_ = 0;
   std::optional<std::pair<Bookmark, Bookmark>> selected_comment_;
+  std::string selected_comment_id_, hovered_comment_id_, pending_reply_, expanded_comment_id_;
+  bool has_active_word_comments_ = false;
+  std::map<std::string, std::u16string> reply_drafts_;
   std::optional<size_t> pending_first_tab_;
   bool reveal_sheet_tab_ = false;
   raw_ptr<views::ScrollView> sheet_tab_scroll_;

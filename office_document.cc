@@ -7,6 +7,7 @@
 #include <iterator>
 #include <numbers>
 #include "ui/gfx/text_utils.h"
+#include "ui/gfx/text_elider.h"
 #include "ui/gfx/font_list.h"
 #include "base/no_destructor.h"
 #include "third_party/re2/src/re2/re2.h"
@@ -33,6 +34,15 @@
 #endif
 
 namespace croffice {
+
+bool OfficeDocument::CanEditSheetNote(size_t sheet, CellAddress address) const {
+  if (opening_viewport || sheet >= sheet_locked.size() || sheet_locked[sheet] ||
+      sheet >= worksheet_styles.size() || worksheet_styles[sheet].protected_contents) return false;
+  const auto& notes = worksheet_styles[sheet].notes;
+  const auto found = notes.find(address);
+  return found != notes.end() && !found->second.thread;
+}
+
 gfx::Rect WordTablePosition::Bounds(const WordSection& section, int64_t page, gfx::Rect column, int anchor, gfx::Size size) const {
   FloatingPicture position;
   position.horizontal = {horizontal.empty() ? "text" : horizontal, x_align, x_align.empty() ? x : 0};
@@ -266,6 +276,14 @@ std::u16string BulletNumber(int value, const std::string& type) {
 }
 
 }  // namespace
+
+int InlinePicture::BlurOutset() const {
+  float extent = 0;
+  for (const auto& effect : color_effects)
+    if (const auto* blur = std::get_if<Blur>(&effect))
+      extent = blur->grow ? std::min(4096.f, extent + 1.5f * blur->radius) : 0;
+  return base::ClampCeil(extent);
+}
 
 std::u16string WordNumber(int64_t number, std::string_view format, const std::string& language) {
   if (format == "ordinal") {
@@ -1012,42 +1030,58 @@ std::u16string Run::ReferenceSlice(std::u16string_view value) const {
   return std::u16string(value.substr(begin, end == *text_reference ? value.npos : boundary(end) - begin));
 }
 
+SlideObjectAnimation::SlideObjectAnimation() = default;
+SlideObjectAnimation::SlideObjectAnimation(const SlideObjectAnimation&) = default;
+SlideObjectAnimation& SlideObjectAnimation::operator=(const SlideObjectAnimation&) = default;
+SlideObjectAnimation::~SlideObjectAnimation() = default;
+
+bool SlideTransitionSettings::CanSetType(std::string_view name) {
+  constexpr std::string_view types[] = {"none", "fade", "push", "wipe", "split", "cut", "cover", "pull", "wheel",
+      "blinds", "checker", "dissolve", "strips", "randomBar", "plus", "zoom", "circle", "diamond", "wedge", "morph"};
+  return std::ranges::contains(types, name);
+}
+
+std::u16string WordStatistics::ParagraphText(const Block& paragraph) {
+  if (paragraph.merge_anchor) return {};
+  std::u16string text;
+  for (const auto& run : paragraph.runs) {
+    if (run.hidden || run.footnote_mark || run.endnote_mark || run.footnote_id >= 0 || run.endnote_id >= 0) continue;
+    if (run.property_result && (run.property_result->word_count || run.property_result->character_count)) {
+      if (run.field_code == "NUMWORDS" || run.field_code == "NUMCHARS") text += u"0";
+    } else if (run.assigned_reference) text += run.ReferenceSlice(*run.assigned_reference);
+    else text += run.sequence_result.value_or(run.text);
+  }
+  return text;
+}
+
+void WordStatistics::AddText(std::u16string_view text) {
+  if (text.empty()) return;
+  for (int32_t i = 0; i < static_cast<int32_t>(text.size());) {
+    UChar32 cp;
+    U16_NEXT(text, i, static_cast<int32_t>(text.size()), cp);
+    if (!u_iscntrl(cp)) {
+      ++with_spaces;
+      if (!u_isUWhiteSpace(cp)) ++characters;
+    }
+  }
+  base::i18n::BreakIterator iterator(text, base::i18n::BreakIterator::BREAK_WORD);
+  if (!iterator.Init()) return;
+  while (iterator.Advance()) {
+    if (!iterator.IsWord()) continue;
+    const auto token = iterator.GetString();
+    size_t east_asian = 0;
+    for (int32_t i = 0; i < static_cast<int32_t>(token.size());) {
+      UChar32 cp;
+      U16_NEXT(token, i, static_cast<int32_t>(token.size()), cp);
+      if (u_hasBinaryProperty(cp, UCHAR_IDEOGRAPHIC) || (cp >= 0x3041 && cp <= 0x30ff)) ++east_asian;
+    }
+    words += std::max<size_t>(1, east_asian);
+  }
+}
+
 WordStatistics OfficeDocument::CountWordStatistics(bool include_notes) const {
   WordStatistics counts;
-  auto count = [&](const Block& paragraph) {
-    if (paragraph.merge_anchor) return;
-    std::u16string text;
-    for (const auto& run : paragraph.runs) {
-      if (run.hidden || run.footnote_mark || run.endnote_mark || run.footnote_id >= 0 || run.endnote_id >= 0) continue;
-      if (run.property_result && (run.property_result->word_count || run.property_result->character_count)) {
-        if (run.field_code == "NUMWORDS" || run.field_code == "NUMCHARS") text += u"0";
-      } else if (run.assigned_reference) text += run.ReferenceSlice(*run.assigned_reference);
-      else text += run.sequence_result.value_or(run.text);
-    }
-    {
-      for (int32_t i = 0; i < static_cast<int32_t>(text.size());) {
-        UChar32 cp;
-        U16_NEXT(text, i, static_cast<int32_t>(text.size()), cp);
-        if (!u_iscntrl(cp)) {
-          ++counts.with_spaces;
-          if (!u_isUWhiteSpace(cp)) ++counts.characters;
-        }
-      }
-    }
-    base::i18n::BreakIterator words(text, base::i18n::BreakIterator::BREAK_WORD);
-    if (!words.Init()) return;
-    while (words.Advance()) {
-      if (!words.IsWord()) continue;
-      const auto token = words.GetString();
-      size_t east_asian = 0;
-      for (int32_t i = 0; i < static_cast<int32_t>(token.size());) {
-        UChar32 cp;
-        U16_NEXT(token, i, static_cast<int32_t>(token.size()), cp);
-        if (u_hasBinaryProperty(cp, UCHAR_IDEOGRAPHIC) || (cp >= 0x3041 && cp <= 0x30ff)) ++east_asian;
-      }
-      counts.words += std::max<size_t>(1, east_asian);
-    }
-  };
+  auto count = [&](const Block& paragraph) { counts.AddText(WordStatistics::ParagraphText(paragraph)); };
   for (const auto& block : blocks) if (!block.endnote_paragraph || include_notes) count(block);
   if (include_notes) {
     for (const auto& [id, range] : footnote_ranges)
@@ -3327,6 +3361,61 @@ double OfficeDocument::ColumnWidthForText(std::u16string_view text, const gfx::F
     text.remove_prefix(end + 1);
   }
   return std::ceil((pixels + 5.) * 256 / digit) / 256;
+}
+
+bool OfficeDocument::AutoFitRows(size_t sheet, CellRange range, double maximum,
+                                 base::FunctionRef<std::u16string(const Block&)> display,
+                                 std::map<SheetTrack, double>& sizes) const {
+  if (opening_viewport || !range.IsValid() || !std::isfinite(maximum) || maximum <= 0 || maximum > 409.5 ||
+      !CanResizeTrack({sheet, SheetAxis::kRow, range.first.row})) return false;
+  const auto& styles = worksheet_styles.at(sheet);
+  const int digit = SheetDigitWidth();
+  std::map<size_t, gfx::FontList> fonts;
+  std::map<int, double> heights;
+  if (!VisitStoredSheetCells(sheet, range, [&](const Block& cell) {
+        const CellAddress at{cell.row, cell.column};
+        if (styles.Hidden(at) || styles.filtered_rows.contains(cell.row) || styles.MergeAt(at)) return true;
+        const auto text = display(cell);
+        if (text.empty()) return true;
+        auto& tallest = heights[cell.row];
+        if (tallest >= maximum) return true;
+        auto font = fonts.find(cell.cell_style);
+        if (font == fonts.end()) font = fonts.emplace(cell.cell_style, SheetCellFont(cell.cell_style)).first;
+        const auto& style = cell_styles.at(cell.cell_style);
+        const int line = std::max(1, font->second.GetHeight());
+        double points;
+        if (style.stacked_text) {
+          points = style.StackedHeight(text, normal_font_points, line * .75);
+        } else {
+          const auto column = styles.column_widths.lower_bound(cell.column);
+          double width = column != styles.column_widths.end() && column->second.first <= cell.column ?
+              column->second.second : styles.default_column_width.value_or(styles.base_column_width + 5. / digit);
+          if (auto it = styles.auto_widths.find(cell.column); it != styles.auto_widths.end()) width = it->second;
+          if (auto it = styles.resized_columns.find(cell.column); it != styles.resized_columns.end()) width = it->second;
+          if (auto it = sizes.find({sheet, SheetAxis::kColumn, cell.column}); it != sizes.end()) width = it->second;
+          const auto table = styles.TableStyleAt(at);
+          const bool wrap = style.explicit_wrap ? style.wrap_text : table.wrap.value_or(style.wrap_text);
+          const bool indent = style.horizontal == "left" || style.horizontal == "right" || style.horizontal == "distributed";
+          const int inset = indent ? base::ClampRound(style.indent * 3 * gfx::GetStringWidthF(u" ", font->second)) : 0;
+          const int pixels = std::max(1, static_cast<int>((256 * width + 128 / digit) * digit / 256) - 5 - inset);
+          std::u16string_view rest(text);
+          size_t count = 0;
+          for (;;) {
+            const auto end = rest.find_first_of(u"\r\n");
+            std::vector<std::u16string> lines;
+            if (wrap && end != 0)
+              gfx::ElideRectangleText(rest.substr(0, end), font->second, pixels, 550 + line, gfx::WRAP_LONG_WORDS, &lines);
+            count += std::max<size_t>(1, lines.size());
+            if (end == rest.npos || count * line * .75 >= maximum) break;
+            rest.remove_prefix(end + (rest.substr(end).starts_with(u"\r\n") ? 2 : 1));
+          }
+          points = (count * line + 2) * .75;
+        }
+        tallest = std::max(tallest, std::min(maximum, points));
+        return true;
+      })) return false;
+  for (const auto& [row, height] : heights) sizes[{sheet, SheetAxis::kRow, row}] = height;
+  return true;
 }
 
 bool OfficeDocument::AutoFitColumns(size_t sheet, CellRange range, double maximum,

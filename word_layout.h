@@ -177,6 +177,7 @@ class WordInlineLayout {
                    int first_indent, WordMetrics& metrics);
   ~WordInlineLayout();
   gfx::Range RunBytes(size_t first, size_t end) const;
+  std::vector<gfx::Rect> RangeBounds(gfx::Range bytes) const;
   size_t CaretAt(gfx::Point point) const;
   int LinkAt(gfx::Point point) const;
   std::u16string SelectedText(gfx::Range bytes) const;

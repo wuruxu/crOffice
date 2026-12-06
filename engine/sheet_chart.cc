@@ -40,16 +40,16 @@ Node* Foreign(Node* parent, std::string tag, const std::string& uri, Node* befor
   return parent->Insert(std::move(child), before);
 }
 
-std::string NewPart(Package& pkg, const std::string& directory_of, std::string_view stem) {
+std::string NewPart(Package& pkg, const std::string& directory_of, std::string_view stem, std::string_view extension) {
   const auto dir = directory_of.substr(0, directory_of.rfind('/') + 1);
   for (unsigned i = 1;; ++i) {
-    auto path = dir + std::string(stem) + base::NumberToString(i) + ".xml";
+    auto path = dir + std::string(stem) + base::NumberToString(i) + std::string(extension);
     if (pkg.FindPart(path).empty()) return path;
   }
 }
 
 bool LinkPart(Model& model, const std::string& owner, Node* reference, const std::string& rel_ns,
-              const std::string& role, const std::string& target, std::string_view attribute) {
+              const std::string& role, const std::string& target, std::string_view attribute, bool external) {
   auto& pkg = *model.package;
   Relationships links;
   if (!pkg.ReadLinks(owner, links)) return false;
@@ -59,6 +59,7 @@ bool LinkPart(Model& model, const std::string& owner, Node* reference, const std
     path = owner.substr(0, pos) + "_rels/" + owner.substr(pos) + ".rels";
     if (!pkg.AddPart(path, std::string("<Relationships xmlns=\"") + kRels + "\"/>",
                      "application/vnd.openxmlformats-package.relationships+xml")) return false;
+    model.modified.insert("[Content_Types].xml");
   }
   auto* root = pkg.Part(path);
   if (!root) return false;
@@ -68,7 +69,8 @@ bool LinkPart(Model& model, const std::string& owner, Node* reference, const std
   auto* rel = root->Add("Relationship");
   rel->SetAttr("Id", id);
   rel->SetAttr("Type", rel_ns + "/" + role);
-  rel->SetAttr("Target", "/" + target);
+  rel->SetAttr("Target", external ? target : "/" + target);
+  if (external) rel->SetAttr("TargetMode", "External");
   if (reference) {
     const std::string prefix = reference->name.starts_with("r:") ? "officeRel" : "r";
     reference->SetAttr("xmlns:" + prefix, rel_ns, kXmlns);
@@ -89,7 +91,7 @@ std::string LinkedPart(Package& pkg, const std::string& owner, Node* ref, const 
 // several chart frames (or two worksheets sharing a drawing) is edited.
 std::string CopyPeer(Model& model, const std::string& source, const std::string& stem) {
   auto& pkg = *model.package;
-  const auto dest = NewPart(pkg, source, stem);
+  const auto dest = NewPart(pkg, source, stem, pkg.Type(source) == "application/vnd.openxmlformats-officedocument.vmlDrawing" ? ".vml" : ".xml");
   if (!pkg.Part(source) || !pkg.AddPart(dest, pkg.xml.at(source)->Serialize(), pkg.Type(source))) return {};
   model.modified.insert(dest);
   model.modified.insert("[Content_Types].xml");

@@ -26,6 +26,11 @@
     pending.push({edit, at, receive});
   }
 
+  function checkCommentAuthor(author) {
+    if (typeof author !== "string" || !author.trim() || /[\x00-\x1f\ufffe\uffff]/u.test(author))
+      throw new TypeError("Supply a nonempty, single-line comment author.");
+  }
+
   function replace(scope, needle, replacement, options = {}) {
     return replacementResult({op: "replaceAll", scope, needle, replacement, options: {...options}});
   }
@@ -89,6 +94,51 @@
     return Object.freeze({name, getRanges: () => call({op: "bookmarkRanges", name}).map(range)});
   }
 
+  /** @param {() => string} id @returns {WordCommentHandle} */
+  function commentHandle(id) {
+    return Object.freeze({
+      get id() { return id(); },
+      getAnchorRanges: () => call({op: "commentAnchorRanges", id: id()}).map(range),
+      delete() { queue({op: "deleteComment", get id() { return id(); }}); },
+      setText(text) {
+        if (typeof text !== "string" || !text.trim()) throw new TypeError("Supply nonempty comment text.");
+        queue({op: "setCommentText", get id() { return id(); }, text});
+      },
+      setFormat(format) {
+        if (!format || typeof format !== "object" || Array.isArray(format) || !Object.keys(format).length ||
+            Object.keys(format).some(key => !["bold", "color"].includes(key)) ||
+            ("bold" in format && typeof format.bold !== "boolean") ||
+            ("color" in format && (typeof format.color !== "string" || !/^#[0-9a-f]{6}$/i.test(format.color))))
+          throw new TypeError("Set bold or a #RRGGBB comment color.");
+        queue({op: "formatComment", get id() { return id(); }, bold: format.bold, color: format.color});
+      },
+      /** @param {string} text @param {{author?:string}=} options */
+      reply(text, options = {}) {
+        if (typeof text !== "string" || !text.trim()) throw new TypeError("Supply nonempty reply text.");
+        if (!options || typeof options !== "object" || Array.isArray(options) ||
+            Object.keys(options).some(key => key !== "author")) throw new TypeError("Expected reply author options.");
+        if ("author" in options) checkCommentAuthor(options.author);
+        queue({op: "replyToComment", get id() { return id(); }, text, author: options.author});
+      },
+      setAuthor(author) {
+        checkCommentAuthor(author);
+        queue({op: "setCommentAuthor", get id() { return id(); }, author});
+      },
+    });
+  }
+
+  function wordNotes(kind) {
+    const notes = new Map();
+    for (const {id, index, text, canEdit} of call({op: "wordNotes", kind})) {
+      if (!notes.has(id)) notes.set(id, []);
+      notes.get(id).push(Object.freeze({index, text, canEdit, setText(value) {
+        if (typeof value !== "string") throw new TypeError("Expected note paragraph text.");
+        queue({op: "setWordNoteParagraph", kind, id, index, text: value});
+      }}));
+    }
+    return Array.from(notes, ([id, paragraphs]) => Object.freeze({id, getParagraphs: () => paragraphs.slice()}));
+  }
+
   /** @returns {WordRange} */
   function range(target) {
     const read = () => call({op: "read", ...target});
@@ -106,6 +156,21 @@
       ...search(target),
       get text() { return read().text; },
       set text(value) { queue({op: "replace", ...target, text: value}); },
+      addComment(text, format = {}) {
+        if (typeof text !== "string" || !text.trim()) throw new TypeError("Supply nonempty comment text.");
+        if (!format || typeof format !== "object" || Array.isArray(format) ||
+            Object.keys(format).some(key => key !== "bold" && key !== "color" && key !== "author") ||
+            ("bold" in format && typeof format.bold !== "boolean") ||
+            ("color" in format && (typeof format.color !== "string" || !/^#[0-9a-f]{6}$/i.test(format.color))))
+          throw new TypeError("Use a boolean bold value and a #RRGGBB comment color.");
+        if ("author" in format) checkCommentAuthor(format.author);
+        let created;
+        queue({op: "wordAddComment", ...target, text, format: {...format}}, id => { created = id; });
+        return commentHandle(() => {
+          if (created === undefined) throw new Error("Sync before reading a new comment.");
+          return created;
+        });
+      },
       addBookmark(name) {
         queue({op: "wordAddBookmark", ...target, name});
         return wordBookmark(name);
@@ -867,18 +932,37 @@
       getHeader: kind => story(index, true, kind),
       getFooter: kind => story(index, false, kind),
     }))),
-    /** @param {{resolved?: boolean}=} options */
-    getComments({resolved} = {}) {
+    /** @param {{resolved?: boolean, scope?: "document"|"page"|"selection", author?: string}=} options */
+    getComments(options = {}) {
+      if (!options || typeof options !== "object" || Array.isArray(options) ||
+          Object.keys(options).some(key => !["scope", "author", "resolved"].includes(key)))
+        throw new TypeError("Use scope, author or resolved to filter comments.");
+      const {scope = "document", author, resolved} = options;
+      if (!["document", "page", "selection"].includes(scope)) throw new TypeError("Unknown comment scope.");
+      if (author !== undefined && typeof author !== "string") throw new TypeError("Expected an author name.");
       if (resolved !== undefined && typeof resolved !== "boolean") throw new TypeError("Expected a boolean resolved filter.");
       const point = endpoint => Object.freeze({...endpoint, paragraph: paragraph(endpoint.paragraphId)});
-      return call({op: "comments", resolved}).map(thread => Object.freeze({...thread,
+      return call({op: "comments", scope, author, resolved}).map(thread => Object.freeze({...thread, ...commentHandle(() => thread.id),
         anchor: thread.anchor && Object.freeze({start: point(thread.anchor.start), end: point(thread.anchor.end)}),
+        replies: Object.freeze(thread.replies.map(reply => Object.freeze({...reply,
+          setText(text) {
+            if (typeof text !== "string" || !text.trim()) throw new TypeError("Supply nonempty reply text.");
+            queue({op: "setCommentReplyText", id: thread.id, replyId: reply.id, text});
+          },
+          delete() { queue({op: "deleteCommentReply", id: thread.id, replyId: reply.id}); },
+        }))),
         setResolved(value) {
           if (typeof value !== "boolean") throw new TypeError("Expected a boolean resolution.");
           queue({op: "resolveComment", id: thread.id, resolved: value});
         },
       }));
     },
+    getStatistics({includeNotes = false} = {}) {
+      if (typeof includeNotes !== "boolean") throw new TypeError("Expected a boolean includeNotes option.");
+      return Object.freeze(call({op: "wordStatistics", includeNotes}));
+    },
+    getFootnotes: () => wordNotes("footnote"),
+    getEndnotes: () => wordNotes("endnote"),
     getFormFields: () => call({op: "formFields"}).map(field => Object.freeze({...field,
       setValue(value) {
         if (typeof value !== "string" && typeof value !== "boolean") throw new TypeError("Expected a field value.");
@@ -1511,7 +1595,35 @@
           },
           getConditionalFormats: () => call({op: "excelConditionalFormats", ...target}),
           getHyperlinks: () => call({op: "excelHyperlinks", ...target}),
-          getNotes: () => call({op: "excelNotes", ...target}),
+          setHyperlink(link) {
+            if (!link || Object.keys(link).length !== 1 || !("location" in link || "url" in link))
+              throw new TypeError("Specify a worksheet location or URL.");
+            queue({op: "sheetSetHyperlink", ...target, location: link.location, url: link.url});
+          },
+          clearHyperlink: () => queue({op: "sheetClearHyperlink", ...target}),
+          autoFitRows({maxHeight = 409.5} = {}) {
+            if (!Number.isFinite(maxHeight) || maxHeight <= 0 || maxHeight > 409.5) throw new RangeError("Invalid maximum row height.");
+            queue({op: "autoFitRows", ...target, maxHeight});
+          },
+          addNote(text, {author = "crOffice"} = {}) {
+            if (typeof text !== "string") throw new TypeError("Expected note text.");
+            checkCommentAuthor(author);
+            queue({op: "addExcelNote", ...target, text, author});
+          },
+          /** @param {{resolved?:boolean}=} options */
+          getCommentThreads({resolved} = {}) {
+            if (resolved !== undefined && typeof resolved !== "boolean") throw new TypeError("Expected a boolean resolved filter.");
+            return call({op: "excelCommentThreads", ...target, resolved}).map(thread => Object.freeze({...thread,
+              replies: Object.freeze(thread.replies.map(reply => Object.freeze(reply))),
+            }));
+          },
+          getNotes: () => call({op: "excelNotes", ...target}).map(note => Object.freeze({...note,
+            delete: () => queue({op: "deleteExcelNote", sheet: index, address: note.address}),
+            setText(text) {
+              if (typeof text !== "string") throw new TypeError("Expected cell note text.");
+              queue({op: "setExcelNoteText", sheet: index, address: note.address, text});
+            },
+          })),
           autoFitColumns({maxWidth = 255} = {}) {
             if (!Number.isFinite(maxWidth) || maxWidth <= 0 || maxWidth > 255) throw new RangeError("Invalid maximum column width.");
             queue({op: "autoFitColumns", ...target, maxWidth});
@@ -1581,6 +1693,9 @@
       ++nextSheetIndex;
       return worksheet(sheet);
     },
+    getCustomViews: () => call({op: "customWorkbookViews"}).map(view => Object.freeze({...view,
+      apply: () => queue({op: "applyCustomWorkbookView", id: view.id}),
+    })),
     getWorksheets: () => tabs(metadata.sheets.filter(s => !s.hidden), sheetOrder).map(worksheet),
     getHiddenWorksheets: () => tabs(metadata.sheets.filter(s => s.hidden), sheetOrder).map(worksheet),
     getSelectedRanges: () => metadata.selectionAreas.map(address => workbook.getActiveWorksheet().getRange(address)),
@@ -1609,6 +1724,23 @@
         Math.abs(bounds.x) <= 100000 && Math.abs(bounds.y) <= 100000 &&
         bounds.width >= 1 && bounds.width <= 100000 && bounds.height >= 1 && bounds.height <= 100000;
   }
+  const slideSections = new WeakMap();
+  const shapeSections = new WeakMap();
+  const animationSections = new WeakMap();
+  let nextAnimation = 1;
+  function animationOptions(options, adding) {
+    if (!options || typeof options !== "object" || Array.isArray(options) || !Object.keys(options).length ||
+        (adding && !options.effect) || Object.keys(options).some(k => !["effect","start","by","direction","durationMs","delayMs","degrees","scale","repeatCount","autoReverse","animateBackground"].includes(k)) ||
+        ("effect" in options && !["appear","disappear","fadeIn","fadeOut","wipeIn","wipeOut","rotation","scale"].includes(options.effect)) ||
+        ("start" in options && !["onClick","withPrevious","afterPrevious"].includes(options.start)) ||
+        ("by" in options && !["object","paragraph","series","category"].includes(options.by)) ||
+        ("direction" in options && !["left","right","up","down"].includes(options.direction)) ||
+        ["autoReverse","animateBackground"].some(k => k in options && typeof options[k] !== "boolean") ||
+        ["degrees","scale","repeatCount"].some(k => k in options && (!Number.isFinite(options[k]) || (k !== "degrees" && options[k] <= 0))) ||
+        ["durationMs","delayMs"].some(k => k in options && (!Number.isInteger(options[k]) || options[k] < 0 || options[k] > 0x7fffffff)))
+      throw new TypeError("Specify a supported animation effect, start, direction, grouping or timing.");
+    return {...options};
+  }
   const syncedRotations = new Map();
   const syncedChartTitles = new Map();
   /** @returns {PresentationSlide} */
@@ -1624,7 +1756,23 @@
       if (!Number.isFinite(degrees)) throw new TypeError("Specify a finite rotation in degrees.");
       queue({op, section, shape: id, degrees}, angle => syncedRotations.set(id, angle));
     };
-    const chart = item => Object.freeze({...item,
+    function animationMethods(id, forChart = false) {
+      return {
+        getAnimationCapabilities: () => Object.freeze(call({op: "animationCapabilities", section, shape: id})),
+        addAnimation(options) {
+          const settings = animationOptions(forChart ? {effect: "appear", ...options} : options, true);
+          const info = {id: "new:" + nextAnimation++, shapeId: id, triggerShapeId: null, sequence: "main",
+            canEdit: true, start: "onClick", by: "object", direction: "left", degrees: 90, scale: 1.2,
+            repeatCount: 1, autoReverse: false, animateBackground: false,
+            durationMs: ["appear","disappear"].includes(settings.effect) ? 1 : 500, delayMs: 0, ...settings};
+          queue({op: "editSlideAnimation", action: "add", section, shape: id, id: info.id, options: settings},
+              result => Object.assign(info, result));
+          return animation(info);
+        },
+      };
+    }
+    const chart = item => bindShape(Object.freeze({...item,
+      ...animationMethods(item.id, true),
       get title() { return syncedChartTitles.get(item.id) ?? item.title; },
       getSeries: () => chartSeriesHandles(call({op: "slideChartData", section, shape: item.id}),
         patch => queue({op: "slideChartFill", section, shape: item.id, ...patch}),
@@ -1663,7 +1811,7 @@
         queue({op: "slideChartValues", section, shape: item.id, points: points.map(({seriesIndex, pointIndex, value}) =>
             ({seriesIndex, pointIndex, value}))});
       },
-    });
+    }));
     function findShapeText(id, text) {
       if (typeof text !== "string" || !text.length) throw new TypeError("Supply nonempty search text.");
       return call({op: "findShapeText", section, shape: id, text}).map(hit => Object.freeze({
@@ -1672,7 +1820,61 @@
         },
       }));
     }
-    const shape = item => Object.freeze({...item,
+    function animation(item) {
+      const submit = edit => {
+        if (!item.canEdit) throw new Error("This animation is read-only.");
+        queue({op: "editSlideAnimation", section, id: item.id, ...edit}, result => {
+          if (result && typeof result === "object") Object.assign(item, result);
+        });
+      };
+      const move = (action, other) => {
+        if (animationSections.get(other) !== section || !other.canEdit)
+          throw new TypeError("Choose an editable animation on the same slide.");
+        submit({action, other: other.id});
+      };
+      const handle = {...item,
+        clearTrigger: () => submit({action: "clearTrigger"}),
+        copyTo(target) {
+          if (!item.canEdit || shapeSections.get(target) !== section)
+            throw new TypeError("Choose an editable animation and a target on the same slide.");
+          const copy = {...item, id: "new:" + nextAnimation++, shapeId: target.id};
+          queue({op: "editSlideAnimation", action: "copy", section, id: copy.id, source: item.id, shape: target.id},
+              result => Object.assign(copy, result));
+          return animation(copy);
+        },
+        update: options => submit({action: "update", options: animationOptions(options, false)}),
+        remove: () => submit({action: "remove"}),
+        moveBefore: other => move("moveBefore", other),
+        moveAfter: other => move("moveAfter", other),
+        setTrigger({on, shape: source}) {
+          if (on !== "click" || shapeSections.get(source) !== section)
+            throw new TypeError("Choose a click trigger shape on the same slide.");
+          submit({action: "trigger", trigger: source.id});
+        },
+      };
+      for (const key of Object.keys(item))
+        Object.defineProperty(handle, key, {enumerable: true, get: () => item[key]});
+      animationSections.set(handle, section);
+      return Object.freeze(handle);
+    }
+    function bindShape(handle) {
+      shapeSections.set(handle, section);
+      return handle;
+    }
+    const shape = item => bindShape(Object.freeze({...item,
+      ...animationMethods(item.id),
+      getHyperlinks: () => call({op: "shapeHyperlinks", section, shape: item.id}).map(link => {
+        if (link.section === undefined) return Object.freeze(link);
+        const target = metadata.slides.find(s => s.index === link.section);
+        if (!target) throw new Error("The target slide is unavailable.");
+        return Object.freeze({trigger: link.trigger, slide: slide(target)});
+      }),
+      setHyperlink({slide: target}) {
+        const destination = slideSections.get(target);
+        if (destination === undefined) throw new TypeError("Choose a slide from this presentation.");
+        queue({op: "setShapeHyperlink", section, shape: item.id, destination});
+      },
+      clearHyperlink: () => queue({op: "clearShapeHyperlink", section, shape: item.id}),
       findText: text => findShapeText(item.id, text),
       setZOrder(direction) {
         if (!["front", "back", "forward", "backward"].includes(direction)) throw new TypeError("Invalid stacking direction.");
@@ -1769,7 +1971,7 @@
         queue({op: "shapeMove", section, shape: item.id, x, y});
       },
       alignToSlide: axes => queue({op: "shapeAlign", section, shape: item.id, axes: {...axes}}),
-    });
+    }));
     function addShape(preset, text, bounds) {
       if (typeof text !== "string" || !validSlideBounds(bounds))
         throw new TypeError("Specify text and slide bounds in DIP.");
@@ -1777,10 +1979,10 @@
       queue({op: "addSlideTextBox", section, shape: id, text, bounds: {...bounds}, preset});
       return shape({id, name: preset || "Text Box", type: preset ? "shape" : "textBox", geometry: preset || "rect",
         text, bounds: {...bounds}, parentGroupId: null, rotation: 0, isTitle: false, isSmartArt: false,
-        canFill: true, canSetOutline: true, canSetZOrder: true, canAlign: true, canMove: true, canResize: true,
+        canSetHyperlink: true, canFill: true, canSetOutline: true, canSetZOrder: true, canAlign: true, canMove: true, canResize: true,
         canRotate: true, canFormatText: true, canSetText: true, canSetShadow: true, canAdjustCalloutTail: false});
     }
-    return Object.freeze({
+    const handle = Object.freeze({
       get number() { return slideOrder.indexOf(section) + 1; },
       get name() { return entry.name; },
       get hidden() { return entry.hidden; },
@@ -1797,6 +1999,11 @@
       },
       getShapes: () => call({op: "shapes", section}).map(shape),
       addTextBox: ({text, bounds}) => addShape("", text, bounds),
+      addConnector(fromShape, toShape, {arrow = false} = {}) {
+        if (!fromShape || !toShape || !Number.isSafeInteger(fromShape.id) || !Number.isSafeInteger(toShape.id) ||
+            fromShape.id === toShape.id || typeof arrow !== "boolean") throw new TypeError("Specify two different shapes and an optional arrow.");
+        queue({op: "addSlideConnector", section, from: fromShape.id, to: toShape.id, arrow});
+      },
       addShape(type, bounds) {
         if (!["rect", "roundRect", "ellipse"].includes(type)) throw new TypeError("Choose rect, roundRect or ellipse.");
         return addShape(type, "", bounds);
@@ -1815,6 +2022,23 @@
         queue({op: "addSlideChart", section, shape: id, type, title, ...data, bounds: {...placement}});
         return chart({id, title, name: title || "Chart", canFormat: true, canSetTitle: !!title, canSetCategoryIcons: type === "pie", canSetTitleAlignment: !!title});
       },
+      getAnimations: () => call({op: "slideAnimations", section}).map(animation),
+      getTransition: () => Object.freeze(call({op: "slideTransition", section})),
+      setTransition(patch) {
+        if (!patch || typeof patch !== "object" || Array.isArray(patch) || !Object.keys(patch).length ||
+            Object.keys(patch).some(key => !["type", "durationMs", "advanceOnClick", "advanceAfterMs"].includes(key)) ||
+            ("type" in patch && typeof patch.type !== "string") ||
+            ("durationMs" in patch && (!Number.isInteger(patch.durationMs) || patch.durationMs < 0 || patch.durationMs > 0x7fffffff)) ||
+            ("advanceOnClick" in patch && typeof patch.advanceOnClick !== "boolean") ||
+            ("advanceAfterMs" in patch && patch.advanceAfterMs !== null &&
+             (!Number.isInteger(patch.advanceAfterMs) || patch.advanceAfterMs < 0 || patch.advanceAfterMs > 0xffffffff)))
+          throw new TypeError("Supply a transition type, durationMs, advanceOnClick or advanceAfterMs.");
+        queue({op: "setSlideTransition", section, patch: {...patch}});
+      },
+      getComments: () => call({op: "slideComments", section}).map(note => Object.freeze({...note,
+        anchor: Object.freeze(note.anchor), shape: note.shape && shape(note.shape),
+        replies: Object.freeze(note.replies.map(reply => Object.freeze(reply))),
+      })),
       getSpeakerNotes: () => call({op: "speakerNotes", section}),
       setSpeakerNotes(text) {
         if (typeof text !== "string") throw new TypeError("Expected speaker notes text.");
@@ -1838,6 +2062,8 @@
       })),
       replaceAll: (needle, replacement, options) => replace({section}, needle, replacement, options),
     });
+    slideSections.set(handle, section);
+    return handle;
   }
   function addPresentationSlide({name = ""} = {}, after = undefined) {
     if (typeof name !== "string") throw new TypeError("Expected a slide name.");
